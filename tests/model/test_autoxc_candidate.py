@@ -61,3 +61,51 @@ def test_import_does_not_start_or_require_codex():
     from gradscf.model import autoxc
     assert callable(autoxc.run)
     assert 'openai_codex' not in sys.modules
+
+
+def test_orbital_terms_round_trip_and_find_energy_only_coefficients():
+    from gradscf.model.autoxc import Candidate, Parameter
+    from gradscf.model.autoxc.candidate import OrbitalTerm
+
+    terms = (OrbitalTerm('hf_exchange', 'ax', 'erf', 'long', .3),
+             OrbitalTerm('pt2_energy', 'ac', 'erf', 'cross', .3),
+             OrbitalTerm('pt2_energy', 'blended'),
+             OrbitalTerm('pt2_energy', 'oep'),
+             OrbitalTerm('pt2_oep', 'oep', 'yukawa', 'cross', .3))
+    trial = Candidate('local', tuple(Parameter(name, .2, 0., 1.)
+                                      for name in ('ax', 'ac', 'blended', 'oep')),
+                      definitions=(('local', 'blended*n'),), orbital_terms=terms)
+    assert trial.features == {'n'}
+    assert trial.energy_only_parameters == ('ac',)
+    assert Candidate.from_json(trial.to_dict()) == trial
+    assert trial.digest != Candidate('local', trial.parameters,
+                                     definitions=trial.definitions).digest
+    old = Candidate('-n')
+    assert 'orbital_terms' not in old.to_dict()
+    assert Candidate.from_json({**old.to_dict(), 'orbital_terms': []}).digest == old.digest
+
+
+@pytest.mark.parametrize('term', [
+    {'kind': 'executable'},
+    {'kernel': 'erf', 'range': 'long'},
+    {'kernel': 'erf', 'range': 'cross', 'scale': .3},
+    {'kernel': 'erf', 'range': 'short', 'scale': True},
+    {'kernel': 'yukawa', 'range': 'long', 'scale': float('nan')},
+    {'kernel': 'coulomb', 'range': 'full', 'scale': .3},
+])
+def test_orbital_term_schema_rejects_unspecified_or_unsupported_kernels(term):
+    from gradscf.model.autoxc.candidate import OrbitalTerm
+
+    with pytest.raises(ValueError):
+        OrbitalTerm(**{'kind': 'hf_exchange', 'coefficient': 'x', **term})
+
+
+def test_orbital_term_requires_declared_parameter_and_potential_kind():
+    from gradscf.model.autoxc import Candidate, Parameter
+    from gradscf.model.autoxc.candidate import OrbitalTerm
+
+    terms = (OrbitalTerm('pt2_energy', 'c'),)
+    with pytest.raises(ValueError, match='declared parameter'):
+        Candidate('0', orbital_terms=terms)
+    with pytest.raises(ValueError, match='potential'):
+        Candidate('0', (Parameter('c', 0., 0., 1.),), kind='energy', orbital_terms=terms)

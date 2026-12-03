@@ -31,34 +31,39 @@ class AgentQueue:
 
 
 class EvaluationQueue:
-    """Serve ready candidates in submission order on a single numerical pool."""
+    """Dispatch the next ready candidate to whichever numerical lane is free."""
 
-    def __init__(self, evaluate):
-        self._evaluate = evaluate
+    def __init__(self, evaluate, *other_lanes):
         self._ready = Queue()
-        self._worker = Thread(target=self._serve, name='xc100-evaluation')
+        self._workers = [
+            Thread(target=self._serve, args=(lane,), name=f'xc100-evaluation-{index}')
+            for index, lane in enumerate((evaluate, *other_lanes))
+        ]
 
     def __enter__(self):
-        self._worker.start()
+        for worker in self._workers:
+            worker.start()
         return self
 
     def __exit__(self, *args):
-        self._ready.put(None)
-        self._worker.join()
+        for worker in self._workers:
+            self._ready.put(None)
+        for worker in self._workers:
+            worker.join()
 
     def submit(self, candidate):
         future = Future()
         self._ready.put((candidate, perf_counter(), future))
         return future
 
-    def _serve(self):
+    def _serve(self, evaluate):
         while (request := self._ready.get()) is not None:
             candidate, submitted, future = request
             if not future.set_running_or_notify_cancel():
                 continue
             started = perf_counter()
             try:
-                result = self._evaluate(candidate)
+                result = evaluate(candidate)
             except BaseException as exc:
                 future.set_exception(exc)
             else:

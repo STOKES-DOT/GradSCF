@@ -19,7 +19,7 @@ class CodexDesigner:
     is implied by a prompt or read-only write restrictions.
     """
     def __init__(self, *, cwd, model=None, effort=None, session_id=None, timeout=300., kind=None,
-                 system_prompt=None):
+                 system_prompt=None, config_overrides=()):
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             raise ValueError('Codex turn timeout must be positive and finite or None')
         self.cwd = str(Path(cwd).resolve())
@@ -29,6 +29,7 @@ class CodexDesigner:
             raise ValueError('Candidate kind must be energy or potential')
         self.kind = kind
         self.system_prompt = system_prompt
+        self.config_overrides = tuple(config_overrides)
         self._client = self._thread = None
 
     @property
@@ -37,6 +38,8 @@ class CodexDesigner:
                   'timeout': self.timeout, 'kind': self.kind}
         if self.system_prompt is not None:
             result['system_prompt_sha256'] = sha256(self.system_prompt.encode()).hexdigest()
+        if self.config_overrides:
+            result['config_overrides'] = list(self.config_overrides)
         return result
 
     def _thread_options(self, sandbox):
@@ -57,7 +60,8 @@ class CodexDesigner:
             from openai_codex import Codex, CodexConfig, Sandbox
         except ImportError as exc:
             raise ImportError('CodexDesigner requires the optional openai-codex Python SDK') from exc
-        self._client = Codex(CodexConfig(cwd=self.cwd))
+        options = {"config_overrides": self.config_overrides} if self.config_overrides else {}
+        self._client = Codex(CodexConfig(cwd=self.cwd, **options))
         options = self._thread_options(Sandbox)
         try:
             self._thread = (self._client.thread_resume(self.session_id, **options)
@@ -89,9 +93,10 @@ class CodexDesigner:
                         'State whether the formula is an energy density or a local potential. '
                         'The Python evaluator owns parameter fitting and reward.\n')
         schema = deepcopy(PROPOSAL_SCHEMA)
-        # Structured model output supplies an explicit empty definitions array;
-        # the library parser still accepts historical payloads without it.
-        schema['required']=list(schema['properties'])
+        # Strict structured output requires every field, including nullable scale.
+        schema['required'] = list(schema['properties'])
+        orbital_item = schema['properties']['orbital_terms']['items']
+        orbital_item['required'] = list(orbital_item['properties'])
         if self.kind is not None:
             schema['properties']['kind']['enum'] = [self.kind]
         options = {'output_schema': schema}

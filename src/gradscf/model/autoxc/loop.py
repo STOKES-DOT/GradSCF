@@ -293,6 +293,9 @@ def run(designer, evaluator, *, directory, rounds=5, context='', initial_reward=
         if record['status'] is None:
             try:
                 candidate = Candidate.from_json(proposal)
+                validate = getattr(evaluator, 'validate_proposal', None)
+                if validate is not None:
+                    validate(candidate)
                 record.update(candidate=candidate.to_dict(), digest=candidate.digest)
             except (ValueError, TypeError) as exc:
                 record.update(status='invalid_proposal', error=f'{type(exc).__name__}: {exc}')

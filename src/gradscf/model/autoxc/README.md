@@ -40,6 +40,12 @@ The [`swarm/`](swarm) subpackage owns the six-gene representation and crossover
 (`genome.py`), generation coordination and independent lineages
 (`search.py`), contextual mutation policy (`bandit.py`), its feedback records
 (`mutations.py`), and FIFO scheduling (`queues.py`).
+XC100 searches local, semilocal and orbital-dependent contributions to
+exchange and correlation. In swarm mode, the local slots use density and the
+semilocal slots also use density gradients and the Laplacian. The
+`x_nonlocal` and `c_nonlocal` slots can combine `tau` or `alpha` with the
+same density features. The `frozen_hybrid` mode also accepts explicit
+HF exchange and PT2 orbital terms in these slots.
 An agent holds one seat through a complete segment. The first ready
 candidate runs on the shared numerical pool. Agent queue time, numerical
 queue time, and worker-reported evaluation time are recorded separately.
@@ -74,21 +80,21 @@ changing the mutation strategy or switching from an earlier run protocol.
 
 Set `"candidate_mode": "open_xc"` and `"objective": "wy_energy"` in the
 worker's `campaign.json`. The worker accepts a complete local XC potential
-built from density, density gradient and Laplacian features. The inner fit
-maximizes the raw Wu–Yang score with the XC potential evaluated at the fixed
-target density.
+built from density, density derivatives, and optional kinetic-energy density
+descriptors. The inner fit maximizes the raw Wu–Yang score with the XC
+potential evaluated at the fixed target density matrix.
 
 After fitting, the worker reuses the output density of the final Wu–Yang
 solve for each molecule. It evaluates the proposed potential along the
 straight path from zero to that density using 96-point Gauss–Legendre
 quadrature with a cubic change of variable. Each grid block contributes
 
-    E_Q[rho_out] = integral rho_out(r) * integral_0^1 v_xc[t*rho_out](r) dt dr
+    E_Q[D_out] = integral rho_out(r) * integral_0^1 v_xc[t*D_out](r) dt dr
 
-The path scales the raw density, gradient and Laplacian together before
-constructing proposal features. The submitted potential defines the gauge, so
-its low-density limit matters. The result is a path-specific energy for a
-general proposed potential.
+The path scales the raw density, gradient, Laplacian and kinetic-energy
+density together before recomputing the dimensionless features. The submitted
+potential defines the gauge, so its low-density limit matters. The result is
+a path-specific energy for a general proposed potential.
 
 The outer search takes the mean, over molecules, of
 
@@ -159,9 +165,76 @@ density. The older `iks.reward` and `iks.invert` retain their existing contracts
 
 ## Candidates and existing custom_xc
 
-XC100 proposals can define their own features from the reference density
-and its spatial derivatives. Define scalar intermediates in dependency order.
-An example of a source-density-dependent convolution is
+XC100 proposals construct semilocal scalar features from the density
+`n`, gradient magnitude `grad`, squared gradient `sigma`, and Laplacian
+`lap` at each grid point. The reduced gradient `s`, reduced Laplacian `q`,
+and their bounded forms `u` and `z` are also available. The orbital-dependent
+features are `tau`, computed by contracting the archived XC100 density matrix
+with AO gradient products, and `alpha`, the iso-orbital indicator derived
+from `tau` and the regularized density. The evaluator prepares these features
+when a candidate uses them. A candidate using these inputs still defines a
+multiplicative potential. The kinetic term of a meta-GGA generalized KS
+operator has a separate coefficient and AO projection.
+
+### Frozen HF exchange and PT2
+
+Install PySCF on the numerical workers when using this mode.
+
+Set the worker's `candidate_mode` to `frozen_hybrid` and supply
+`orbital_reference_root` containing the qualified per-molecule iKS
+archives. Each candidate can combine a scalar potential with terms
+from those frozen occupied and virtual orbitals. For example, a trial
+with full-range HF exchange and a long-range PT2 correlation operator
+can declare
+
+```python
+candidate = autoxc.Candidate(
+    local_complement,
+    parameters=(
+        autoxc.Parameter("a_x", 0.25, 0.0, 1.0),
+        autoxc.Parameter("a_c", 0.25, 0.0, 1.0),
+    ),
+    orbital_terms=(
+        autoxc.OrbitalTerm("hf_exchange", "a_x"),
+        autoxc.OrbitalTerm("pt2_oep", "a_c", kernel="erf", range="long", scale=0.4),
+    ),
+)
+```
+
+`local_complement` is the scalar expression for the remaining exchange
+and correlation. The binder adds the frozen HF exchange matrix and PT2
+optimized effective potential to the AO operator. It adds their energy
+contributions to the scalar potential's path energy at the fixed
+reference density. The PT2 OEP differentiates a stationary doubles
+Lagrangian by automatic differentiation and contracts the mixed orbital
+blocks in memory-budgeted tiles. An insufficient AD workspace makes the
+candidate evaluation invalid with a budget diagnostic. The worker can also accept `pt2_energy` for a
+doubles energy correction. An independent energy-only coefficient is
+fit within its bounds after the Wu–Yang operator fit.
+
+Screened terms use `erf` or `yukawa` with a positive static inverse-bohr
+scale, and support short or long range. PT2 additionally supports the
+short–long bilinear cross term. The benchmark ranks candidates by the mean
+100-point score over molecules, combining the inverse-reference Wu–Yang
+deficit, XC energy error, and relative L1 and L2 density errors.
+
+For example, this trial exchange potential modifies the Slater potential with
+a bounded gradient correction and a reduced-Laplacian correction.
+
+```python
+candidate = autoxc.Candidate(
+    "-(3/3.141592653589793)**(1/3)*n**(1/3)*(1+a*u+b*z)",
+    parameters=(
+        autoxc.Parameter("a", 0.0, -0.5, 0.5),
+        autoxc.Parameter("b", 0.0, -0.5, 0.5),
+    ),
+)
+```
+
+The general-purpose `Candidate` API also supports two-point operators for
+independent calculations and replay of archived nonlocal candidates. The
+following example uses a source-density-dependent convolution through
+the grid-aware binder.
 
 ```python
 candidate = autoxc.Candidate(
@@ -186,9 +259,7 @@ of rank 1 or a traceless second moment of rank 2.
 The inner fit includes kernel parameters in the same differentiated
 objective as the potential coefficients. Named parameter-independent pair
 definitions are evaluated at binding time. General pair quadrature is
-quadratic in the number of grid points and uses bounded tiles. XC100 joint
-scoring reconstructs the fields and evaluates the candidate's feature
-definitions at each density on its energy reporting path.
+quadratic in the number of grid points and uses bounded tiles.
 
 ```python
 candidate = autoxc.Candidate(

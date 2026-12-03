@@ -14,12 +14,13 @@ import jax.numpy as jnp
 import numpy as np
 
 from gradscf.model.autoxc import Candidate, Evaluation, Evaluator, Parameter
-from gradscf.model.autoxc.candidate import PAIR_OPERATORS
 from gradscf.model.autoxc.history import source_digest, versions, write_json
 from gradscf.dft.iks.objectives import wu_yang_density_loss
-from .molecule import DENSITY_FIELDS, XC100Case, file_hash
+from .molecule import DENSITY_FIELDS, ORBITAL_FIELDS, XC100Case, file_hash
 from .checks import baseline_checks, candidate_checks
 from .direct import BLOCK_SIZE, GGA_FIELDS, PROJECTION_MEMORY_MB
+from .ingredients import validate_pointwise_potential
+from .inverse_reward import SCALES as INVERSE_SCALES, WEIGHTS as INVERSE_WEIGHTS, inverse_reward
 from .reference import reference_baseline
 
 
@@ -46,7 +47,7 @@ def memory():
 
 
 def validate_candidate(candidate):
-    if (candidate.kind!='potential' or candidate.pair_operators
+    if (candidate.kind!='potential' or candidate.pair_operators or candidate.orbital_terms
             or not candidate.affine or not candidate.features <= GGA_FIELDS or
             set(candidate.initial) & XC100Case.fields):
         raise ValueError('Use a potential-only affine expression of density/gradient features; no energy, lap, q or z')
@@ -72,12 +73,13 @@ def validate_candidate(candidate):
 class Campaign:
     def __init__(self, root, *, objective=None, maxiter=30, gradient_tolerance=1e-8,
                  gradient_only=False, require_convergence=False, candidate_mode='legacy',
-                 max_seconds=None, unbounded_waits=False):
+                 max_seconds=None, unbounded_waits=False, orbital_reference_root=None):
         objectives = {
             'legacy': ('wu_yang', 'wy_l1_l2'),
             'open': ('wu_yang',),
             'open_xc': ('wy_energy',),
             'standalone_potential': ('wu_yang',),
+            'frozen_hybrid': ('inverse100',),
         }
         if candidate_mode not in objectives:
             raise ValueError(f'Unknown XC100 mode {candidate_mode}')
@@ -97,7 +99,12 @@ class Campaign:
             raise ValueError('Unbounded worker waits require max_seconds=null')
         self.unbounded_waits = unbounded_waits
         self.open_design = candidate_mode != 'legacy'
-        self.complete_potential = candidate_mode in ('standalone_potential', 'open_xc')
+        self.complete_potential = candidate_mode in ('standalone_potential', 'open_xc', 'frozen_hybrid')
+        self.orbital_reference_root = None
+        if candidate_mode == 'frozen_hybrid':
+            if orbital_reference_root is None:
+                raise ValueError('Frozen hybrids require orbital_reference_root with qualified iKS archives')
+            self.orbital_reference_root = self.root/Path(orbital_reference_root)
         self.normalization = None
         self.energy_normalization = None
         self.fit_options = dict(maxiter=maxiter,gradient_tolerance=gradient_tolerance,
@@ -111,14 +118,21 @@ class Campaign:
         if self.open_design:
             self.policy.update(max_parameters=None,coefficient_bounds=None,
                 uniform_limit_tolerance=None,reference_energy_labels=False,selection='wy_first')
-            self.policy.update(features=sorted(XC100Case.fields), primitive_fields=sorted(DENSITY_FIELDS),
-                               feature_operators=list(PAIR_OPERATORS))
+            self.policy.update(features=sorted(XC100Case.fields),
+                               primitive_fields=sorted(DENSITY_FIELDS | {'tau'}),
+                               nonlocal_fields=sorted(ORBITAL_FIELDS),
+                               design_space='pointwise', feature_operators=[])
             if self.complete_potential:
                 self.policy['potential_is_complete'] = True
         if candidate_mode == 'open_xc':
             self.policy.update(reference_energy_labels=True, selection='joint_reward',
                 outer_weights=[.5, .5], energy_label='Exc_TZ', energy_path='linear_density',
                 energy_density='wu_yang_output')
+        if candidate_mode == 'frozen_hybrid':
+            self.policy.update(reference_energy_labels=True, selection='inverse100',
+                orbital_terms=['hf_exchange', 'pt2_oep', 'pt2_energy'],
+                score_weights=INVERSE_WEIGHTS, score_scales=INVERSE_SCALES,
+                energy_label='Exc_TZ', energy_path='linear_density', energy_density='target')
         self.core = source_digest()
         self.started = time.monotonic()
         self.helpers = {name:file_hash(Path(__file__).with_name(name)) for name in
@@ -168,6 +182,8 @@ class Campaign:
             baseline = (reference_baseline(self.root, case, include_energy=include_energy)
                         if receipt is not None else None)
             case.prepare(baseline=baseline, include_energy=include_energy)
+            if self.orbital_reference_root is not None:
+                case.configure_orbital_terms(self.orbital_reference_root)
             score = case.reporter.baseline
             grid_error = abs(float(np.dot(case.arrays['grid_weights'], case.arrays['rho']))-case.target.nelec)
             if not bool(score.valid) or grid_error > 1e-6 or not np.isfinite(float(score.density_error)):
@@ -189,6 +205,12 @@ class Campaign:
                 if not np.isfinite(pbe):
                     raise ValueError(f'Nonfinite PBE output-density XC energy for {identifier}')
                 row.update(reference_xc_energy_hartree=reference, pbe_output_xc_energy_hartree=pbe)
+            elif self.objective == 'inverse100':
+                reference = case.metadata.get('labels', {}).get('Exc_TZ')
+                if not isinstance(reference, (int, float)) or not np.isfinite(reference):
+                    raise ValueError(f'Qualified case {identifier} requires a finite Exc_TZ label')
+                row.update(reference_xc_energy_hartree=reference,
+                           inverse_wu_yang_hartree=case.orbital_terms.w_reference)
             if receipt is not None:
                 original = json.loads((self.root/'reference/cache/cases'/identifier/'baseline.json').read_text())
                 fields = ('W_hartree','G_hartree','gap_hartree','density_error')
@@ -246,7 +268,7 @@ class Campaign:
         ready = {'configuration': self.configuration, 'policy': self.policy, 'baseline_count': len(self.rows),
                  'source': self.core, 'job_id': os.environ.get('SLURM_JOB_ID'),
                  'memory': memory(), 'preflight_reward': preflight_reward}
-        if self.open_design and self.objective != 'wy_energy':
+        if self.open_design and self.objective == 'wu_yang':
             ready['selection']={'density_scales':self.normalization[1:],'tolerance':1e-8}
         for name in ('inbox', 'outbox'):
             (self.root / name).mkdir(exist_ok=True)
@@ -269,9 +291,7 @@ class Campaign:
 
     def bind(self, candidate, sample_ids=None):
         sample_ids = tuple(self.cases) if sample_ids is None else sample_ids
-        if not self.open_design:validate_candidate(candidate)
-        elif candidate.kind!='potential' or not candidate.features<=set(self.policy['features']):
-            raise ValueError('Open iKS candidates require a local potential and declared physical inputs')
+        self.validate_proposal(candidate)
         callbacks = {}
         for index,identifier in enumerate(sample_ids,1):
             self.check_release()
@@ -282,16 +302,23 @@ class Campaign:
             if self.objective == 'wy_energy':
                 callback = bound[identifier]
                 bound[identifier] = replace(callback, sample_details=partial(case.energy_report, candidate))
+            elif self.objective == 'inverse100':
+                def energy_on_target(params, _density, case=case):
+                    return case.energy_report(candidate, params, case.target.density)
+
+                bound[identifier] = replace(bound[identifier], sample_details=energy_on_target)
             callbacks.update(bound)
         self.status('fitting',candidate_digest=candidate.digest,bound_systems=len(sample_ids))
         return callbacks
 
-    def compose(self, result):
+    def compose(self, result, candidate=None):
         """Outer selection uses fitted densities, preserving raw physical scores."""
         if self.objective=='wu_yang' or not result.valid:
             return result
         if self.objective == 'wy_energy':
             return self._compose_energy(result)
+        if self.objective == 'inverse100':
+            return inverse_reward(result, self.rows, candidate)
         identifiers = tuple(result.samples)
         electrons = {r['system_id']:r['nelec'] for r in self.rows}
         gap = np.array([result.samples[s]['variational_gap']/electrons[s] for s in identifiers])
@@ -333,14 +360,21 @@ class Campaign:
         reward = float(np.mean([sample['composite_reward'] for sample in samples.values()]))
         return Evaluation(reward, True, result.parameters, samples, fit, result.error)
 
+    def validate_proposal(self, candidate):
+        if self.open_design:
+            validate_pointwise_potential(candidate, self.policy['features'],
+                                         orbital_terms=self.policy.get('orbital_terms', ()))
+        else:
+            validate_candidate(candidate)
+
     def evaluate(self, candidate, *, maxiter=None):
         start = time.monotonic()
         try:
-            if self.candidate_mode=='legacy':validate_candidate(candidate)
+            self.validate_proposal(candidate)
             options = dict(self.fit_options)
             if maxiter is not None: options['maxiter'] = maxiter
             evaluator = Evaluator(self.bind, sample_ids=IDS, fingerprint=self.fingerprint,**options)
-            result = evaluator.evaluate(candidate)
+            result = self.compose(evaluator.evaluate(candidate), candidate)
             fit = {**result.fit, 'evaluation_seconds': time.monotonic()-start,
                    'cached_affine': self.cached_affine(candidate),
                    'field_seconds':(None if self.open_design else
@@ -350,7 +384,7 @@ class Campaign:
                    'active_bounds': [p.name for p in candidate.parameters if p.name in result.parameters and
                       min(abs(result.parameters[p.name]-p.lower), abs(result.parameters[p.name]-p.upper)) < 1e-8],
                    **memory()}
-            return self.compose(Evaluation(result.reward, result.valid, result.parameters, result.samples, fit, result.error))
+            return replace(result, fit=fit)
         except (ValueError, KeyError, TypeError, FloatingPointError) as exc:
             return Evaluation(None, False, candidate.initial, fit={'success': False,
                 'evaluation_seconds': time.monotonic()-start}, error=f'{type(exc).__name__}: {exc}')

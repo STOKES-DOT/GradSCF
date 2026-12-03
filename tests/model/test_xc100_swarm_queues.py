@@ -70,6 +70,53 @@ def test_evaluator_dispatches_fifo_after_a_failed_candidate():
     assert started == ['a', 'b', 'c']
 
 
+def test_four_numerical_lanes_reuse_the_first_free_slot():
+    from gradscf.model.autoxc.swarm.queues import EvaluationQueue
+
+    started = [Event() for _ in range(5)]
+    release = [Event() for _ in range(5)]
+
+    def lane_for(lane):
+        def evaluate(candidate):
+            started[candidate].set()
+            assert release[candidate].wait(5)
+            return lane
+        return evaluate
+
+    with EvaluationQueue(*(lane_for(lane) for lane in range(4))) as queue:
+        tasks = [queue.submit(i) for i in range(5)]
+        try:
+            assert all(event.wait(3) for event in started[:4])
+            assert not started[4].is_set()
+            release[2].set()
+            first_free = tasks[2].result(timeout=3)[0]
+            assert started[4].wait(3)
+            release[4].set()
+            assert tasks[4].result(timeout=3)[0] == first_free
+        finally:
+            for event in release:
+                event.set()
+        assert len({task.result(timeout=3)[0] for task in tasks[:4]}) == 4
+
+
+def test_lane_qualification_compares_references_but_allows_different_cpu_masks():
+    from gradscf.model.autoxc.workflows.xc100.swarm import _check_lanes
+
+    def worker(mask, reference):
+        return SimpleNamespace(configuration={
+            'fit_ids': ['one'], 'fingerprint': str(mask),
+            'worker': {'cases': {'one': reference},
+                       'execution': {'cpu_masks': [mask]}},
+        })
+
+    primary = worker([0, 1], 'archive-one')
+    _check_lanes(primary, worker([32, 33], 'archive-one'))
+    with pytest.raises(ValueError, match='policy, reference, or source'):
+        _check_lanes(primary, worker([32, 33], 'archive-two'))
+    with pytest.raises(ValueError, match='same verified CPU allocation'):
+        _check_lanes(primary, worker([32], 'archive-one'))
+
+
 def test_no_proposal_deadline_avoids_constructing_a_timer(tmp_path, monkeypatch):
     from gradscf.model.autoxc import codex
 

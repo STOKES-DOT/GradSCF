@@ -8,7 +8,7 @@ from statistics import mean
 
 ACTION_GUIDANCE = {
     'refine': 'Refine one calibrated structural channel in a valid candidate.',
-    'physical_exploration': 'Use a different available physical dependency, such as occupied/virtual coupling.',
+    'physical_exploration': 'Explore a different physical dependence using the fields declared by the evaluator.',
     'ablation': 'Remove or replace one specific descriptor in a valid comparator and request a matched refit.',
     'refit': 'Test an explicit fit change such as an affine reparameterization or justified active bound.',
 }
