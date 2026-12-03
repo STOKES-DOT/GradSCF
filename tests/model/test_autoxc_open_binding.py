@@ -53,6 +53,26 @@ def test_candidate_designed_density_kernel_matches_dense_wu_yang_gradient():
     np.testing.assert_allclose(actual[1], expected[1], atol=1e-11)
 
 
+@pytest.mark.parametrize('formula', ('a*n', 'tanh(a*n)'))
+def test_frozen_ao_directions_match_direct_wu_yang_value_and_gradient(formula):
+    from gradscf.model.autoxc.bindings import bind_local_potential
+
+    problem, grid, fields = inputs()
+    candidate = Candidate(formula, (Parameter('a', .3, 0., 1.),))
+    matrix = jnp.array([[.1, .3], [.3, -.2]])
+    bound = bind_local_potential(problem, grid, candidate, fields, ao_directions={'a': matrix})
+
+    def direct(vector):
+        local = candidate.evaluate({'a': vector[0]}, fields)
+        return -problem.score(iks.project_potential(grid, local) + vector[0]*matrix).reward
+
+    vector = jnp.asarray([.3])
+    expected = jax.value_and_grad(direct)(vector)
+    actual = bound.loss_and_grad(vector)
+    np.testing.assert_allclose(actual[0], expected[0], atol=1e-12)
+    np.testing.assert_allclose(actual[1], expected[1], atol=1e-11)
+
+
 @pytest.mark.parametrize('rank', (1, 2))
 def test_candidate_angular_moment_is_rotation_invariant(rank):
     from gradscf.model.autoxc.density import pair_quadrature

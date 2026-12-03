@@ -29,6 +29,8 @@ def check_evaluator(previous, current):
 def frozen_potential(payload, coefficients):
     """Turn a fitted expression into an exact fixed-parameter scoring request."""
     original = Candidate.from_json(payload)
+    if original.orbital_terms:
+        raise ValueError('Fixed-coefficient replay requires a scalar-only historical candidate')
     if set(coefficients) != set(original.initial):
         raise ValueError('Checkpoint coefficients do not match the potential')
 

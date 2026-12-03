@@ -1,4 +1,4 @@
-"""One GPU coordinator and persistent CPU shards inside one Slurm step."""
+"""A CPU or GPU coordinator and persistent CPU shards inside one Slurm step."""
 from contextlib import ExitStack
 import json
 from multiprocessing import Pipe
@@ -218,16 +218,16 @@ class BoundBatch:
         return reports
 
 
-def run_parallel(root):
+def run_parallel(root, *, gpu=True):
     """Use the Slurm step's actual CPU mask as the allocation envelope."""
     root = Path(root)
     expected = int(os.environ['SLURM_CPUS_PER_TASK'])
     allowed = os.sched_getaffinity(0)
     if len(allowed) != expected:
         raise RuntimeError(f'Expected the job step to bind {expected} CPUs, got {len(allowed)}')
-    masks = affinity_plan(allowed)
+    masks = affinity_plan(allowed, gpu=gpu)
     os.sched_setaffinity(0, masks[0])
-    os.environ.update(rank_environment(masks[0], gpu=True))
+    os.environ.update(rank_environment(masks[0], gpu=gpu))
 
     import jax
     import numpy as np
@@ -240,8 +240,11 @@ def run_parallel(root):
     class ParallelCampaign(Campaign):
         def prepare(self):
             self.check_release()
-            if jax.default_backend() != 'gpu' or len(jax.devices()) != 1 or not jax.config.jax_enable_x64:
-                raise RuntimeError('Parallel qualification requires one GPU and float64')
+            backend = 'gpu' if gpu else 'cpu'
+            if (jax.default_backend() != backend or len(jax.devices()) != 1
+                    or not jax.config.jax_enable_x64):
+                raise RuntimeError(f'Parallel qualification requires one {backend.upper()} device and float64')
+            coordinator = 'gpu' if gpu else 'cpu_coordinator'
             self.status('calibrating')
             base = LDA_EXCHANGE_POTENTIAL + '+' if self.complete_potential else ''
             nonlinear = 'a*n**0.3333333333333333*tanh(b*u + .2*z)'
@@ -257,15 +260,15 @@ def run_parallel(root):
             probe_ranks = (0, 1) if len(masks) > 1 else (0,)
             calibration = self.workers.call('calibrate',
                 [(probe_ids, fixtures)] * len(probe_ranks), ranks=probe_ranks)
-            gpu_rows, gpu_checks = calibration[0]
+            coordinator_rows, coordinator_checks = calibration[0]
             cpu_checks = calibration[-1][1]
             for label in fixtures:
-                for gpu_point, cpu_point in zip(gpu_checks[label], cpu_checks[label], strict=True):
-                    for point in (gpu_point, cpu_point):
+                for host_point, cpu_point in zip(coordinator_checks[label], cpu_checks[label], strict=True):
+                    for point in (host_point, cpu_point):
                         if not np.isfinite([point['loss'], *point['gradient']]).all():
                             raise ValueError('Nonfinite score or gradient in shard calibration')
-                    np.testing.assert_allclose(gpu_point['loss'], cpu_point['loss'], atol=2e-8, rtol=1e-7)
-                    np.testing.assert_allclose(gpu_point['gradient'], cpu_point['gradient'], atol=1e-7, rtol=2e-5)
+                    np.testing.assert_allclose(host_point['loss'], cpu_point['loss'], atol=2e-8, rtol=1e-7)
+                    np.testing.assert_allclose(host_point['gradient'], cpu_point['gradient'], atol=1e-7, rtol=2e-5)
             # Normalize costs against measured shapes, then keep the same shards across fits.
             def weights(row):
                 matrix = (row['nao'] / 100) ** 3
@@ -275,10 +278,11 @@ def run_parallel(root):
 
             def timing_scale(checks):
                 return {label: float(np.median([point['seconds'] / weights(row)[label]
-                         for point, row in zip(checks[label], gpu_rows, strict=True)]))
+                         for point, row in zip(checks[label], coordinator_rows, strict=True)]))
                         for label in fixtures}
 
-            gpu_scale, cpu_scale = timing_scale(gpu_checks), timing_scale(cpu_checks)
+            coordinator_scale, cpu_scale = timing_scale(coordinator_checks), timing_scale(cpu_checks)
+            scales = [coordinator_scale] + [cpu_scale] * (len(masks) - 1)
             costs = {}
             for identifier in IDS:
                 folder = self.data / identifier
@@ -289,10 +293,10 @@ def run_parallel(root):
                               else np.lib.format.read_array_header_2_0)
                     row['grid_points'] = header(handle)[0][0]
                 costs[identifier] = [sum(weights(row)[label] * scale[label] for label in fixtures)
-                                     for scale in [gpu_scale] + [cpu_scale] * (len(masks) - 1)]
+                                     for scale in scales]
             self.shards = distribute(costs, len(masks))
             self.execution = {'cpu_masks': masks, 'sample_shards': self.shards,
-                              'device_scales': {'gpu': gpu_scale, 'cpu': cpu_scale}}
+                              'device_scales': {coordinator: coordinator_scale, 'cpu': cpu_scale}}
             write_json(root / 'execution.json', self.execution)
             self.status('preparing_shards')
             qualifications = self.workers.call('qualify', [(ids,) for ids in self.shards])
@@ -304,7 +308,7 @@ def run_parallel(root):
                 self.helpers[filename] = file_hash(Path(__file__).with_name(filename))
             self.status('parallel_acceptance')
             preflight = {'baseline': 'fresh PBE', 'fixture_source': 'local independent probes',
-                         'calibration': {'gpu': gpu_checks, 'cpu': cpu_checks}, 'candidates': {}}
+                         'calibration': {coordinator: coordinator_checks, 'cpu': cpu_checks}, 'candidates': {}}
             for label, payload in fixtures.items():
                 candidate = Candidate.from_json(payload)
                 parameters = candidate.initial
@@ -346,6 +350,7 @@ def run_parallel(root):
             return self.parallel_preflight['candidates']['affine']['reward']
 
         def bind(self, candidate, sample_ids=None):
+            self.validate_proposal(candidate)
             self.check_release()
             self.status('binding_potential', candidate_digest=candidate.digest)
             self.cached = self.workers.call('bind_payload', [(candidate.to_dict(),)] * len(masks))

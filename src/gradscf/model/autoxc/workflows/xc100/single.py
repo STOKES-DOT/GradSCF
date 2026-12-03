@@ -10,7 +10,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host', default='jy_gpu_2')
     parser.add_argument('--remote', required=True, help='Worker root for the selected candidate mode')
-    parser.add_argument('--candidate-mode', choices=('standalone_potential', 'open_xc'),
+    parser.add_argument('--candidate-mode', choices=('standalone_potential', 'open_xc', 'frozen_hybrid'),
                         default='standalone_potential')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--job-id', required=True)

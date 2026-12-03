@@ -81,7 +81,7 @@ def test_codex_timeout_closes_the_runtime_without_signals(monkeypatch, tmp_path)
         assert designer.session_id == 'timed'
 
 
-def test_sdk_schema_requires_the_definitions_array_without_changing_parser_optional_fields(monkeypatch,tmp_path):
+def test_sdk_schema_requires_optional_properties_without_changing_the_parser(monkeypatch, tmp_path):
     from gradscf.model.autoxc import CodexDesigner
     from gradscf.model.autoxc.candidate import PROPOSAL_SCHEMA
     seen=[]
@@ -93,3 +93,8 @@ def test_sdk_schema_requires_the_definitions_array_without_changing_parser_optio
     with CodexDesigner(cwd=tmp_path,kind='potential') as designer:designer.propose({})
     assert 'definitions' in seen[0]['required']
     assert 'definitions' not in PROPOSAL_SCHEMA['required']
+    orbital_item = seen[0]['properties']['orbital_terms']['items']
+    original_item = PROPOSAL_SCHEMA['properties']['orbital_terms']['items']
+    assert set(orbital_item['required']) == set(orbital_item['properties'])
+    assert orbital_item['properties']['scale']['type'] == ['number', 'null']
+    assert 'scale' not in original_item['required']

@@ -11,6 +11,7 @@ import time
 
 from gradscf.model.autoxc import Evaluation
 from gradscf.model.autoxc.history import source_digest, write_json
+from .ingredients import validate_pointwise_potential
 
 
 SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12',
@@ -136,7 +137,14 @@ class RemoteEvaluator:
             time.sleep(60 if queue_command is not None and not status else 10)
         raise TimeoutError('Full dataset preparation did not finish in time')
 
+    def validate_proposal(self, candidate):
+        policy = self.ready.get('policy', {})
+        if policy.get('design_space') in {'semilocal', 'pointwise'}:
+            validate_pointwise_potential(candidate, policy['features'],
+                                         orbital_terms=policy.get('orbital_terms', ()))
+
     def evaluate(self, candidate):
+        self.validate_proposal(candidate)
         digest = candidate.digest
         request = {'candidate': candidate.to_dict(), 'fingerprint': self.configuration['fingerprint']}
         (self.receipts/f'{digest}.request.json').write_text(json.dumps(request, indent=2)+'\n')

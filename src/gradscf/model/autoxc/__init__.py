@@ -1,7 +1,7 @@
 """Optional agent proposals around fixed, independently testable iKS evaluation."""
 from importlib import import_module
 
-_EXPORTS = {'Candidate': 'candidate', 'Parameter': 'candidate',
+_EXPORTS = {'Candidate': 'candidate', 'Parameter': 'candidate', 'OrbitalTerm': 'candidate',
             'CodexDesigner': 'codex', 'Evaluator': 'loop', 'Evaluation': 'loop', 'run': 'loop',
             'WYSelection':'selection','bind_local_potential':'bindings'}
 _SUBMODULES = ('swarm', 'workflows')
