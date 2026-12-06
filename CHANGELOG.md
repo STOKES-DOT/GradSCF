@@ -2,6 +2,13 @@
 
 ## Unreleased — GradSCF
 
+### Installation
+
+- Build the native CPU integral backend during source and editable installs.
+- Install `jax-xc` automatically on platforms with compatible upstream wheels.
+- Add the `model` extra for Flax-based XC, dispersion, and training.
+- Document the JAX and JAXLIB version requirements for the native FFI.
+
 ### Shared XC recipes and external functionals
 
 - Consolidate traditional functional recipes and local JAX energy, potential

@@ -1,4 +1,5 @@
 """Upstream parameter bindings and stable JAX-kernel compatibility fixes."""
+from importlib import import_module
 from functools import lru_cache, update_wrapper
 from types import FunctionType
 
@@ -341,7 +342,7 @@ def _safe_kernel_invoke(module):
 
 
 def _invoke_compatible(p, rho, r, mo=None):
-    from jax_xc import impl
+    impl = import_module("jax_xc.impl")
 
     if p.maple_name == "gga_x_wpbeh" and not isinstance(p.cam_omega, jax.core.Tracer) and p.cam_omega == 0.:
         return _wpbe_zero_omega_invoke(p, rho, r, mo)
@@ -420,8 +421,7 @@ def _parameter_reader(upstream):
 
 @lru_cache(maxsize=256)
 def _default_parameter_values(name, polarized):
-    import jax_xc
-    factory = getattr(jax_xc, name, None)
+    factory = getattr(import_module("jax_xc.functionals"), name, None)
     if not isinstance(factory, FunctionType) or "get_p" not in factory.__globals__:
         return ()
     values = []
@@ -440,8 +440,7 @@ def _default_parameter_values(name, polarized):
 
 @lru_cache(maxsize=256)
 def _parameter_names(name):
-    import jax_xc
-    factory = getattr(jax_xc, name, None)
+    factory = getattr(import_module("jax_xc.functionals"), name, None)
     return tuple(key for key in inspect.signature(factory).parameters if key != "polarized") if callable(factory) else ()
 
 

@@ -63,8 +63,8 @@ python -m gradscf.model.nnao.workflows.optimize --help
 至少需要十一轮完整记录，残缺轮次不参与判定。默认关闭，策略和历史随断点保存。
 判定复用已有 forward/backward 的能量，不增加 SCF 评分；在线均值并非最终保存参数上的整集能量。
 
-生产共享训练的来源校验要求 MACE 来自本地快照。公共模型的可选安装入口
-仍为 `GradSCF[nnao]`；源码快照不作为嵌套 Python 包打进 GradSCF wheel。
+生产共享训练的来源校验要求 MACE 来自本地快照。`gradscf[nnao]` 提供模型依赖，
+MACE-JAX 按 [NNAO 安装说明](NNAO.md#mace-api-and-optional-dependencies) 单独锁定提交。
 `tools/train_nnao_*.py` 等保留原命令行参数，仅调用这些模型内工作流。
 
 训练主体可直接导入，不依赖仓库 `tools/`：

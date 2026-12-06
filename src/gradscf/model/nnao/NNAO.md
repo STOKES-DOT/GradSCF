@@ -101,10 +101,12 @@ it is host-only and never merges chemically distinct atoms of one element.
 Install the optional stack in a dedicated environment:
 
 ```sh
-python -m pip install -e '.[nnao]'
+python -m pip install -e '.[nnao]' \
+    'mace_jax @ git+https://github.com/ACEsuit/mace-jax.git@19cf364a405fcf9f2f82590a98d61bc870e05881'
 ```
 
-The extra pins MACE-JAX to the upstream commit. Upstream requires JAX >=0.10,
+The extra installs the model dependencies. The separate MACE-JAX requirement
+retains the upstream commit pin. MACE-JAX requires JAX >=0.10,
 Flax NNX, cuEquivariance, and e3nn/PyTorch for CG constants even though neural
 execution and differentiation use JAX. No dependency installation is performed
 by importing GradSCF or by the adapter. Developers may instead install the

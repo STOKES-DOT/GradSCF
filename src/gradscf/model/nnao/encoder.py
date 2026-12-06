@@ -24,7 +24,7 @@ class MACEBasisModel(nnx.Module):
             from mace_jax.modules.models import MACE
             from mace_jax.modules.blocks import RealAgnosticInteractionBlock,RealAgnosticResidualInteractionBlock
         except ImportError as exc:
-            raise ImportError('MACEBasisModel requires the pinned mace_jax stack; install GradSCF[nnao] or the vendored src/gradscf/model/nnao/vendor/mace-jax project in a compatible environment.') from exc
+            raise ImportError('MACEBasisModel requires the pinned mace_jax stack; see the NNAO installation instructions for the pinned upstream or vendored project.') from exc
         from .initialization import FAMILY_GRID, direct_family_dimensions
         if basis_family not in {'szp3','szp3_direct','szp442_direct','szp663_direct','qvszps'} | FAMILY_GRID.keys():raise ValueError('Unknown basis_family.')
         self.basis_family=basis_family

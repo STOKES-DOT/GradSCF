@@ -1,5 +1,12 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = [
+  "setuptools>=68",
+  "wheel",
+  # Build with the FFI headers at the matching runtime floor.
+  "jaxlib==0.6.2; python_version < '3.14'",
+  "jaxlib==0.8.1; python_version == '3.14'",
+  "jaxlib==0.11.1; python_version >= '3.15'",
+]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -13,30 +20,39 @@ authors = [
   {name = "GradSCF developers"},
 ]
 dependencies = [
-  "jax>=0.4.14",
-  "jaxlib>=0.4.14",
-  "flax>=0.10.7,<0.11; python_version < '3.11'",
-  "flax>=0.12.0; python_version >= '3.11'",
+  "jax>=0.6.2; python_version < '3.14'",
+  "jaxlib>=0.6.2; python_version < '3.14'",
+  "jax>=0.8.1; python_version == '3.14'",
+  "jaxlib>=0.8.1; python_version == '3.14'",
+  "jax>=0.11.1; python_version >= '3.15'",
+  "jaxlib>=0.11.1; python_version >= '3.15'",
   "jaxtyping>=0.2.36",
   "numpy>=1.24",
   "optax>=0.2.6",
+  "jax-xc>=0.0.9; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version < '3.13'",
 ]
 
 [project.urls]
 Repository = "https://github.com/STOKES-DOT/GradSCF"
 
 [project.optional-dependencies]
+model = [
+  "flax>=0.10.7,<0.11; python_version < '3.11'",
+  "flax>=0.12.0; python_version >= '3.11'",
+]
 autoxc = ["openai-codex>=0.147.0", "scipy>=1.10"]
 symmetry = ["spglib>=2.0"]
-nnao = ["mace_jax @ git+https://github.com/ACEsuit/mace-jax.git@19cf364a405fcf9f2f82590a98d61bc870e05881"]
+nnao = ["gradscf[model]"]
 comparison-tests = ["pytest>=8.0", "pyscf>=2.3.0"]
 dev = [
   "pytest>=8.0",
+  "gradscf[model]",
 ]
 upstreams = [
   "jax-xc>=0.0.9",
 ]
 reproducibility = [
+  "gradscf[model]",
   "h5py>=3.8",
   "jax-xc>=0.0.9",
   "matplotlib>=3.7",

@@ -9,7 +9,7 @@ Hosts the machine-learned model code:
 
 Note: the vendored ``mace_jax`` upstream project ships inside
 ``gradscf/model/nnao/vendor/mace-jax`` but remains a separate top-level package at
-runtime (installed via the ``nnao`` extra); its sources are unchanged.
+runtime; install the pinned upstream as described in ``nnao/NNAO.md``.
 """
 
 from __future__ import annotations

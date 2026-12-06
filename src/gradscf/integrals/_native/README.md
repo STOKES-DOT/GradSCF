@@ -32,12 +32,17 @@ remain unmodified; adaptations belong in `patches/`.
 - `vendor/`: pinned, unmodified upstream C sources, licenses and checksums.
 - `include/`, `exports.*`, `CMakeLists.txt`: build configuration and ABI exports.
 - `patches/`: documentation of upstream adaptations.
-- `build/`, `lib/`: generated build products, excluded from Git and packaging.
+- `build/`, `lib/`: generated build products outside version control.
 
-Source distributions and wheels include the
-native sources; compiled libraries are built locally for the installed JAX.
+Source distributions include the pinned native sources. A source install
+builds a platform wheel with the private shared library. Editable installs
+place the generated library in `lib/` within the checkout. Isolated builds use
+the XLA FFI headers of the minimum `jaxlib` pinned in `pyproject.toml` for
+the active Python version. Linux builds need an
+LP64 BLAS development library, and the installed library needs its BLAS
+runtime. macOS builds use Accelerate.
 
-## Offline source build
+## Manual rebuild
 
 From the repository root, with JAX, CMake >= 3.20 and a C99/C++17 compiler already
 installed:
@@ -52,8 +57,8 @@ nothing and writes generated headers/object files under `src/gradscf/integrals/_
 private library goes into `src/gradscf/integrals/_native/lib/`. Both output directories
 are ignored by Git. An installed editable package does not need `PYTHONPATH`.
 Rebuild against the installed JAX headers after changing JAX versions.
-Linux and macOS are supported build targets; no binary wheels are provided by
-this initial source build. `--jobs` defaults to 2 for compilation only. Integral
+Linux and macOS are supported build targets. `--jobs` defaults to 2 for
+compilation only. Integral
 evaluation is serial by default and does not modify process-wide threading settings.
 
 ## Parameter VJP threading and reuse
