@@ -74,6 +74,31 @@ def test_frozen_energy_only_pt2_fit_is_shared_by_all_molecules():
     assert samples['x']['xc_energy_hartree'] == -1.
 
 
+def test_stationarity_score_uses_energy_first_weights():
+    from gradscf.model.autoxc.workflows.xc100.inverse_reward import score_with_stationarity
+
+    errors, points = score_with_stationarity(
+        wu_yang_gap=.002, xc_energy_error=-.002, rotation_norm2=.0002,
+        density_l1=.01, density_l2=.01, electrons=2)
+    assert errors == dict(wu_yang=.001, energy=.001, brillouin=.0001,
+                          density_l1=.01, density_l2=.01)
+    assert points == dict(wu_yang=15., energy=30., brillouin=2.5, density=2.5)
+
+    _, maximum = score_with_stationarity(
+        wu_yang_gap=-1e-12, xc_energy_error=0., rotation_norm2=0.,
+        density_l1=0., density_l2=0., electrons=1)
+    assert maximum == dict(wu_yang=30., energy=60., brillouin=5., density=5.)
+
+
+def test_stationarity_score_rejects_invalid_residuals():
+    import pytest
+    from gradscf.model.autoxc.workflows.xc100.inverse_reward import score_with_stationarity
+
+    with pytest.raises(ValueError, match='residual'):
+        score_with_stationarity(wu_yang_gap=0., xc_energy_error=0., rotation_norm2=-.001,
+                                density_l1=0., density_l2=0., electrons=1)
+
+
 def test_q_path_energy_scales_raw_density_gradient_and_laplacian():
     import jax.numpy as jnp
     import numpy as np

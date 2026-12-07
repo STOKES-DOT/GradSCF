@@ -45,11 +45,19 @@ def fermi_occupations(energies, nelec, temperature, kweights):
     def residual(mu):
         z=(mu[:,None,None]-e)/safe_t
         filled=z>0
-        # Subtract the integer reference before adding exponentially small
-        # electron/hole tails. Direct sum(f)-N loses the gap chemical potential.
-        tails=jnp.where(filled,-_fermi(-z),_fermi(z))
+        # Subtract the occupied count before adding electron/hole tails.
+        # Rescale both terms in a wide gap, where the tails and their slope
+        # could otherwise underflow. The scaling cancels in the implicit JVP.
+        log_tails=jax.nn.log_sigmoid(jnp.where(filled,-z,z))
         reference=jnp.einsum('k,skn->s',w,filled.astype(e.dtype))-target
-        return reference+jnp.einsum('k,skn->s',w,tails)
+        log_reference=jnp.log(jnp.abs(reference))
+        scale=jnp.minimum(0.,jnp.maximum(log_reference,jnp.max(log_tails,axis=(1,2))+32))
+        scale=jax.lax.stop_gradient(scale)
+        tails=jnp.where(filled,-1.,1.)*jnp.exp(log_tails-scale[:,None,None])
+        # Cap the scale factor in the count term so exact zero stays finite.
+        log_max=jnp.log(jnp.finfo(e.dtype).max)-2
+        count_term=reference*jnp.exp(jnp.minimum(-scale,log_max))
+        return count_term+jnp.einsum('k,skn->s',w,tails)
     margin = jnp.maximum(1.,64*safe_t)
     mu,ok = bisect(residual, e.min(axis=(1,2))-margin, e.max(axis=(1,2))+margin)
     slope=jax.jvp(residual,(mu,),(jnp.ones_like(mu),))[1]
@@ -67,11 +75,12 @@ def fermi_occupations(energies, nelec, temperature, kweights):
     return Occupations(f*mask,mu*mask,jnp.einsum('k,skn->',w,entropy)*mask,valid)
 
 
-def fermi_density(fock, overlap, nelec, temperature, kweights):
-    """Generalized Hermitian Fermi matrix; first density AD is safe at degeneracy."""
+def fermi_density(fock, overlap, nelec, temperature, kweights, *, return_spectrum=False):
+    """Generalized Hermitian Fermi matrix; optionally return its orbital energies."""
     x = jnp.linalg.inv(jnp.linalg.cholesky(overlap)).conj().swapaxes(-1,-2)
     orth = x.conj().swapaxes(-1,-2)@fock@x
-    result = fermi_occupations(jnp.linalg.eigvalsh(orth),nelec,temperature,kweights)
+    energies = jnp.linalg.eigvalsh(orth)
+    result = fermi_occupations(energies,nelec,temperature,kweights)
     n = fock.shape[-1]
     def spin(a,mu,count):
         mu = jnp.where(jnp.isfinite(mu),mu,0.)
@@ -80,7 +89,8 @@ def fermi_density(fock, overlap, nelec, temperature, kweights):
                                                    divided_difference=_fermi_divided_difference))(a)
         return jnp.where(count==0,0.,jnp.where(count==n,jnp.eye(n),matrix))
     matrix = jax.vmap(spin)(orth,result.chemical_potential,jnp.asarray(nelec))
-    return (x@matrix@x.conj().swapaxes(-1,-2))*jnp.where(result.converged,1.,jnp.nan),result
+    density = (x@matrix@x.conj().swapaxes(-1,-2))*jnp.where(result.converged,1.,jnp.nan)
+    return (density, result, energies) if return_spectrum else (density, result)
 
 
 def _fermi_divided_difference(values, params):

@@ -7,6 +7,34 @@ import numpy as np
 WEIGHTS = dict(wu_yang=40., energy=30., density_l1=15., density_l2=15.)
 SCALES = dict(wu_yang=.001, energy=.001, density_l1=.01, density_l2=.01)
 
+STATIONARITY_WEIGHTS = dict(wu_yang=30., energy=60., brillouin=5., density=5.)
+STATIONARITY_SCALES = {**SCALES, 'brillouin': 1e-4}
+STATIONARITY_GAP_FLOOR = .05
+
+
+def score_with_stationarity(*, wu_yang_gap, xc_energy_error, rotation_norm2,
+                            density_l1, density_l2, electrons):
+    """Score four frozen-reference targets on a 100 point scale.
+
+    rotation_norm2 is Chen et al.'s sum of squared first-order orbital
+    rotations. The variational gap, XC error and rotation sum are normalized
+    per electron. The density category averages the L1 and L2 scores.
+    """
+    if not np.isfinite(electrons) or electrons <= 0:
+        raise ValueError('The score requires a positive electron count')
+    if not np.isfinite(wu_yang_gap) or wu_yang_gap < -1e-8:
+        raise ValueError('Invalid frozen variational gap')
+    errors = dict(wu_yang=max(0., wu_yang_gap)/electrons,
+                  energy=abs(xc_energy_error)/electrons,
+                  brillouin=rotation_norm2/electrons,
+                  density_l1=density_l1, density_l2=density_l2)
+    if any(not np.isfinite(value) or value < 0 for value in errors.values()):
+        raise ValueError('Invalid frozen-reference residual')
+    fractions = {key: 1/(1+value/STATIONARITY_SCALES[key]) for key, value in errors.items()}
+    fractions['density'] = (fractions['density_l1']+fractions['density_l2'])/2
+    points = {key: weight*fractions[key] for key, weight in STATIONARITY_WEIGHTS.items()}
+    return errors, points
+
 
 def _fit_energy_coefficient(candidate, samples, references, parameters):
     names = candidate.energy_only_parameters if candidate is not None else ()
