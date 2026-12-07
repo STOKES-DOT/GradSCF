@@ -11,7 +11,7 @@ from gradscf.solvers.eigen.spectral import inverse_sqrt
 from test_potential import grid, functions
 
 
-def manufactured(layout='rks', basis_function=functions, nparam=2):
+def manufactured(layout='rks', basis_function=functions, nparam=2, *, spin_counts=(1, 1)):
     s = jnp.array([[1.1, .05], [.05, .9]])
     basis = iks.Potential(grid(), s, basis_function, nparam, params=.2, layout=layout)
     base = jnp.diag(jnp.array([-.4, .3]))
@@ -24,10 +24,22 @@ def manufactured(layout='rks', basis_function=functions, nparam=2):
     x = inverse_sqrt(s, 1e-12)
     _, u = jnp.linalg.eigh(x@f@x)
     c = x@u
-    occ = jnp.array([2., 0.]) if layout == 'rks' else jnp.array([[1., 0.], [1., 0.]])
+    occ = (jnp.array([2., 0.]) if layout == 'rks' else
+           jnp.arange(2)[None, :] < jnp.asarray(spin_counts)[:, None])
     d = (c*occ[..., None, :])@c.swapaxes(-1, -2)
-    target = iks.Target(d, s, (1, 1) if layout == 'uks' else 2, layout=layout)
+    target = iks.Target(d, s, spin_counts if layout == 'uks' else 2, layout=layout)
     return target, basis, base
+
+
+@pytest.mark.parametrize('method', ['wu_yang', 'density_match'])
+def test_zero_temperature_inverse_with_an_empty_spin(method):
+    target, basis, base = manufactured('uks', spin_counts=(1, 0))
+    result = iks.invert(target, basis, base, method=method, regularization=0.,
+                        tolerance=1e-7, gradient_tolerance=1e-10)
+    assert result.valid and result.reference.integer_occupations
+    np.testing.assert_allclose(result.density, target.density, atol=2e-6, rtol=0.)
+    np.testing.assert_array_equal(result.potential_coefficients[1], 0.)
+    np.testing.assert_allclose(result.fock[1], base[1], atol=1e-14, rtol=0.)
 
 
 @pytest.mark.parametrize('layout', ['rks', 'uks'])

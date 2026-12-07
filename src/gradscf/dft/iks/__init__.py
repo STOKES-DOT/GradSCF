@@ -5,12 +5,13 @@ from .reference import Reference
 from .orbital import OrbitalReference
 from .thermal import InversionResult
 from .inverse import invert
+from .iuks import iuks
 from .assessment import (Evaluation, XCReferenceEvaluation, evaluate, evaluate_xc_energy,
                          xc_energy_loss, energy_function, hybrid_xc_energy_function)
 from .objectives import loss, potential_error
 
 __all__ = ['Target', 'Potential', 'constant_potential', 'project_potential', 'project_potential_pullback', 'Reference', 'OrbitalReference',
-           'InversionResult', 'invert', 'Evaluation', 'XCReferenceEvaluation', 'evaluate',
+           'InversionResult', 'invert', 'iuks', 'Evaluation', 'XCReferenceEvaluation', 'evaluate',
            'evaluate_xc_energy', 'xc_energy_loss', 'energy_function',
            'hybrid_xc_energy_function',
            'loss', 'potential_error']
