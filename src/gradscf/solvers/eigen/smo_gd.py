@@ -1,7 +1,7 @@
 """Matrix-free SMO-GD for stable real or complex RPA.
 
-The compact charge-conjugation basis implements the swapped-metric
-projection of Cianchino et al., J. Chem. Phys. 165, 224107 (2026),
+The real parity and complex charge-conjugation bases implement the
+swapped-metric projection of Cianchino et al., J. Chem. Phys. 165, 224107 (2026),
 https://doi.org/10.1063/5.0349464.
 """
 
@@ -31,6 +31,8 @@ class SMOGDResult(NamedTuple):
 
 
 def _normalize_basis(vectors, images, epsilon):
+    if vectors.shape[1] == 0:
+        return vectors, images
     gram = np.asarray((vectors.conj().T @ images).real)
     values, rotation = np.linalg.eigh((gram + gram.T) * .5)
     threshold = 64 * epsilon * float(np.max(np.abs(values)))
@@ -104,10 +106,14 @@ def _physical_ritz(basis, images, coefficients, reciprocal, atol):
     norm_x = jnp.sum(jnp.abs(x)**2, axis=0)
     norm_y = jnp.sum(jnp.abs(y)**2, axis=0)
     metric_norm = norm_x - norm_y
-    metric_tol = 64 * jnp.finfo(values.dtype).eps * jnp.maximum(1., norm_x + norm_y)
-    converged = (jnp.isfinite(residuals) & (residuals <= atol)
-                 & (metric_norm > 0) & (jnp.abs(metric_norm - 1.) <= metric_tol))
+    converged = _converged(residuals, metric_norm, norm_x + norm_y, atol)
     return values, x, y, rx, ry, residuals, converged
+
+
+def _converged(residuals, metric_norm, euclidean_norm_squared, atol):
+    metric_tol = 64 * jnp.finfo(residuals.dtype).eps * jnp.maximum(1., euclidean_norm_squared)
+    return (jnp.isfinite(residuals) & (residuals <= atol)
+            & (metric_norm > 0) & (jnp.abs(metric_norm - 1.) <= metric_tol))
 
 
 @jax.jit
@@ -115,6 +121,104 @@ def _orthogonalize_correction(basis, images, trial):
     for _ in range(2):
         trial -= basis @ (images.conj().T @ trial).real
     return trial, jnp.linalg.norm(trial, axis=0)
+
+
+
+def _select_corrections(trial, norms, space, epsilon):
+    norms = np.asarray(norms)
+    usable = np.flatnonzero(norms > 64 * epsilon * max(1., float(np.max(norms))))[:space]
+    return trial[:, usable] / norms[usable]
+
+
+@jax.jit
+def _real_overlap_blocks(plus, minus, plus_extension, minus_extension):
+    return (plus.T @ minus_extension, plus_extension.T @ minus,
+            plus_extension.T @ minus_extension)
+
+
+@jax.jit
+def _real_ritz(plus, minus, h_plus, h_minus, left, right, reciprocal, atol):
+    values = 1. / reciprocal
+    norm = jnp.sqrt(2 * reciprocal)
+    left, right = left / norm, right / norm
+    p, m = plus @ left, minus @ right
+    rp, rm = h_plus @ left - m * values, h_minus @ right - p * values
+    residuals = jnp.sqrt(jnp.sum(rp**2 + rm**2, axis=0))
+    metric_norm = 2 * jnp.sum(p * m, axis=0)
+    converged = _converged(residuals, metric_norm, jnp.sum(p**2 + m**2, axis=0), atol)
+    return values, p, m, rp, rm, residuals, converged
+
+
+@jax.jit
+def _real_corrections(rp, rm, values, active, diagonal, floor):
+    rp, rm = rp[:, active], rm[:, active]
+    if diagonal is None:
+        return -rp, -rm
+    # Apply the same physical X/Y diagonal preconditioner in parity coordinates.
+    omega = values[active][None, :]
+    dx = -(rp + rm) / _nonzero_denominator(diagonal[:, None] - omega, floor)
+    dy = -(rp - rm) / _nonzero_denominator(diagonal[:, None] + omega, floor)
+    return .5 * (dx + dy), .5 * (dx - dy)
+
+
+def _solve_real(ao, bo, initial, *, diagonal, floor, epsilon, width, nroots, atol, maxiter,
+                complex_dtype):
+    # P=(X+Y)/sqrt(2), M=(X-Y)/sqrt(2). The Hessian is diagonal
+    # in these sectors, and the physical metric swaps them.
+    av, bv = ao.apply(initial), bo.apply(initial)
+    plus, h_plus = _normalize_basis(initial, av + bv, epsilon)
+    minus, h_minus = _normalize_basis(initial, av - bv, epsilon)
+    overlap = np.asarray(plus.T @ minus)
+    matvec_count = 2 * initial.shape[1]
+    restarts = 0
+    for iteration in range(1, maxiter + 1):
+        # A thin SVD of U.T @ V pairs the two Ritz coefficient blocks.
+        # The sector sizes may differ after rank deflation.
+        left, reciprocal, right_t = np.linalg.svd(overlap, full_matrices=False)
+        if (reciprocal.size < nroots
+                or reciprocal[nroots - 1] <= 64 * epsilon * np.linalg.norm(reciprocal)):
+            raise ArithmeticError("SMO-GD trial space has too few positive metric pairs.")
+        left, reciprocal, right = left[:, :nroots], reciprocal[:nroots], right_t[:nroots].T
+        values, p, m, rp, rm, residuals, converged = _real_ritz(
+            plus, minus, h_plus, h_minus, left, right, reciprocal, atol
+        )
+        active = np.flatnonzero(~np.asarray(converged))
+        if active.size == 0 or iteration == maxiter:
+            break
+
+        if max(plus.shape[1], minus.shape[1]) + active.size > width:
+            left_device, right_device = jnp.asarray(left), jnp.asarray(right)
+            plus, h_plus = plus @ left_device, h_plus @ left_device
+            minus, h_minus = minus @ right_device, h_minus @ right_device
+            overlap = left.T @ overlap @ right
+            restarts += 1
+
+        dp, dm = _real_corrections(rp, rm, values, active, diagonal, floor)
+        dp, p_norms = _orthogonalize_correction(plus, h_plus, dp)
+        dm, m_norms = _orthogonalize_correction(minus, h_minus, dm)
+        dp = _select_corrections(dp, p_norms, width - plus.shape[1], epsilon)
+        dm = _select_corrections(dm, m_norms, width - minus.shape[1], epsilon)
+        count = dp.shape[1] + dm.shape[1]
+        if count == 0:
+            break
+
+        packed = jnp.concatenate((dp, dm), axis=1)
+        av, bv = ao.apply(packed), bo.apply(packed)
+        split = dp.shape[1]
+        p_ext, hp_ext = _normalize_basis(dp, av[:, :split] + bv[:, :split], epsilon)
+        m_ext, hm_ext = _normalize_basis(dm, av[:, split:] - bv[:, split:], epsilon)
+        matvec_count += count
+        if p_ext.shape[1] + m_ext.shape[1] == 0:
+            break
+
+        cross_pm, cross_mp, extension = map(np.asarray, _real_overlap_blocks(plus, minus, p_ext, m_ext))
+        overlap = np.block([[overlap, cross_pm], [cross_mp, extension]])
+        plus, h_plus = jnp.concatenate((plus, p_ext), axis=1), jnp.concatenate((h_plus, hp_ext), axis=1)
+        minus, h_minus = jnp.concatenate((minus, m_ext), axis=1), jnp.concatenate((h_minus, hm_ext), axis=1)
+
+    x = ((p + m) / sqrt(2.)).astype(complex_dtype)
+    y = ((p - m) / sqrt(2.)).astype(complex_dtype)
+    return SMOGDResult(values, x, y, residuals, converged, iteration, matvec_count, restarts)
 
 
 def solve_smo_gd(a, b, *, nroots=1, atol=1e-9, maxiter=100,
@@ -130,9 +234,10 @@ def solve_smo_gd(a, b, *, nroots=1, atol=1e-9, maxiter=100,
     other subspace solvers, residual convergence alone does not certify
     coverage of an invariant sector absent from a supplied guess.
 
-    max_subspace counts columns of the compact real-linear parity space.
-    Two starting columns are used per X-only guess. matvec_count counts
-    compact Hessian columns, including all calls used to expand the basis.
+    max_subspace counts the total parity columns, split evenly between
+    sectors for real operators and real guesses. Two starting columns are
+    used per X-only guess. matvec_count counts Hessian columns, including
+    the two initial sectors that can share real A and B applications.
     """
     ao, bo = as_operator(a), as_operator(b)
     if ao.shape[0] != ao.shape[1] or bo.shape != ao.shape:
@@ -155,6 +260,10 @@ def solve_smo_gd(a, b, *, nroots=1, atol=1e-9, maxiter=100,
     epsilon = jnp.finfo(real_dtype).eps
     real_operator = not jnp.issubdtype(dtype, jnp.complexfloating)
     diagonal = None if ao.diagonal is None else jnp.asarray(ao.diagonal, dtype=dtype).real
+    real_parity = real_operator and (
+        initial_vectors is None or not jnp.iscomplexobj(jnp.asarray(initial_vectors))
+    )
+    guess_dtype = real_dtype if real_parity else complex_dtype
     if initial_vectors is None:
         if diagonal is None:
             indices = jnp.arange(nroots)
@@ -164,16 +273,22 @@ def solve_smo_gd(a, b, *, nroots=1, atol=1e-9, maxiter=100,
             coupling = jnp.abs(bo.diagonal)
             # Positive frequencies of isolated diagonal RPA blocks.
             indices = jnp.argsort((diagonal - coupling) * (diagonal + coupling))[:nroots]
-        initial = (jnp.arange(n)[:, None] == indices[None, :]).astype(complex_dtype)
+        initial = (jnp.arange(n)[:, None] == indices[None, :]).astype(guess_dtype)
         if nroots < min(n, width // 2):
             # Explore sectors orthogonal to the canonical transitions.
             support = np.random.default_rng(0).standard_normal((n, 1))
-            initial = jnp.concatenate((initial, jnp.asarray(support, dtype=complex_dtype)), axis=1)
+            initial = jnp.concatenate((initial, jnp.asarray(support, dtype=guess_dtype)), axis=1)
     else:
-        initial = jnp.asarray(initial_vectors, dtype=complex_dtype)
+        initial = jnp.asarray(initial_vectors, dtype=guess_dtype)
         if (initial.ndim != 2 or initial.shape[0] != n
                 or not nroots <= initial.shape[1] <= width // 2):
             raise ValueError("SMO-GD X-only guesses must fit the requested parity space.")
+
+    floor = None if diagonal is None else jnp.fmax(1e-8, 64 * epsilon * jnp.max(jnp.abs(diagonal)))
+    if real_parity:
+        return _solve_real(ao, bo, initial, diagonal=diagonal, floor=floor, epsilon=epsilon,
+                           width=width // 2, nroots=nroots, atol=atol, maxiter=maxiter,
+                           complex_dtype=complex_dtype)
 
     def hessian(block):
         # Q(v) = [v;v*]/sqrt(2), so H Q(v) = Q(A v + B v*).
@@ -188,8 +303,6 @@ def solve_smo_gd(a, b, *, nroots=1, atol=1e-9, maxiter=100,
     matvec_count = trial.shape[1]
     basis, images = _normalize_basis(trial, hessian(trial), epsilon)
     metric = np.asarray(_project_metric(basis))
-    if diagonal is not None:
-        floor = jnp.fmax(1e-8, 64 * epsilon * jnp.max(jnp.abs(diagonal)))
     restarts = 0
     for iteration in range(1, maxiter + 1):
         coefficients, reciprocal = _paired_ritz(metric, nroots, epsilon)
@@ -216,12 +329,9 @@ def solve_smo_gd(a, b, *, nroots=1, atol=1e-9, maxiter=100,
             restarts += 1
 
         trial, norms = _orthogonalize_correction(basis, images, trial)
-        norms = np.asarray(norms)
-        usable = np.flatnonzero(norms > 64 * epsilon * max(1., float(np.max(norms))))
-        usable = usable[:width-basis.shape[1]]
-        if not usable.size:
+        trial = _select_corrections(trial, norms, width - basis.shape[1], epsilon)
+        if trial.shape[1] == 0:
             break
-        trial = trial[:, usable] / norms[usable]
         matvec_count += trial.shape[1]
         extension, h_extension = _normalize_basis(trial, hessian(trial), epsilon)
         if extension.shape[1] == 0:
