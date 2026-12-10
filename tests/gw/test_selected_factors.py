@@ -71,3 +71,38 @@ def test_packed_ri_bounds_ao_unpacking_and_preserves_ad(monkeypatch):
     actual_gradient = jax.jit(jax.grad(lambda t: loss(t, True)))(t)
     expected_gradient = jax.grad(lambda t: loss(t, False))(t)
     np.testing.assert_allclose(actual_gradient, expected_gradient, rtol=1e-12, atol=1e-12)
+
+
+def test_native_streamed_windows_and_screening_match_whiten_first():
+    from gradscf import integrals
+    from gradscf.gw.integrals import prepare_restricted, prepare_streamed_restricted, screen_restricted
+
+    atom = "O 0 0 0; H 0 .75 .58; H 0 -.75 .58"
+    orbital, parameters = integrals.prepare_basis(atom, "sto-3g", cart=False)
+    auxiliary, aux_parameters = integrals.prepare_basis(atom, "weigend", cart=False)
+    ri = integrals.make_auxiliary_plan(orbital, auxiliary)
+    n = orbital.nao
+    rng = np.random.default_rng(72)
+    c = jnp.asarray(np.linalg.qr(rng.standard_normal((n, n)))[0])
+    e = jnp.linspace(-1., 1., n)
+    v_mf = jnp.diag(e/3)
+    # G deliberately omits two reference occupied orbitals used in exchange.
+    controls = dict(nocc=3, orbs=(6, 1), g_orbitals=(5, 2, 4),
+                    screening_occupied=(2, 0), screening_virtual=(6, 4),
+                    nw=8, v_mf=v_mf)
+    packed = prepare_restricted(ri.factors(parameters, aux_parameters), c, e,
+                                 fock=v_mf, hcore=v_mf, density=v_mf, **controls)
+    streamed = prepare_streamed_restricted(ri, parameters, aux_parameters, c, e, **controls)
+    for name in packed["vertices"]:
+        np.testing.assert_allclose(streamed["vertices"][name], packed["vertices"][name],
+                                   atol=2e-12, rtol=1e-11)
+    np.testing.assert_allclose(streamed["delta_v"], packed["delta_v"], atol=2e-12, rtol=1e-11)
+
+    def screened(t, data):
+        pairs = e[jnp.array([2, 0])] + .03*t, e[jnp.array([6, 4])] - .02*t
+        return screen_restricted(data, pairs, jnp.array([0., .3, 1.2]))
+
+    expected = jax.jvp(lambda t: screened(t, packed), (0.,), (1.,))
+    actual = jax.jvp(lambda t: screened(t, streamed), (0.,), (1.,))
+    for lhs, rhs in zip(actual, expected):
+        np.testing.assert_allclose(lhs, rhs, atol=2e-12, rtol=1e-10)

@@ -58,6 +58,17 @@ remain resident through preparation and the native independent fit produces
 the complete packed tensor. Both the dense and packed array paths retain
 the same Coulomb metric and CD equations.
 
+## Streamed native RI
+
+`gw.GW(mf, method="g0w0").density_fit("weigend", streamed=True)` builds the
+selected molecular RI vertices from raw native auxiliary-shell blocks. The
+AO→MO projection precedes whitening with the complete auxiliary Coulomb
+metric. The restricted G0W0, evGW and evGW0 facade paths can use this
+fixed-geometry preparation. The prepared vertices and CD solver keep the
+usual array response rules. BSE export requires selecting the dense or
+packed independent RI representation so the full AO/MO factors are
+available.
+
 ## Quasiparticle diagnostics and provenance
 
 `GWResult` records QP energies, self-energy, residuals, computed/converged masks,

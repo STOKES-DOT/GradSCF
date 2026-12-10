@@ -7,6 +7,7 @@ RI factors may also be cached at fixed exponents and projected in JAX.
 
 from dataclasses import dataclass
 import hashlib
+from numbers import Integral
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -150,6 +151,40 @@ class AuxiliaryPlan:
         metric = evaluate(atm, bas, env, (m, m), layout=2, **kwargs)
         three = evaluate(atm, bas, env, (m, n * (n + 1) // 2), layout=3, **kwargs)
         return metric, three
+
+    def _auxiliary_shell_widths(self):
+        return tuple(nc * ((l+1)*(l+2)//2 if self.orbital.cart else 2*l+1)
+                     for l, nc in zip(self.auxiliary.angular_momenta,
+                                      self.auxiliary.contraction_counts))
+
+    def three_center_blocks(self, parameters, auxiliary_parameters, *, max_rows):
+        """Yield unwhitened packed AO-pair blocks in auxiliary shell order.
+
+        Use the complete ATM/ENV tables and restrict only the BAS rows
+        of the auxiliary shells. This is a fixed-basis native value path.
+        """
+        from gradscf.integrals.backends.native.density_fitting import evaluate
+
+        if isinstance(max_rows, bool) or not isinstance(max_rows, Integral) or max_rows < 1:
+            raise ValueError("max_rows must be a positive integer")
+        cart = self.orbital.cart
+        widths = self._auxiliary_shell_widths()
+        if max(widths) > max_rows:
+            raise ValueError("Three-center workspace must fit one complete auxiliary shell")
+        offsets = np.concatenate(([0], np.cumsum(widths)))
+        atm, bas, env = self._pack(parameters, auxiliary_parameters)
+        bas = np.asarray(bas)
+        split = len(self.orbital.angular_momenta)
+        n = self.orbital.nao
+        npair = n*(n+1)//2
+        first = 0
+        while first < len(widths):
+            last = int(np.searchsorted(offsets, offsets[first]+max_rows, side="right")-1)
+            block_basis = np.concatenate((bas[:split], bas[split+first:split+last]), axis=0)
+            rows = int(offsets[last]-offsets[first])
+            yield evaluate(atm, block_basis, env, (rows, npair), layout=3,
+                           cart=cart, split=split)
+            first = last
 
     def metric_factor(self, parameters, auxiliary_parameters, *, lindep=1e-12):
         """Cache the 2c metric only, for repeated 3c evaluations at fixed geometry.

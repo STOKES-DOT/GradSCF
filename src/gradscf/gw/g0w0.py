@@ -442,7 +442,8 @@ def g0w0_cd_restricted(
             raise ValueError("qp_initial must be a real (nmo,) spectrum")
         if linearized or evaluate_only:
             raise ValueError("qp_initial requires a nonlinear QP solve")
-    if df_factors is None:
+    streamed = df_factors is None and _preparation is not None and "vertices" in _preparation
+    if df_factors is None and not streamed:
         if resolvent_expansion or any(x is not None for x in (wmn_fixed, wmn_static_fixed, resolvent_data_fixed)):
             raise NotImplementedError("Conventional four-center GW does not accept factor-based cached/resolvent screening")
         from .conventional import g0w0_conventional
@@ -461,7 +462,7 @@ def g0w0_cd_restricted(
         raise ValueError("Supply exactly one integral representation")
     mo_energy = jnp.asarray(mo_energy, dtype=jnp.float64)
     mo_coeff = jnp.asarray(mo_coeff, dtype=jnp.float64)
-    df_factors = jnp.asarray(df_factors)
+    df_factors = None if streamed else jnp.asarray(df_factors)
     nocc = int(nocc)
     nmo = mo_energy.shape[0]
     if screening_config is not None:
@@ -480,9 +481,11 @@ def g0w0_cd_restricted(
     oi = _window_indices(screening_occupied, range(nocc), "screening_occupied")
     va = _window_indices(screening_virtual, range(nocc, nmo), "screening_virtual")
     oi_array, va_array = jnp.asarray(oi, dtype=jnp.int32), jnp.asarray(va, dtype=jnp.int32)
-    selected = not (resolvent_expansion or resolvent_data_fixed is not None
-                    or wmn_fixed is not None or wmn_static_fixed is not None
-                    or jnp.iscomplexobj(df_factors))
+    full_screening = (resolvent_expansion or resolvent_data_fixed is not None
+                      or wmn_fixed is not None or wmn_static_fixed is not None)
+    if streamed and full_screening:
+        raise ValueError("Streamed selected RI requires the direct selected-window screening path")
+    selected = not (full_screening or (not streamed and jnp.iscomplexobj(df_factors)))
     prepared = None
     if selected:
         from .integrals import prepare_restricted, screen_restricted

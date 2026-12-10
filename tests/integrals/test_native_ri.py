@@ -62,10 +62,25 @@ def test_unrestricted_facade_density_fit_matches_reference():
     from pyscf import gto as pgto,scf as pscf
     from gradscf import gto,scf
     atom='N 0 0 0; H 0 .8 .6; H 0 -.8 .6'
-    mol=gto.M(atom=atom,basis='sto-3g',spin=1)
+    mol=gto.M(atom=atom,basis='sto-3g',spin=1,cart=True)
     mf=scf.UHF(mol).density_fit('def2-universal-jkfit')
     mf.conv_tol=1e-11;mf.max_cycle=150;energy=mf.kernel()
     ref=pscf.UHF(pgto.M(atom=atom,basis='sto-3g',spin=1,cart=True,verbose=0)).density_fit('def2-universal-jkfit')
     ref.init_guess='1e';ref.conv_tol=1e-12;ref.max_cycle=150;expected=ref.kernel()
     assert mf.converged and ref.converged
     np.testing.assert_allclose(energy,expected,atol=1e-8,rtol=0)
+
+
+@pytest.mark.parametrize("cart", [False, True])
+def test_native_three_center_blocks_match_full_shell_order(cart):
+    atom = "O 0 0 0; H 0 .75 .58; H 0 -.75 .58"
+    orbital, parameters = integrals.prepare_basis(atom, "6-31g(d)", cart=cart)
+    auxiliary, aux_parameters = integrals.prepare_basis(
+        atom, "def2-universal-jkfit", cart=cart
+    )
+    plan = integrals.make_auxiliary_plan(orbital, auxiliary)
+    _, expected = plan.evaluate(parameters, aux_parameters)
+    blocks = list(plan.three_center_blocks(parameters, aux_parameters, max_rows=16))
+    assert len(blocks) > 1
+    assert all(block.shape[0] <= 16 for block in blocks)
+    np.testing.assert_allclose(jnp.concatenate(blocks), expected, rtol=0, atol=2e-13)

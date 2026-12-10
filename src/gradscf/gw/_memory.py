@@ -29,13 +29,15 @@ def factor_promotion_bytes(factors, dtype):
 
 
 def plan_gw(factors, coefficients, *, nocc, n_targets, n_g, screening_shape, nw,
-            max_memory=DEFAULT_MAX_MEMORY_MB, reserved_bytes=0, screening_config=None):
+            max_memory=DEFAULT_MAX_MEMORY_MB, reserved_bytes=0, screening_config=None,
+            naux=None):
     """Reserve selected vertices, screening data and complex dense solve work.
 
     Caller-owned F/h/D/energies belong in reserved_bytes. Factor preparation
     and nonlinear response have different lifetimes; this plan covers the
     selected molecular forward kernels, not arbitrary outer AD/model state or
     compiler/allocator residency. Mandatory outputs are never truncated.
+    Pass naux with factors=None for a source that supplies MO vertices directly.
     """
     maximum = validate_memory_mb(max_memory)
     reserved = validate_reserved_bytes(reserved_bytes)
@@ -43,13 +45,19 @@ def plan_gw(factors, coefficients, *, nocc, n_targets, n_g, screening_shape, nw,
         validate_reserved_bytes(x, name=name) for x, name in
         ((nocc, "nocc"), (n_targets, "n_targets"), (n_g, "n_g"), (nw, "nw")))
     no, nv = (validate_reserved_bytes(x, name="screening dimension") for x in screening_shape)
-    q = factors.shape[0]
-    item = np.dtype(np.result_type(factors.dtype, coefficients.dtype)).itemsize
+    if factors is None:
+        q = validate_reserved_bytes(naux, name="streamed auxiliary rank")
+        dtype = np.dtype(coefficients.dtype)
+        promoted = 0
+    else:
+        q = factors.shape[0]
+        dtype = np.dtype(np.result_type(factors.dtype, coefficients.dtype))
+        promoted = factor_promotion_bytes(factors, dtype)
+    item = dtype.itemsize
     pairs = n_targets*n_g
     # Two independent Qpm vertices, OV factors, target exchange blocks, and
     # fixed-frequency projected W (including its zero-frequency subtraction).
     selected = q*(2*pairs+no*nv+2*n_targets*nocc)
-    promoted = factor_promotion_bytes(factors, np.result_type(factors.dtype, coefficients.dtype))
     resident = reserved+array_storage_bytes(factors, coefficients)+promoted+item*(selected+2*(nw+1)*pairs)
     device = array_device(factors, coefficients)
     available = workspace_bytes(maximum, resident_bytes=resident, device=device)
@@ -63,7 +71,7 @@ def plan_gw(factors, coefficients, *, nocc, n_targets, n_g, screening_shape, nw,
     iterative = screening_config is not None and screening_config.method == "gmres"
     if iterative:
         from ..solvers.memory import plan_linear
-        screening_config, minimum = plan_linear(2*q, np.dtype(np.result_type(factors.dtype, coefficients.dtype)),
+        screening_config, minimum = plan_linear(2*q, dtype,
             screening_config, maximum, resident_bytes=resident,
             operator_min_bytes=4*(q+no*nv)*complex_item, device=device)
         per_rhs += 4*no*nv*complex_item

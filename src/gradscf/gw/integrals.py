@@ -1,9 +1,19 @@
 """Selected molecular GW vertices; AO2MO algorithms remain in gradscf.ao2mo."""
 import jax.numpy as jnp
 import jax
+import numpy as np
 
 from .._memory import DEFAULT_MAX_MEMORY_MB, array_storage_bytes
 from ..ao2mo.df import transform_df_factors
+
+
+def _auxiliary_plan(mean_field, auxiliary_basis):
+    from .. import integrals
+
+    spec, cart = mean_field._spec(), mean_field.mol.cart
+    orbital, parameters = integrals.prepare_basis(spec, mean_field.mol.basis, cart=cart)
+    auxiliary, aux_parameters = integrals.prepare_basis(spec, auxiliary_basis, cart=cart)
+    return integrals.make_auxiliary_plan(orbital, auxiliary), parameters, aux_parameters
 
 
 def auxiliary_factors(mean_field, auxiliary_basis, *, max_memory, packed=False):
@@ -13,18 +23,14 @@ def auxiliary_factors(mean_field, auxiliary_basis, *, max_memory, packed=False):
     full packed 3c data; bound its known simultaneous owners before invoking
     it. This is not an out-of-core RI provider or a full RI geometry AD map.
     """
-    from .. import integrals
     from .._memory import tree_storage_bytes, workspace_bytes, array_device
     from ..integrals.molecular.density_fitting import unpack_factors
     resident = tree_storage_bytes(getattr(mean_field, "_scf_inputs", None),
         getattr(mean_field, "scf_result", None), getattr(mean_field, "reference", None))
     device = array_device(mean_field.mo_energy)
     with jax.default_device(jax.devices("cpu")[0]):
-        topology, parameters = integrals.prepare_basis(mean_field._spec(),
-            mean_field.mol.basis, cart=mean_field.mol.cart)
-        auxiliary, ap = integrals.prepare_basis(mean_field._spec(), auxiliary_basis,
-                                               cart=mean_field.mol.cart)
-        n, p = topology.nao, auxiliary.nao
+        plan, parameters, ap = _auxiliary_plan(mean_field, auxiliary_basis)
+        n, p = plan.orbital.nao, plan.auxiliary.nao
         npair = n*(n+1)//2
         if device is not None and device.platform != "cpu":
             destination = workspace_bytes(max_memory, resident_bytes=resident, device=device)
@@ -35,7 +41,7 @@ def auxiliary_factors(mean_field, auxiliary_basis, *, max_memory, packed=False):
         available = workspace_bytes(max_memory, resident_bytes=resident, device=jax.devices("cpu")[0])
         if minimum > available:
             raise ValueError("Known RI preparation workspace exceeds max_memory; full packed 3c data cannot fit")
-        factors = integrals.make_auxiliary_plan(topology, auxiliary).factors(parameters, ap)
+        factors = plan.factors(parameters, ap)
         if not packed:
             factors = unpack_factors(factors, n)
     return factors if device is None else jax.device_put(factors, device)
@@ -137,6 +143,92 @@ def prepare_restricted(factors, coefficients, energy, *, nocc, orbs, g_orbitals,
     delta = vertices["exchange"]-jnp.einsum("mp,mn,np->p", targets, v_mf, targets, precision="highest")
     return dict(vertices=vertices, plan=plan,
                 delta_v=jnp.zeros_like(energy).at[jnp.asarray(orbs)].set(delta))
+
+
+@jax.jit
+def _project_raw_ri_block(packed, occupied, virtual, targets, green):
+    from ..integrals.molecular.density_fitting import unpack_factors
+
+    dense = unpack_factors(packed, occupied.shape[0])
+    ov = jnp.einsum("Qij,ip,ja->Qpa", dense, occupied, virtual, precision="highest")
+    pg = jnp.einsum("Qij,ip,jm->Qpm", dense, targets, green, precision="highest")
+    return jnp.concatenate((ov.reshape(packed.shape[0], -1), pg.reshape(packed.shape[0], -1)), axis=1)
+
+
+def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coefficients, energy, *,
+                                nocc, orbs, g_orbitals, screening_occupied, screening_virtual,
+                                nw, v_mf, max_memory=DEFAULT_MAX_MEMORY_MB, reserved_bytes=0,
+                                screening_config=None):
+    """Project native value blocks before applying the complete Coulomb metric.
+
+    This eager preparation uses the actual SCF potential supplied by the
+    caller. Raw AO-pair tiles are consumed on CPU; only whitened selected
+    vertices enter the differentiable CD solver.
+    """
+    from .._memory import array_device, workspace_bytes
+    from ._memory import plan_gw
+
+    coefficients, energy, v_mf = map(jnp.asarray, (coefficients, energy, v_mf))
+    if any(jnp.iscomplexobj(x) for x in (coefficients, energy, v_mf)):
+        raise NotImplementedError("Native streamed RI preparation requires real orbital data")
+    coefficients, energy = coefficients.astype(jnp.float64), energy.astype(jnp.float64)
+    nao, raw_aux = auxiliary_plan.orbital.nao, auxiliary_plan.auxiliary.nao
+    if coefficients.shape[0] != nao or v_mf.shape != (nao, nao):
+        raise ValueError("Streamed GW requires coefficients and an actual SCF potential in the supplied AO basis")
+    if any(isinstance(x, jax.core.Tracer) for x in (coefficients, energy, v_mf)):
+        raise NotImplementedError("Native streamed RI preparation is eager with fixed integrals and orbitals")
+
+    # Bare exchange also needs any reference occupied orbitals outside G.
+    extended_g = tuple(dict.fromkeys((*g_orbitals, *range(nocc))))
+    positions = {index: offset for offset, index in enumerate(extended_g)}
+    nq, no, nv = len(orbs), len(screening_occupied), len(screening_virtual)
+    ov_size = no*nv
+    width = ov_size + nq*len(extended_g)
+    npair = nao*(nao+1)//2
+    cpu = jax.devices("cpu")[0]
+    destination = array_device(coefficients)
+    reserved = reserved_bytes + array_storage_bytes(energy, v_mf)
+    # Host metric factorization, raw/white selected arrays, their finite
+    # checks and the coefficient panels may coexist during preparation.
+    resident = (reserved + array_storage_bytes(coefficients)
+                + 8*(8*raw_aux**2 + 3*raw_aux*width + 4*nao**2))
+    available = workspace_bytes(max_memory, resident_bytes=resident, device=cpu)
+    per_row = 8*(2*npair + 3*nao**2 + 2*nao*max(no, nv, nq, len(extended_g)) + 2*width)
+    largest_shell = max(auxiliary_plan._auxiliary_shell_widths())
+    max_rows = min(max(64, largest_shell), available//per_row)
+    if max_rows < largest_shell:
+        raise ValueError("Streamed RI workspace exceeds the memory budget for one auxiliary shell")
+
+    with jax.default_device(cpu):
+        metric = auxiliary_plan.metric_factor(parameters, aux_parameters)
+        execution = plan_gw(None, coefficients, naux=metric.matrix.shape[0], nocc=nocc,
+            n_targets=nq, n_g=len(g_orbitals), screening_shape=(no, nv), nw=nw,
+            max_memory=max_memory, reserved_bytes=reserved, screening_config=screening_config)
+        c = jax.device_put(coefficients, cpu)
+        windows = tuple(c[:, jnp.asarray(indices, dtype=jnp.int32)] for indices in
+                        (screening_occupied, screening_virtual, orbs, extended_g))
+        raw = np.empty((raw_aux, width), dtype=np.float64)
+        offset = 0
+        for block in auxiliary_plan.three_center_blocks(parameters, aux_parameters, max_rows=max_rows):
+            end = offset + block.shape[0]
+            # Conversion synchronizes before the producer can allocate its next tile.
+            raw[offset:end] = np.asarray(_project_raw_ri_block(block, *windows))
+            offset = end
+            del block
+        white = metric.whiten(raw)
+        del raw, metric
+
+    rank = white.shape[0]
+    ov = white[:, :ov_size].reshape(rank, no, nv)
+    extended = white[:, ov_size:].reshape(rank, nq, len(extended_g))
+    b_g = extended[:, :, [positions[i] for i in g_orbitals]]
+    b_occ = extended[:, :, [positions[i] for i in range(nocc)]]
+    exchange = -np.einsum("Qpi,Qpi->p", b_occ, b_occ)
+    b_ov, b_pm, exchange = jax.device_put((ov, b_g, exchange), destination)
+    targets = coefficients[:, jnp.asarray(orbs, dtype=jnp.int32)]
+    delta = exchange - jnp.einsum("mp,mn,np->p", targets, v_mf, targets, precision="highest")
+    return dict(vertices=dict(b_ov=b_ov, b_pm=b_pm, b_mp=b_pm, exchange=exchange),
+                plan=execution, delta_v=jnp.zeros_like(energy).at[jnp.asarray(orbs)].set(delta))
 
 
 @jax.jit

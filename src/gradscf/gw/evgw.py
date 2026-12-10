@@ -216,6 +216,7 @@ def evgw_cd_restricted(
     eri=None,
     eri_pair_matrix=None,
     direct_basis=None,
+    _preparation=None,
 ) -> GWResult:
     """Spin-restricted evGW with contour deformation.
 
@@ -260,7 +261,12 @@ def evgw_cd_restricted(
     gi = _window_indices(g_orbitals, range(mo_energy.size), "g_orbitals")
     oi = _window_indices(screening_occupied, range(nocc), "screening_occupied")
     va = _window_indices(screening_virtual, range(nocc, mo_energy.size), "screening_virtual")
-    if df_factors is None:
+    if _preparation is not None:
+        if "vertices" not in _preparation or any(x is not None for x in (
+                df_factors, eri, eri_pair_matrix, direct_basis)):
+            raise ValueError("Precomputed selected RI requires a single streamed integral source")
+        data = _preparation
+    elif df_factors is None:
         from .conventional import prepare, screened
         data = prepare(mo_coeff, mo_energy,
             source=dict(eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis),
@@ -281,8 +287,9 @@ def evgw_cd_restricted(
         frequencies = jnp.concatenate((jnp.zeros(1), frequencies))
         pair = (mo_energy[jnp.asarray(oi, dtype=jnp.int32)],
                 mo_energy[jnp.asarray(va, dtype=jnp.int32)])
-        data["projected"] = (screen_restricted(data, pair, frequencies) if df_factors is not None
-            else screened(data, (pair[1][None, :]-pair[0][:, None]).reshape(-1), frequencies))
+        projected = (screen_restricted(data, pair, frequencies) if "vertices" in data
+                     else screened(data, (pair[1][None, :]-pair[0][:, None]).reshape(-1), frequencies))
+        data = {**data, "projected": projected}
     result = _evgw_loop(
         _run_g0w0_numerics,
         mo_energy,
