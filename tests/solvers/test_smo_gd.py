@@ -119,3 +119,62 @@ def test_smo_gd_metric_update_matches_direct_projection():
     complete = np.column_stack((np.asarray(basis) @ retained, extension))
     np.testing.assert_allclose(updated, (complete.conj().T @ complete).imag,
                                atol=1e-13, rtol=0)
+
+
+def test_smo_gd_real_initial_block_reuses_a_and_b_between_parities():
+    from gradscf.solvers import solve_smo_gd
+
+    a, b = _problem(False)
+    calls = {"a": [], "b": []}
+
+    def make_operator(name, matrix):
+        def apply(vectors):
+            assert not jnp.issubdtype(vectors.dtype, jnp.complexfloating)
+            calls[name].append(vectors.shape[1])
+            return matrix @ vectors
+
+        return LinearOperator(matrix.shape, matrix.dtype, lambda x: matrix @ x, matmat=apply)
+
+    guess = jnp.eye(a.shape[0], 3)
+    result = solve_smo_gd(make_operator("a", a), make_operator("b", b),
+                          nroots=3, maxiter=1, initial_vectors=guess)
+    assert calls == {"a": [3], "b": [3]}
+    assert result.matvec_count == 6
+    np.testing.assert_allclose(result.residual_norms, _residual(a, b, result), atol=1e-12)
+    assert result.x.dtype == result.y.dtype == jnp.complex128
+
+
+def test_smo_gd_real_deflates_one_sector_without_losing_ritz_pairs():
+    from gradscf.solvers import solve_smo_gd
+
+    h_plus, _ = _problem(False)
+    identity = jnp.eye(h_plus.shape[0])
+    a, b = .5 * (h_plus + identity), .5 * (h_plus - identity)
+    widths = []
+
+    def apply_a(trial):
+        widths.append(trial.shape[1])
+        return a @ trial
+
+    # For this model H_minus is the identity. The first minus residual
+    # vanishes, while the plus sector still needs to expand.
+    ao = LinearOperator(a.shape, a.dtype, lambda v: a @ v, matmat=apply_a)
+    bo = LinearOperator(b.shape, b.dtype, lambda v: b @ v, matmat=lambda v: b @ v)
+    result = solve_smo_gd(ao, bo, nroots=2, atol=1e-9, max_subspace=16,
+                          initial_vectors=identity[:, :2])
+    assert widths[:2] == [2, 2]
+    assert np.all(result.converged)
+    np.testing.assert_allclose(result.values, jnp.sqrt(jnp.linalg.eigvalsh(h_plus)[:2]), atol=1e-9, rtol=0)
+    assert np.max(_residual(a, b, result)) <= 1e-9
+
+
+def test_smo_gd_real_operators_accept_complex_guesses():
+    from gradscf.solvers import solve_smo_gd
+
+    a, b = _problem(False)
+    guess = jnp.eye(a.shape[0], 2) + .02j * jnp.ones((a.shape[0], 2))
+    result = solve_smo_gd(a, b, nroots=2, initial_vectors=guess)
+    reference, _, _, valid = solve_dense_rpa(a, b, nroots=2)
+    assert np.all(valid & result.converged)
+    np.testing.assert_allclose(result.values, reference, atol=1e-9, rtol=0)
+    assert np.max(_residual(a, b, result)) <= 1e-9
