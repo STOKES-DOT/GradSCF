@@ -36,7 +36,7 @@ References
 from __future__ import annotations
 
 import jax.numpy as jnp
-from jax.lax import Precision
+from jax.lax import Precision, complex as make_complex
 from jaxtyping import Array
 
 
@@ -109,6 +109,15 @@ def rho_response_real(
     omega_c = jnp.asarray(omega, dtype=jnp.complex128)
     eta_c = jnp.asarray(eta, dtype=jnp.float64)
     chi = 1.0 / (omega_c + eia + 2j * eta_c) + 1.0 / (-omega_c + eia)
+    if not jnp.iscomplexobj(b_ov):
+        # Combine the two weighted real products in one contraction. This
+        # avoids promoting the unweighted RI tensor to a complex array.
+        weights = jnp.stack((chi.real, chi.imag))
+        components = jnp.einsum(
+            "cPia,Qia->cPQ", b_ov * weights[:, None], b_ov, precision=Precision.HIGHEST
+        )
+        return spin_factor * make_complex(components[0], components[1])
+
     weighted = b_ov * chi[None, :, :]
     # Pi = B chi B^dagger: conjugate the vertex, never the retarded weight.
     second = b_ov.conj() if conjugate else b_ov
