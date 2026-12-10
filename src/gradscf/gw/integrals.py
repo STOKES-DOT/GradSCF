@@ -232,8 +232,19 @@ def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coef
 
 
 @jax.jit
-def screen_restricted(preparation, screen_pairs, frequencies):
+def screen_restricted(preparation, screen_pairs, frequencies, *, iw_time_grid=None):
     """Energy-dependent W preparation; W0 may be reused only within one call."""
+    if iw_time_grid is not None:
+        from .imaginary_time import screen_restricted_imaginary_time
+        from .outer_response import require_valid
+
+        if frequencies.shape != (iw_time_grid.frequencies.size+1,):
+            raise ValueError("Imaginary-time fit must use the same CD frequency grid")
+        difference = jnp.max(jnp.abs(frequencies[1:]-iw_time_grid.frequencies))
+        require_valid((difference == 0.) & (frequencies[0] == 0.), difference,
+                      "imaginary-time CD frequency grid")
+        return screen_restricted_imaginary_time(preparation, screen_pairs, iw_time_grid)
+
     from .screened import screened_w_selected
     from .polarizability import rho_response_iw
     vertices, plan = preparation["vertices"], preparation["plan"]

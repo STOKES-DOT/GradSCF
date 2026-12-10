@@ -69,6 +69,23 @@ usual array response rules. BSE export requires selecting the dense or
 packed independent RI representation so the full AO/MO factors are
 available.
 
+## Fixed-grid imaginary-time screening prototype
+
+The restricted CD array drivers accept an optional `iw_time_grid` from
+`gradscf.gw.imaginary_time.fit_imaginary_time_grid`. Supply the existing
+positive frequencies from `scaled_legendre_grid(nw)` and a positive gap
+interval covering the intended screening spectra. The host fit is frozen
+for differentiation, with the RI vertices and orbital energies live in
+the numerical response. The kernel validates values and gap derivatives
+on the actual spectrum. The static zero-frequency term and retarded CD
+part use the direct response.
+
+This prototype uses dense molecular Coulomb RI, a packed bank of
+imaginary-time auxiliary responses and the existing direct dielectric
+solve. It reduces the number of dense Gram products when the selected
+time grid is shorter than the frequency grid. Complete occupied-virtual
+vertices remain available for the exact retarded CD residues.
+
 ## Quasiparticle diagnostics and provenance
 
 `GWResult` records QP energies, self-energy, residuals, computed/converged masks,

@@ -345,6 +345,7 @@ def g0w0_cd_restricted(
     qp_tol: float = 1e-6,
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     screening_config=None,
+    iw_time_grid=None,
     v_mf_matrix=None,
     reserved_bytes: int = 0,
     _preparation=None,
@@ -425,6 +426,9 @@ def g0w0_cd_restricted(
     screening_config:
         Optional shared GMRES configuration. Omit for dense screening;
         explicit direct or cached-RPA combinations are rejected clearly.
+    iw_time_grid:
+        Optional fixed positive-frequency imaginary-time fit for the direct
+        molecular RI path. The static and retarded CD conventions remain live.
     v_mf_matrix:
         Optional actual SCF F-h-J in AO form when GW uses another fit.
     reserved_bytes:
@@ -444,6 +448,8 @@ def g0w0_cd_restricted(
             raise ValueError("qp_initial requires a nonlinear QP solve")
     streamed = df_factors is None and _preparation is not None and "vertices" in _preparation
     if df_factors is None and not streamed:
+        if iw_time_grid is not None:
+            raise NotImplementedError("Imaginary-time screening requires selected molecular RI vertices")
         if resolvent_expansion or any(x is not None for x in (wmn_fixed, wmn_static_fixed, resolvent_data_fixed)):
             raise NotImplementedError("Conventional four-center GW does not accept factor-based cached/resolvent screening")
         from .conventional import g0w0_conventional
@@ -486,6 +492,8 @@ def g0w0_cd_restricted(
     if streamed and full_screening:
         raise ValueError("Streamed selected RI requires the direct selected-window screening path")
     selected = not (full_screening or (not streamed and jnp.iscomplexobj(df_factors)))
+    if iw_time_grid is not None and not selected:
+        raise ValueError("Imaginary-time fit requires the direct selected-window screening path")
     prepared = None
     if selected:
         from .integrals import prepare_restricted, screen_restricted
@@ -548,7 +556,8 @@ def g0w0_cd_restricted(
     if selected:
         projected = data.get("projected")
         if projected is None:
-            projected = screen_restricted(data, screen_pairs, jnp.concatenate([jnp.zeros(1), freqs]))
+            projected = screen_restricted(data, screen_pairs, jnp.concatenate([jnp.zeros(1), freqs]),
+                                          iw_time_grid=iw_time_grid)
         prepared = dict(wmn_p=projected[1:].transpose(1, 0, 2),
             wmn_static=projected[0], b_pm=vertices["b_pm"].transpose(1, 0, 2),
             b_mp=vertices["b_mp"].transpose(1, 0, 2), p_index=jnp.asarray(orbs))
