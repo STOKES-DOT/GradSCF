@@ -29,3 +29,45 @@ def test_selected_factors_equal_full_then_slice_and_preserve_array_ad():
     for name in expected:
         np.testing.assert_allclose(actual[name], expected[name], atol=1e-12, rtol=1e-10)
         np.testing.assert_allclose(tangent[name], derivative[name], atol=1e-11, rtol=1e-9)
+
+
+def test_packed_ri_bounds_ao_unpacking_and_preserves_ad(monkeypatch):
+    from gradscf.gw.integrals import prepare_selected_factors
+    from gradscf.integrals.molecular import density_fitting
+    from gradscf.integrals.molecular.jk import build_j_from_df
+
+    rng = np.random.default_rng(18)
+    i, j = np.tril_indices(5)
+    packed = jnp.asarray(.05 * rng.standard_normal((67, len(i))))
+    coeff = jnp.asarray(np.linalg.qr(rng.standard_normal((5, 5)))[0])
+    density = jnp.asarray(rng.standard_normal((5, 5)))  # not symmetric
+    unpack = density_fitting.unpack_factors
+    widths = []
+
+    def measured_unpack(block, nao):
+        widths.append(block.shape[0])
+        return unpack(block, nao)
+
+    monkeypatch.setattr(density_fitting, "unpack_factors", measured_unpack)
+
+    def evaluate(t, packed_input):
+        values = packed * (1 + .02*t)
+        factors = values if packed_input else unpack(values, 5)
+        c, d = coeff + .03*t, density - .01*t
+        vertices = prepare_selected_factors(factors, c, nocc=2, orbs=(4, 1),
+            g_orbitals=(3, 0, 2), screening_occupied=(1, 0), screening_virtual=(4, 2))
+        return vertices, build_j_from_df(factors, d)
+
+    t = jnp.asarray(.2)
+    actual = jax.jit(lambda t: jax.jvp(lambda x: evaluate(x, True), (t,), (jnp.ones_like(t),)))(t)
+    expected = jax.jvp(lambda x: evaluate(x, False), (t,), (jnp.ones_like(t),))
+    for result, reference in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        np.testing.assert_allclose(result, reference, rtol=1e-12, atol=1e-12)
+    assert widths and max(widths) < packed.shape[0]
+
+    def loss(t, packed_input):
+        return sum(jnp.sum(x**2) for x in jax.tree.leaves(evaluate(t, packed_input)))
+
+    actual_gradient = jax.jit(jax.grad(lambda t: loss(t, True)))(t)
+    expected_gradient = jax.grad(lambda t: loss(t, False))(t)
+    np.testing.assert_allclose(actual_gradient, expected_gradient, rtol=1e-12, atol=1e-12)

@@ -120,6 +120,7 @@ class GW:
         self.max_memory = resolve_memory_mb(max_memory, mf)
         self.screening_config = screening_config
         self.auxbasis = None
+        self._packed_ri = False
         self._conventional = False
         self._ri_key = self._ri_factors = None
         self.nw = int(nw)
@@ -161,7 +162,7 @@ class GW:
             self.eta,
             self.method, self.max_cycle, self.conv_tol, self.damp, self.qp_solver,
             self.beta, self.mixing,
-            self.max_memory, self.screening_config, self.auxbasis, self._conventional,
+            self.max_memory, self.screening_config, self.auxbasis, self._packed_ri, self._conventional,
             tuple(None if x is None else tuple(x) for x in
                   (self.g_orbitals, self.screening_occupied, self.screening_virtual)),
             reference_state_signature(mf, allow_range_separated=True),
@@ -237,12 +238,21 @@ class GW:
                 mf._scf_inputs, mf._spec(), mf.mol.basis, cart=mf.mol.cart
             )
             self._dipole_ao = completed.dipole_integrals
+        ao_factors = self._ao_factors
+        mo_factors = _mo_factors(ao_factors, self.result.mo_coeff, max_memory=self.max_memory)
+        if ao_factors.ndim == 2:
+            from ..integrals.molecular.density_fitting import unpack_factors
+
+            nao = self.result.mo_coeff.shape[0]
+            if naux * nao * nao > max_factor_elements:
+                raise ValueError("BSE AO factors exceed max_factor_elements before unpacking")
+            ao_factors = unpack_factors(ao_factors, nao)
         return dict(
             qp_energy=self.result.mo_energy,
             screening_energy=self.result.screening_energy,
-            mo_factors=_mo_factors(self._ao_factors, self.result.mo_coeff),
+            mo_factors=mo_factors,
             mo_coeff=self.result.mo_coeff,
-            ao_factors=self._ao_factors,
+            ao_factors=ao_factors,
             nocc=int(np.count_nonzero(np.asarray(mf.mo_occ))),
             dipole_ao=self._dipole_ao,
             qp_computed_mask=self.result.qp_computed_mask,
@@ -259,7 +269,7 @@ class GW:
                 self._ri_factors = self._ao_factors = None
                 self._ri_key = None
                 self._ri_factors = auxiliary_factors(self._scf, self.auxbasis,
-                                                    max_memory=self.max_memory)
+                    max_memory=self.max_memory, packed=getattr(self, "_packed_ri", False))
                 self._ri_key = key
             return self._ri_factors
         inputs = getattr(self._scf, "_scf_inputs", None)
@@ -287,7 +297,7 @@ class GW:
         """
         if self.method not in {"g0w0", "evgw", "evgw0"}:
             raise NotImplementedError("Conventional screening currently supports G0W0 and evGW")
-        self._conventional, self.auxbasis = True, None
+        self._conventional, self.auxbasis, self._packed_ri = True, None, False
         self._ri_key = self._ri_factors = self._ao_factors = None
         return self
 
@@ -313,12 +323,18 @@ class GW:
             raise RuntimeError("Conventional GW requires the actual AO basis or a native/packed Coulomb source")
         return {"direct_basis": bind_cartesian(basis).direct()}
 
-    def density_fit(self, auxbasis="def2-universal-jkfit"):
-        """Use independent fixed-geometry libcint RI, leaving SCF intact."""
+    def density_fit(self, auxbasis="def2-universal-jkfit", *, packed=False):
+        """Use independent fixed-geometry RI of the converged SCF reference.
+
+        packed=True retains triangular AO pairs for restricted CD GW.
+        """
         if not isinstance(auxbasis, str) or not auxbasis.strip():
             raise ValueError("auxbasis must name an explicit auxiliary basis")
+        if type(packed) is not bool:
+            raise ValueError("packed must be a boolean")
         self._conventional = False
         self.auxbasis = auxbasis
+        self._packed_ri = packed
         self._ri_key = self._ri_factors = None
         return self
 
@@ -328,6 +344,8 @@ class GW:
         self._source_key = None
         if self.method not in {"g0w0", "evgw", "evgw0", "qsgw", "scgw"}:
             raise ValueError("GW method must be g0w0, evgw, evgw0, qsgw or scgw")
+        if self._packed_ri and self.method in {"qsgw", "scgw"}:
+            raise NotImplementedError("Packed auxiliary RI is available for restricted G0W0 and evGW methods")
         if self.screening_config is not None and self.method == "scgw":
             raise NotImplementedError("Matsubara scGW does not use the CD screening configuration")
         if self.qp_solver not in {"secant", "newton", "hybrid"}:

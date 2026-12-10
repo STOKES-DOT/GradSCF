@@ -128,13 +128,37 @@ def build_jk_from_df_orbitals(
 def build_j_from_df(df_factors: Array, density: Array) -> Array:
     """Build Coulomb matrix only from DF factors.
 
-    Useful for pure semilocal functionals where HF exchange is absent.
+    Packed factors use symmetric lower-triangular AO pairs in NumPy
+    tril_indices order. Each auxiliary tile accumulates a packed J.
     """
 
     factors = jnp.asarray(df_factors)
     density = jnp.asarray(density)
     if factors.shape[0] == 0:
         return jnp.zeros_like(density)
+    if factors.ndim == 2:
+        from gradscf.integrals.molecular.density_fitting import unpack_factors
+        nao = density.shape[0]
+        if density.shape != (nao, nao) or factors.shape[1] != nao*(nao+1)//2:
+            raise ValueError("Packed DF factors must match the AO density matrix")
+        i, j = np.tril_indices(nao)
+        density_pairs = density[i, j] + jnp.where(i != j, density[j, i], 0.)
+        width = min(64, factors.shape[0])
+
+        def contract(block):
+            charge = jnp.dot(block, density_pairs, precision=Precision.HIGHEST)
+            return jnp.dot(charge, block, precision=Precision.HIGHEST)
+
+        def accumulate(index, result):
+            block = jax.lax.dynamic_slice_in_dim(factors, index*width, width, axis=0)
+            return result + contract(block)
+
+        nblocks, tail = divmod(factors.shape[0], width)
+        packed_j = jax.lax.fori_loop(0, nblocks, jax.checkpoint(accumulate, prevent_cse=False),
+                                  jnp.zeros(factors.shape[1], dtype=jnp.result_type(factors, density)))
+        if tail:
+            packed_j += contract(factors[-tail:])
+        return unpack_factors(packed_j[None], nao)[0]
 
     rho_aux = jnp.einsum("Qpq,pq->Q", factors, density, precision=Precision.HIGHEST)
     j_mat = jnp.einsum(

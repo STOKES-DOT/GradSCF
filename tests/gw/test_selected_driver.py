@@ -78,3 +78,29 @@ def test_empty_g_window_in_selected_driver_recovers_hf(iterative):
     np.testing.assert_allclose(result.mo_energy, e, atol=1e-10, rtol=0.)
     np.testing.assert_allclose(result.sigma_qp, 0., atol=1e-12, rtol=0.)
     assert bool(result.converged)
+
+
+@pytest.mark.parametrize("method", ["g0w0", "evgw0", "evgw"])
+def test_restricted_cd_accepts_packed_ri(method):
+    from gradscf.gw import evgw_cd_restricted, g0w0_cd_restricted
+
+    energy = jnp.array([-.8, .3, .9])
+    b = jnp.array([[[.2, .02, .03], [.02, .15, .06], [.03, .06, .1]],
+                   [[.03, .01, .02], [.01, .08, -.03], [.02, -.03, .12]]])
+    i, j = np.tril_indices(3)
+    args = dict(mo_energy=energy, mo_coeff=jnp.eye(3), nocc=1,
+                density_matrix=jnp.diag(jnp.array([2., 0., 0.])),
+                fock_matrix=jnp.diag(energy), hcore_matrix=jnp.diag(energy),
+                orbs=(0, 1), g_orbitals=(2, 0, 1), nw=12, eta=1e-3)
+    if method == "g0w0":
+        driver = g0w0_cd_restricted
+    else:
+        driver = evgw_cd_restricted
+        args.update(update_w=method == "evgw", damping=.4, max_iter=50, tol=1e-8)
+    expected = driver(df_factors=b, **args)
+    actual = driver(df_factors=b[:, i, j], **args)
+    assert bool(expected.converged) and bool(actual.converged)
+    for field in ("mo_energy", "sigma_qp", "qp_residual", "qp_weight",
+                  "converged_mask", "qp_branch_valid"):
+        np.testing.assert_allclose(getattr(actual, field), getattr(expected, field),
+                                   atol=1e-10, rtol=0, equal_nan=True)

@@ -80,8 +80,12 @@ def _window_indices(indices, allowed, name):
     return tuple(map(int, selected))
 
 
-def _mo_factors(df_factors: Array, mo_coeff: Array) -> Array:
+def _mo_factors(df_factors: Array, mo_coeff: Array, *, max_memory=DEFAULT_MAX_MEMORY_MB) -> Array:
     """Transform low-rank factors to the MO basis: B_Q[m,n] (naux,nmo,nmo)."""
+    df_factors = jnp.asarray(df_factors)
+    if df_factors.ndim == 2:
+        from ..ao2mo.df import transform_df_factors
+        return transform_df_factors(df_factors, mo_coeff, mo_coeff, max_memory=max_memory)
     return jnp.einsum(
         "Qpq,pm,qn->Qmn",
         jnp.asarray(df_factors),
@@ -362,9 +366,9 @@ def g0w0_cd_restricted(
     nocc:
         Number of doubly occupied orbitals.
     df_factors:
-        Coulomb factors ``(naux, nao, nao)`` from declared spectral
-        factorization or explicit auxiliary-basis 2c/3c RI. The array driver
-        does not silently change the integral approximation.
+        Metric-whitened Coulomb factors in dense ``(naux, nao, nao)`` or
+        real symmetric lower-triangular ``(naux, nao*(nao+1)//2)`` storage
+        in NumPy tril_indices order.
     eri, eri_pair_matrix, direct_basis:
         Alternative real four-center sources (full, packed, or native selected
         AO2MO). Supply exactly one source when df_factors is omitted. This
@@ -503,7 +507,7 @@ def g0w0_cd_restricted(
             screening_size=len(oi)*len(va))
         if needed > available:
             raise ValueError("Full/resolvent GW forward workspace exceeds max_memory; use selected direct/GMRES screening")
-        b_mn = _mo_factors(df_factors, mo_coeff)
+        b_mn = _mo_factors(df_factors, mo_coeff, max_memory=max_memory)
         b_ov = b_mn[:, oi_array[:, None], va_array[None, :]]
 
     if selected:

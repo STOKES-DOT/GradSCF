@@ -6,7 +6,7 @@ from .._memory import DEFAULT_MAX_MEMORY_MB, array_storage_bytes
 from ..ao2mo.df import transform_df_factors
 
 
-def auxiliary_factors(mean_field, auxiliary_basis, *, max_memory):
+def auxiliary_factors(mean_field, auxiliary_basis, *, max_memory, packed=False):
     """Independent, fixed-geometry libcint RI; never rerun/change the SCF.
 
     Native 2c/3c preparation is on CPU. The present integral supplier returns
@@ -25,16 +25,19 @@ def auxiliary_factors(mean_field, auxiliary_basis, *, max_memory):
         auxiliary, ap = integrals.prepare_basis(mean_field._spec(), auxiliary_basis,
                                                cart=mean_field.mol.cart)
         n, p = topology.nao, auxiliary.nao
+        npair = n*(n+1)//2
         if device is not None and device.platform != "cpu":
             destination = workspace_bytes(max_memory, resident_bytes=resident, device=device)
-            if 8*p*n*n > destination:
+            if 8*p*(npair if packed else n*n) > destination:
                 raise ValueError("RI factors exceed the destination-device memory budget before transfer")
-        minimum = 8*(5*p*n*(n+1)//2+2*p*n*n+8*p*p)
+        unpack_workspace = 0 if packed else 2*p*n*n
+        minimum = 8*(5*p*npair+unpack_workspace+8*p*p)
         available = workspace_bytes(max_memory, resident_bytes=resident, device=jax.devices("cpu")[0])
         if minimum > available:
             raise ValueError("Known RI preparation workspace exceeds max_memory; full packed 3c data cannot fit")
-        packed = integrals.make_auxiliary_plan(topology, auxiliary).factors(parameters, ap)
-        factors = unpack_factors(packed, n)
+        factors = integrals.make_auxiliary_plan(topology, auxiliary).factors(parameters, ap)
+        if not packed:
+            factors = unpack_factors(factors, n)
     return factors if device is None else jax.device_put(factors, device)
 
 
@@ -88,6 +91,17 @@ def prepare_selected_factors(factors, coefficients, *, nocc, orbs, g_orbitals,
             reserved_bytes=reservation+array_storage_bytes(*output.values()))
     output["b_ov"] = transform(screening_occupied, screening_virtual)
     output["b_pm"] = transform(orbs, g_orbitals)
+    if factors.ndim == 2:
+        # Packing certifies AO symmetry. Reuse the same ordered vertex for
+        # the transpose and for exchange if G covers the occupied orbitals.
+        output["b_mp"] = output["b_pm"]
+        positions = {orbital: index for index, orbital in enumerate(g_orbitals)}
+        occupied = tuple(range(nocc))
+        left = (output["b_pm"][:, :, jnp.asarray([positions[i] for i in occupied], dtype=jnp.int32)]
+                if all(i in positions for i in occupied) else transform(orbs, occupied))
+        output["exchange"] = -jnp.einsum("Qpi,Qpi->p", left, left, precision="highest")
+        return output
+
     output["b_mp"] = transform(g_orbitals, orbs).transpose(0, 2, 1)
     # Bare exchange uses ALL reference occupied orbitals, independently of
     # the G/W correlation windows. Its output is only the requested diagonal.

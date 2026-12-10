@@ -30,9 +30,10 @@ for HF references; its W0 arrays are currently recomputed with fixed spectra.
 
 Indices are zero-based original MO indices, not renumbered active-space
 indices. `None` means all allowed indices; an empty tuple removes the
-corresponding correlation sum. These windows do not truncate mean-field J/K
-or change electron count. All bare MO factors are still formed and stored.
-Changing the optical window later in BSE does not alter W.
+corresponding correlation sum. The selected direct CD route transforms the
+response and exchange windows before screening, while bare exchange uses
+the complete reference occupied space. Changing the optical window later
+in BSE does not alter W.
 
 For example, excluding the first doubly occupied core orbital from G and W
 uses `g_orbitals=range(1,nmo)` and `screening_occupied=range(1,nocc)`.
@@ -44,6 +45,18 @@ spectrum, preserving older calls. `evgw_cd_restricted(update_w=False)` exposes
 the fixed-W variant without another iteration implementation. These additions
 currently target the real closed-shell molecular route; unrestricted/periodic
 window controls and new self-consistency methods are not implied.
+
+## Packed molecular RI
+
+For restricted CD GW with an independent auxiliary basis, retain lower
+triangular AO pairs using `gw.GW(mf, method="g0w0").density_fit("weigend", packed=True)`.
+The existing array calls `g0w0_cd_restricted` and `evgw_cd_restricted` also
+accept real metric-whitened `df_factors` of shape `(naux, nao*(nao+1)//2)`
+in NumPy lower-triangle order, with a full-weight diagonal. The AO→MO
+transformation expands one auxiliary block at a time. The packed factors
+remain resident through preparation and the native independent fit produces
+the complete packed tensor. Both the dense and packed array paths retain
+the same Coulomb metric and CD equations.
 
 ## Quasiparticle diagnostics and provenance
 

@@ -61,3 +61,18 @@ def test_ri_destination_capacity_is_checked_before_native_preparation():
                              mo_energy=SimpleNamespace(device=TinyGPU()))
     with pytest.raises(ValueError, match="destination-device memory"):
         auxiliary_factors(source, "weigend", max_memory=100.)
+
+
+def test_restricted_gw_can_keep_independent_ri_packed():
+    from gradscf import gto, gw, scf
+
+    mol = gto.M(atom="H 0 0 0; H 0 0 .74", basis="sto-3g")
+    mf = scf.RHF(mol, conv_tol=1e-12).direct_scf().run()
+    dense = gw.GW(mf, nw=12).density_fit("weigend").run()
+    packed = gw.GW(mf, nw=12).density_fit("weigend", packed=True).run()
+    assert dense.converged and packed.converged
+    assert packed._ao_factors.ndim == 2
+    np.testing.assert_allclose(packed.mo_energy, dense.mo_energy, atol=1e-10, rtol=0)
+    dense_bse, packed_bse = dense.get_bse_inputs(), packed.get_bse_inputs()
+    for name in ("ao_factors", "mo_factors"):
+        np.testing.assert_allclose(packed_bse[name], dense_bse[name], atol=1e-12, rtol=0)
