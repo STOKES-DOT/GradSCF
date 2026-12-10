@@ -43,12 +43,12 @@ def test_eager_evgw_verifies_convergence_with_full_result(premature_acceptance):
 
 @pytest.mark.parametrize("update_w", [False, True])
 def test_evgw_prepares_fixed_vertices_once(monkeypatch, update_w):
-    from gradscf.gw import evgw_cd_restricted, g0w0_cd_restricted, integrals, screened
+    from gradscf.gw import evgw_cd_restricted, g0w0_cd_restricted, integrals
     from gradscf.gw.g0w0 import _run_g0w0_numerics, _run_g0w0_residual
     _run_g0w0_numerics.clear_cache()
     _run_g0w0_residual.clear_cache()
     prepared, screened_at = [], []
-    original, screening = integrals.prepare_selected_factors, screened.screened_w_selected
+    original, screening = integrals.prepare_selected_factors, integrals.screen_restricted
     def prepare(*args, **kwargs):
         prepared.append(1)
         return original(*args, **kwargs)
@@ -56,12 +56,12 @@ def test_evgw_prepares_fixed_vertices_once(monkeypatch, update_w):
         screened_at.append(1)
         return screening(*args, **kwargs)
     monkeypatch.setattr(integrals, "prepare_selected_factors", prepare)
-    monkeypatch.setattr(screened, "screened_w_selected", evaluate)
+    monkeypatch.setattr(integrals, "screen_restricted", evaluate)
     kw = inputs()
     result = evgw_cd_restricted(**kw, update_w=update_w)
     assert bool(result.converged)
     assert len(prepared) == 1, "Energy updates must reuse fixed ordered MO vertices"
-    # Dynamic W is traced once per graph. Fixed W0 is built outside both graphs.
+    # Each outer graph calls the shared W kernel. Fixed W0 is built outside both graphs.
     assert len(screened_at) == 1 + int(update_w)
     base = {k: v for k, v in kw.items() if k not in ("max_iter", "tol")}
     check = g0w0_cd_restricted(**base, mo_energy_poles=result.mo_energy,
@@ -99,11 +99,11 @@ def test_evgw_does_not_retrace_each_outer_energy_update(monkeypatch, record_prop
     compiled_residual = g0w0._run_g0w0_residual
     compiled.clear_cache()
     compiled_residual.clear_cache()
-    calls, original = [], g0w0._qp_loop
+    calls, original = [], g0w0._run_selected_qp_loop
     def counted(**kwargs):
         calls.append(1)
         return original(**kwargs)
-    monkeypatch.setattr(g0w0, "_qp_loop", counted)
+    monkeypatch.setattr(g0w0, "_run_selected_qp_loop", counted)
     result = evgw_cd_restricted(**inputs())
     assert bool(result.converged)
     assert len(calls) == 2, "Compile one residual graph and one final-result graph"
@@ -118,3 +118,31 @@ def test_evgw_does_not_retrace_each_outer_energy_update(monkeypatch, record_prop
     compiled_residual.clear_cache()
     fresh = evgw_cd_restricted(**changed)
     np.testing.assert_allclose(updated.mo_energy, fresh.mo_energy, atol=1e-12)
+
+
+def test_direct_g0w0_reuses_selected_screening_and_qp_compilation(monkeypatch):
+    from gradscf.gw import g0w0, integrals, screened
+
+    integrals.screen_restricted.clear_cache()
+    g0w0._run_selected_qp_loop.clear_cache()
+    traces = {"screening": 0, "qp": 0}
+    screen, solve = screened.screened_w_selected, g0w0.solve_qp_batch
+
+    def count_screen(*args, **kwargs):
+        traces["screening"] += 1
+        return screen(*args, **kwargs)
+
+    def count_qp(*args, **kwargs):
+        traces["qp"] += 1
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(screened, "screened_w_selected", count_screen)
+    monkeypatch.setattr(g0w0, "solve_qp_batch", count_qp)
+    base = {k: v for k, v in inputs().items() if k not in ("max_iter", "tol")}
+    first = g0w0.g0w0_cd_restricted(**base)
+    updated = g0w0.g0w0_cd_restricted(
+        **{**base, "mo_energy": base["mo_energy"] + jnp.array([.01, -.02])}
+    )
+    assert traces == {"screening": 1, "qp": 1}
+    assert bool(first.converged) and bool(updated.converged)
+    assert np.max(np.abs(np.asarray(updated.mo_energy - first.mo_energy))) > 1e-5

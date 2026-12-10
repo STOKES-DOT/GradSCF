@@ -301,6 +301,17 @@ def _qp_loop(
                                   qp_candidate_count=count, qp_branch_valid=branch))
 
 
+# Keep validated host inputs and memory planning outside this reusable
+# numerical stage. The orbital lists have already been normalized to tuples.
+_run_selected_qp_loop = jax.jit(
+    _qp_loop,
+    static_argnames=(
+        "nocc", "orbs", "diff_mode", "qp_solver", "conjugate", "linearized",
+        "evaluate_only", "g_orbitals", "return_weight", "return_diagnostics", "qp_tol",
+    ),
+)
+
+
 def g0w0_cd_restricted(
     *,
     mo_energy: Array,
@@ -545,7 +556,8 @@ def g0w0_cd_restricted(
         wmn_static = (screened_w_imag_axis(b_mn, response_fn, jnp.zeros(1))[0]
                       if wmn_static_fixed is None else wmn_static_fixed)
 
-    qp_energy, sigma_qp, converged_mask, converged, residual, weight, diagnostics = _qp_loop(
+    solve_qp_loop = _run_selected_qp_loop if selected else _qp_loop
+    qp_energy, sigma_qp, converged_mask, converged, residual, weight, diagnostics = solve_qp_loop(
         mo_energy=poles,
         b_mn=b_mn,
         channels=((screen_pairs, b_ov, 2.0),),

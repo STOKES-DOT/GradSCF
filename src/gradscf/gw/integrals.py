@@ -125,6 +125,7 @@ def prepare_restricted(factors, coefficients, energy, *, nocc, orbs, g_orbitals,
                 delta_v=jnp.zeros_like(energy).at[jnp.asarray(orbs)].set(delta))
 
 
+@jax.jit
 def screen_restricted(preparation, screen_pairs, frequencies):
     """Energy-dependent W preparation; W0 may be reused only within one call."""
     from .screened import screened_w_selected
