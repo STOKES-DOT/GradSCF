@@ -345,6 +345,7 @@ def g0w0_cd_restricted(
     qp_tol: float = 1e-6,
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     screening_config=None,
+    retarded_config=None,
     iw_time_grid=None,
     v_mf_matrix=None,
     reserved_bytes: int = 0,
@@ -426,6 +427,9 @@ def g0w0_cd_restricted(
     screening_config:
         Optional shared GMRES configuration. Omit for dense screening;
         explicit direct or cached-RPA combinations are rejected clearly.
+    retarded_config:
+        Optional matrix-free GMRES for real-axis residues only. With this
+        option the imaginary-axis solver can use direct or imaginary-time screening.
     iw_time_grid:
         Optional fixed positive-frequency imaginary-time fit for the direct
         molecular RI path. The static and retarded CD conventions remain live.
@@ -448,8 +452,8 @@ def g0w0_cd_restricted(
             raise ValueError("qp_initial requires a nonlinear QP solve")
     streamed = df_factors is None and _preparation is not None and "vertices" in _preparation
     if df_factors is None and not streamed:
-        if iw_time_grid is not None:
-            raise NotImplementedError("Imaginary-time screening requires selected molecular RI vertices")
+        if iw_time_grid is not None or retarded_config is not None:
+            raise NotImplementedError("Separate CD screening requires selected molecular RI vertices")
         if resolvent_expansion or any(x is not None for x in (wmn_fixed, wmn_static_fixed, resolvent_data_fixed)):
             raise NotImplementedError("Conventional four-center GW does not accept factor-based cached/resolvent screening")
         from .conventional import g0w0_conventional
@@ -492,8 +496,8 @@ def g0w0_cd_restricted(
     if streamed and full_screening:
         raise ValueError("Streamed selected RI requires the direct selected-window screening path")
     selected = not (full_screening or (not streamed and jnp.iscomplexobj(df_factors)))
-    if iw_time_grid is not None and not selected:
-        raise ValueError("Imaginary-time fit requires the direct selected-window screening path")
+    if (iw_time_grid is not None or retarded_config is not None) and not selected:
+        raise ValueError("Separate CD screening requires the direct selected-window path")
     prepared = None
     if selected:
         from .integrals import prepare_restricted, screen_restricted
@@ -502,7 +506,7 @@ def g0w0_cd_restricted(
             screening_occupied=oi, screening_virtual=va, nw=nw,
             fock=fock_matrix, hcore=hcore_matrix, density=density_matrix,
             v_mf=v_mf_matrix, max_memory=max_memory, reserved_bytes=reserved_bytes,
-            screening_config=screening_config)
+            screening_config=screening_config, retarded_config=retarded_config)
         vertices, plan = data["vertices"], data["plan"]
         b_mn, b_ov = None, vertices["b_ov"]
     else:
@@ -837,7 +841,7 @@ __all__ = ["g0w0_cd_restricted", "g0w0_cd_unrestricted"]
 _G0W0_STATIC_ARGS = (
     "nocc", "nw", "orbs", "diff_mode", "qp_solver", "linearized", "evaluate_only",
     "g_orbitals", "screening_occupied", "screening_virtual", "resolvent_expansion", "qp_tol",
-    "max_memory", "screening_config", "reserved_bytes",
+    "max_memory", "screening_config", "retarded_config", "reserved_bytes",
 )
 _run_g0w0_numerics = jax.jit(g0w0_cd_restricted, static_argnames=_G0W0_STATIC_ARGS)
 

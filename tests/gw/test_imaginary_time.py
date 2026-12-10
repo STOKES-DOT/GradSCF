@@ -89,8 +89,10 @@ def test_gap_validation_keeps_full_derivative_at_interval_edge():
 
 
 @pytest.mark.parametrize("method", ["g0w0", "evgw0", "evgw"])
-def test_time_grid_selected_cd_matches_direct_quasiparticle_energies(method):
+@pytest.mark.parametrize("matrix_free_retarded", [False, True])
+def test_time_grid_selected_cd_matches_direct_quasiparticle_energies(method, matrix_free_retarded):
     from gradscf.gw import evgw_cd_restricted, g0w0_cd_restricted
+    from gradscf.solvers import LinearSolverConfig
     from gradscf.gw.freq import scaled_legendre_grid
     from gradscf.gw.imaginary_time import fit_imaginary_time_grid
 
@@ -108,7 +110,8 @@ def test_time_grid_selected_cd_matches_direct_quasiparticle_energies(method):
         driver = evgw_cd_restricted
         args.update(update_w=method == "evgw", damping=.4, max_iter=50, tol=1e-8)
     expected = driver(**args)
-    actual = driver(**args, iw_time_grid=grid)
+    controls = {"retarded_config": LinearSolverConfig(method="gmres", rtol=1e-11, atol=1e-13)}
+    actual = driver(**args, iw_time_grid=grid, **(controls if matrix_free_retarded else {}))
     assert bool(expected.converged) and bool(actual.converged)
     for field in ("mo_energy", "sigma_qp", "qp_residual", "qp_weight",
                   "converged_mask", "qp_branch_valid"):

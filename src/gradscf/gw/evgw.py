@@ -212,6 +212,7 @@ def evgw_cd_restricted(
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     reserved_bytes: int = 0,
     screening_config=None,
+    retarded_config=None,
     iw_time_grid=None,
     v_mf_matrix=None,
     eri=None,
@@ -268,8 +269,8 @@ def evgw_cd_restricted(
             raise ValueError("Precomputed selected RI requires a single streamed integral source")
         data = _preparation
     elif df_factors is None:
-        if iw_time_grid is not None:
-            raise NotImplementedError("Imaginary-time screening requires selected molecular RI vertices")
+        if iw_time_grid is not None or retarded_config is not None:
+            raise NotImplementedError("Separate CD screening requires selected molecular RI vertices")
         from .conventional import prepare, screened
         data = prepare(mo_coeff, mo_energy,
             source=dict(eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis),
@@ -284,7 +285,7 @@ def evgw_cd_restricted(
             orbs=orbs, g_orbitals=gi, screening_occupied=oi, screening_virtual=va,
             nw=nw, fock=fock_matrix, hcore=hcore_matrix, density=density_matrix,
             v_mf=v_mf_matrix, max_memory=max_memory, reserved_bytes=reserved_bytes,
-            screening_config=screening_config)
+            screening_config=screening_config, retarded_config=retarded_config)
     if not update_w:
         frequencies, _ = scaled_legendre_grid(nw)
         frequencies = jnp.concatenate((jnp.zeros(1), frequencies))
@@ -318,7 +319,8 @@ def evgw_cd_restricted(
         screening_energy=None if update_w else mo_energy,
         _preparation=data, eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis,
         max_memory=max_memory, reserved_bytes=reserved_bytes,
-        screening_config=screening_config, iw_time_grid=iw_time_grid, v_mf_matrix=v_mf_matrix,
+        screening_config=screening_config, retarded_config=retarded_config,
+        iw_time_grid=iw_time_grid, v_mf_matrix=v_mf_matrix,
         g_orbitals=gi,
         screening_occupied=oi,
         screening_virtual=va,

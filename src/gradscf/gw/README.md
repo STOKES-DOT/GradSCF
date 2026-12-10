@@ -71,20 +71,56 @@ available.
 
 ## Fixed-grid imaginary-time screening prototype
 
-The restricted CD array drivers accept an optional `iw_time_grid` from
+Restricted G0W0, evGW and evGW0 accept an optional `iw_time_grid` in
+the `GW` facade and array drivers. Construct it with
 `gradscf.gw.imaginary_time.fit_imaginary_time_grid`. Supply the existing
 positive frequencies from `scaled_legendre_grid(nw)` and a positive gap
 interval covering the intended screening spectra. The host fit is frozen
 for differentiation, with the RI vertices and orbital energies live in
 the numerical response. The kernel validates values and gap derivatives
 on the actual spectrum. The static zero-frequency term and retarded CD
-part use the direct response.
+part evaluate their screening weights directly from the orbital gaps.
 
 This prototype uses dense molecular Coulomb RI, a packed bank of
 imaginary-time auxiliary responses and the existing direct dielectric
 solve. It reduces the number of dense Gram products when the selected
 time grid is shorter than the frequency grid. Complete occupied-virtual
 vertices remain available for the exact retarded CD residues.
+
+## Independent retarded screening
+
+Pass `retarded_config=LinearSolverConfig(method="gmres")` to molecular
+restricted RI-G0W0, evGW, evGW0 or qsGW to apply the real-axis dielectric
+through its complete occupied-virtual vertices. This avoids forming an
+auxiliary-square complex matrix for each residue. The solve uses the
+existing finite-broadening kernel and checks the true linear residual.
+Imaginary-axis screening keeps its direct solver when `screening_config`
+is omitted, including when G0W0 or evGW uses an `iw_time_grid`. An explicit
+`screening_config` continues to configure both axes if `retarded_config`
+is omitted.
+
+```python
+from gradscf.gw import GW
+from gradscf.solvers import LinearSolverConfig
+
+real_axis = LinearSolverConfig(method="gmres", rtol=1e-10, atol=1e-13)
+gw = GW(mf, method="g0w0", retarded_config=real_axis).density_fit("weigend", streamed=True)
+gw.run(orbs=(homo, lumo))
+```
+
+The restarted Krylov solver uses the shared implicit response rules. Its
+runtime depends on the pole frequency, the gap, the number of right-hand
+sides and the hardware. The dense solver remains the default.
+
+## Molecular Matsubara scGW
+
+The standard midpoint grid uses the transpose relation between the bubble
+at `tau` and `beta - tau`. The molecular scGW driver reuses the screening
+solve for positive and negative bosonic frequencies, including for the
+reference response used in the analytic tails. It retains the complete
+frequency grid and occupations for the Dyson iteration and its implicit
+response. The independent-node `gw_matsubara_step` interface also accepts
+custom frequency arrays.
 
 ## Quasiparticle diagnostics and provenance
 

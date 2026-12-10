@@ -124,14 +124,15 @@ def prepare_selected_factors(factors, coefficients, *, nocc, orbs, g_orbitals,
 def prepare_restricted(factors, coefficients, energy, *, nocc, orbs, g_orbitals,
                        screening_occupied, screening_virtual, nw, fock, hcore,
                        density, v_mf=None, max_memory=DEFAULT_MAX_MEMORY_MB,
-                       reserved_bytes=0, screening_config=None):
+                       reserved_bytes=0, screening_config=None, retarded_config=None):
     """Call-local fixed-orbital data, with all numerical AD dependencies live."""
     from ._memory import plan_gw
     from ..integrals.molecular.jk import build_j_from_df
     reserved = reserved_bytes+array_storage_bytes(energy, fock, hcore, density, v_mf)
     plan = plan_gw(factors, coefficients, nocc=nocc, n_targets=len(orbs),
         n_g=len(g_orbitals), screening_shape=(len(screening_occupied), len(screening_virtual)),
-        nw=nw, max_memory=max_memory, reserved_bytes=reserved, screening_config=screening_config)
+        nw=nw, max_memory=max_memory, reserved_bytes=reserved, screening_config=screening_config,
+        retarded_config=retarded_config)
     vertices = prepare_selected_factors(factors, coefficients, nocc=nocc, orbs=orbs,
         g_orbitals=g_orbitals, screening_occupied=screening_occupied,
         screening_virtual=screening_virtual, max_memory=max_memory, reserved_bytes=reserved)
@@ -158,7 +159,7 @@ def _project_raw_ri_block(packed, occupied, virtual, targets, green):
 def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coefficients, energy, *,
                                 nocc, orbs, g_orbitals, screening_occupied, screening_virtual,
                                 nw, v_mf, max_memory=DEFAULT_MAX_MEMORY_MB, reserved_bytes=0,
-                                screening_config=None):
+                                screening_config=None, retarded_config=None):
     """Project native value blocks before applying the complete Coulomb metric.
 
     This eager preparation uses the actual SCF potential supplied by the
@@ -203,7 +204,8 @@ def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coef
         metric = auxiliary_plan.metric_factor(parameters, aux_parameters)
         execution = plan_gw(None, coefficients, naux=metric.matrix.shape[0], nocc=nocc,
             n_targets=nq, n_g=len(g_orbitals), screening_shape=(no, nv), nw=nw,
-            max_memory=max_memory, reserved_bytes=reserved, screening_config=screening_config)
+            max_memory=max_memory, reserved_bytes=reserved, screening_config=screening_config,
+            retarded_config=retarded_config)
         c = jax.device_put(coefficients, cpu)
         windows = tuple(c[:, jnp.asarray(indices, dtype=jnp.int32)] for indices in
                         (screening_occupied, screening_virtual, orbs, extended_g))

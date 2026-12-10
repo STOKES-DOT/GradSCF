@@ -170,7 +170,9 @@ def screen_restricted_imaginary_time(preparation, screen_pairs, grid):
     extra = item*(2*bank+3*q*q+3*grid.times.size*no*nv)
     available = workspace_bytes(plan.max_memory, resident_bytes=plan.resident_bytes+extra,
                                 device=array_device(b_ov))
-    per_frequency = max(1, plan.working_bytes//plan.frequency_batch)
+    imaginary_working = (plan.working_bytes if plan.imaginary_working_bytes is None
+                         else plan.imaginary_working_bytes)
+    per_frequency = max(1, imaginary_working//plan.frequency_batch)
     batch = min(plan.frequency_batch, available//per_frequency)
     if batch < 1:
         raise ValueError("Imaginary-time response exceeds the GW memory budget")

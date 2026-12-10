@@ -214,6 +214,25 @@ def test_static_self_energy_budget_and_gmres_preserve_full_space():
     np.testing.assert_allclose(iterative, reference, atol=2e-11, rtol=1e-9)
 
 
+def test_matrix_free_retarded_endpoints_preserve_static_self_energy_and_jvp():
+    kw = _inputs()
+    cfg = LinearSolverConfig(method="gmres", rtol=1e-11, atol=1e-13, maxiter=30, restart=10)
+
+    def evaluate(scale, retarded_config):
+        energy = kw["mo_energy"] + scale * jnp.array([.02, -.01, .01, -.03])
+        factors = kw["b_mn"] * (1 + .02 * scale)
+        return _static_self_energy(**_with_arrays(kw, energy, factors), retarded_config=retarded_config)
+
+    direct = jax.jvp(lambda scale: evaluate(scale, None), (0.,), (1.,))
+    iterative = jax.jvp(lambda scale: evaluate(scale, cfg), (0.,), (1.,))
+    for actual, expected in zip(iterative, direct):
+        np.testing.assert_allclose(actual, expected, atol=2e-11, rtol=1e-9)
+    weight = jnp.arange(16, dtype=kw["mo_energy"].dtype).reshape(4, 4) / 16
+    direct_pullback = jax.vjp(lambda scale: evaluate(scale, None), 0.)[1](weight)[0]
+    iterative_pullback = jax.vjp(lambda scale: evaluate(scale, cfg), 0.)[1](weight)[0]
+    np.testing.assert_allclose(iterative_pullback, direct_pullback, atol=2e-11, rtol=1e-9)
+
+
 @pytest.mark.parametrize('implicit', [False, True])
 def test_qsgw_driver_rejects_impossible_working_budget(implicit):
     assert 'max_memory' in signature(qsgw_cd_restricted).parameters, 'qsGW must accept its caller budget'

@@ -32,7 +32,7 @@ from gradscf.integrals.molecular.jk import build_jk_from_df
 from ..scf._pytree import pytree_dataclass
 from ..scf.autodiff import SCFDifferentiationConfig
 from .g0w0 import _mo_factors
-from .matsubara import MatsubaraGrid, matsubara_grid, dyson_green_and_density, gw_matsubara_step
+from .matsubara import MatsubaraGrid, _canonical_gw_matsubara_step, dyson_green_and_density, matsubara_grid
 
 
 @pytree_dataclass(static_fields=("nw", "beta"))
@@ -94,7 +94,7 @@ class SCGWResult:
 
 def _scgw_step(green, fock, mu, b, hcore, density, grid, moment, phonons=None):
     """One physical map shared by eager iteration and its implicit residual."""
-    step = gw_matsubara_step(green, fock, mu, b, grid, moment)
+    step = _canonical_gw_matsubara_step(green, fock, mu, b, grid, moment)
     jmat, kmat = build_jk_from_df(b, density)
     step['fock'] = hcore + jmat - .5 * kmat
     if phonons is not None:
