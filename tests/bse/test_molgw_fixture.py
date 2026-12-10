@@ -12,7 +12,9 @@ for filename in ('molgw_molecular.json','molgw_expanded.json'):
 
 @pytest.mark.parametrize('case',CASES,ids=lambda c:c['name'])
 def test_molecular_gw_bse_matches_molgw(case):
-    mf=scf.RHF(gto.M(atom=case['atom'],basis=case['basis']),conv_tol=1e-12)
+    # The archived MOLGW inputs use gaussian_type='CART'.
+    mol = gto.M(atom=case["atom"], basis=case["basis"], cart=True)
+    mf = scf.RHF(mol, conv_tol=1e-12)
     if case['auxbasis']:
         mf.density_fit(case['auxbasis'])
         mf.df_tol=1e-6
