@@ -14,12 +14,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from gradscf.integrals.molecular.jk import build_jk_from_df
 from ..solvers.linear import solve_scalar_border
 from ..solvers import LinearSolverConfig
 from ..solvers.nonlinear import attach_root
 from .matsubara import dyson_green_and_density
-from .scgw import _scgw_step
+from .scgw import _scgw_dyson, _scgw_step
 
 
 def _symmetric(values, nmo):
@@ -50,7 +49,7 @@ def _unpack_state(state, nmo, grid):
 
 def _residual(state, params, grid, nocc):
     fock, sigma, moment, mu = _unpack_state(state, params["hcore"].shape[0], grid)
-    green, per_spin = dyson_green_and_density(fock, sigma, mu, grid)
+    green, per_spin = _scgw_dyson(fock, sigma, mu, grid, params.get("reference"))
     mapped = _scgw_step(green, fock, mu, params["b"], params["hcore"],
                         2 * per_spin, grid, moment, params.get('phonons'))
     fock_new = mapped['fock']
@@ -59,8 +58,12 @@ def _residual(state, params, grid, nocc):
 
 
 @jax.jit
-def _chemical_potential(fock, sigma, guess, grid, target, particle_tol):
+def _chemical_potential(fock, sigma, guess, grid, target, particle_tol, reference=None):
     def number(mu):
+        if reference is not None:
+            from ._scgw_ir import _particle_number
+
+            return _particle_number(fock, sigma, mu, grid, reference)
         _, density = dyson_green_and_density(fock, sigma, mu, grid)
         return 2 * jnp.trace(density)
 
@@ -122,12 +125,10 @@ def _chemical_potential(fock, sigma, guess, grid, target, particle_tol):
 
 
 @partial(jax.jit, static_argnames=("nocc", "max_iter", "tol", "mixing", "particle_tol"))
-def _solve_state(hcore, b, energy_guess, grid, *, nocc, max_iter, tol, mixing, particle_tol,
-                 phonons=None):
+def _solve_state(hcore, b, energy_guess, grid, initial_fock, reference, *,
+                 nocc, max_iter, tol, mixing, particle_tol, phonons=None):
     nmo = hcore.shape[0]
-    density = jnp.diag(jnp.where(jnp.arange(nmo) < nocc, 2.0, 0.0))
-    jmat, kmat = build_jk_from_df(b, density)
-    fock = hcore + jmat - 0.5 * kmat
+    fock = initial_fock
     sigma = jnp.zeros((2 * grid.nw, nmo, nmo), dtype=jnp.complex128)
     moment = jnp.zeros_like(fock)
     mu = 0.5 * (energy_guess[nocc - 1] + energy_guess[nocc])
@@ -137,8 +138,8 @@ def _solve_state(hcore, b, energy_guess, grid, *, nocc, max_iter, tol, mixing, p
         return (iteration < max_iter) & ~done & valid
     def body(s):
         fock, sigma, moment, mu, iteration, _, _, _ = s
-        mu, number_ok = _chemical_potential(fock, sigma, mu, grid, 2 * nocc, particle_tol)
-        green, density = dyson_green_and_density(fock, sigma, mu, grid)
+        mu, number_ok = _chemical_potential(fock, sigma, mu, grid, 2 * nocc, particle_tol, reference)
+        green, density = _scgw_dyson(fock, sigma, mu, grid, reference)
         mapped = _scgw_step(green, fock, mu, b, hcore, 2 * density, grid, moment, phonons)
         new_fock = mapped['fock']
         new_sigma, new_moment = mapped["sigma_iw"], mapped["sigma_moment"]
@@ -170,7 +171,7 @@ def _raise_nonconverged(residual):
 
 def implicit_scgw(*, coeff, energy_guess, hcore, b, nocc, nuclear_repulsion, grid,
                   max_iter, tol, mixing, particle_tol, config, charge_response_tol,
-                  phonons=None):
+                  initial_fock, reference=None, phonons=None):
     from .scgw import _assemble_scgw_result
     if config.mode != "implicit":
         raise ValueError("scGW differentiation currently supports mode='implicit' only.")
@@ -178,14 +179,16 @@ def implicit_scgw(*, coeff, energy_guess, hcore, b, nocc, nuclear_repulsion, gri
         raise ValueError("scGW implicit response requires converged states and zero regularization.")
     if not np.isfinite(charge_response_tol) or charge_response_tol < 0:
         raise ValueError("charge_response_tol must be finite and nonnegative (electrons/Ha).")
-    stopped = jax.tree_util.tree_map(jax.lax.stop_gradient, (hcore, b, energy_guess, phonons))
+    stopped = jax.tree_util.tree_map(
+        jax.lax.stop_gradient, (hcore, b, energy_guess, initial_fock, reference, phonons)
+    )
     seed, iteration, error, converged = _solve_state(
-        *stopped[:3], grid, nocc=nocc, max_iter=max_iter, tol=tol, mixing=mixing,
-        particle_tol=particle_tol, phonons=stopped[3],
+        *stopped[:3], grid, *stopped[3:5], nocc=nocc, max_iter=max_iter, tol=tol,
+        mixing=mixing, particle_tol=particle_tol, phonons=stopped[5],
     )
     jax.lax.cond(converged, lambda: None, lambda: jax.debug.callback(_raise_nonconverged, error))
     seed = jax.lax.stop_gradient(seed)
-    params = {"hcore": hcore, "b": b, "phonons": phonons}
+    params = {"hcore": hcore, "b": b, "phonons": phonons, "reference": reference}
     residual = lambda state: _residual(state, params, grid, nocc)
     tangent_solve = lambda matvec, rhs: _charge_linear_solve(
         matvec, rhs, config, grid.beta, charge_response_tol, converged
@@ -196,5 +199,5 @@ def implicit_scgw(*, coeff, energy_guess, hcore, b, nocc, nuclear_repulsion, gri
         coeff=coeff, hcore=hcore, b=b, nuclear_repulsion=nuclear_repulsion,
         fock=fock, sigma=sigma, moment=moment, mu=mu, grid=grid,
         nocc=nocc, n_iter=iteration, converged=converged,
-        phonons=phonons,
+        phonons=phonons, reference=reference,
     )

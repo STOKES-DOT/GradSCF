@@ -42,6 +42,7 @@ model = [
 ]
 autoxc = ["openai-codex>=0.147.0", "scipy>=1.10"]
 symmetry = ["spglib>=2.0"]
+scgw = ["sparse-ir>=1.1.7,<2"]
 nnao = ["gradscf[model]"]
 comparison-tests = ["pytest>=8.0", "pyscf>=2.3.0"]
 dev = [

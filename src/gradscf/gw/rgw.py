@@ -93,9 +93,9 @@ class GW:
         scGW inverse temperature (Ha^-1) and accepted fixed-point mixing.
         Matsubara scGW does not supply inferred QP energies for static BSE.
     max_memory:
-        Known G0W0/evGW/qsGW working arrays in decimal MB, inherited from mf
-        or the shared 60000 MB default. This is not a process RSS limit;
-        Matsubara scGW and arbitrary outer AD/compiler residency are excluded.
+        Known G0W0/evGW/qsGW and sparse-IR scGW forward working arrays in
+        decimal MB, inherited from mf or the shared 60000 MB default.
+        Uniform-grid scGW and outer AD/compiler residency are excluded.
     screening_config:
         Optional shared GMRES config for molecular CD screening. Omit for bounded dense/small
         CPU RPA screening. Use density_fit(auxbasis) for independent RI.
@@ -107,16 +107,27 @@ class GW:
         evGW and evGW0 with direct RI screening.
     """
 
-    def __init__(self, mf, *, nw: int = 100, eta: float = 1e-3,
+    def __init__(self, mf, *, nw: int | None = None, eta: float = 1e-3,
                  method: str = "g0w0", max_cycle: int = 20, conv_tol: float = 1e-6,
                  damp: float = 0.0, g_orbitals=None, screening_occupied=None,
-                 screening_virtual=None, qp_solver="secant", beta=100., mixing=.5,
-                 max_memory=None, screening_config=None, retarded_config=None, iw_time_grid=None):
+                 screening_virtual=None, qp_solver="secant", beta=None, mixing=.5,
+                 max_memory=None, screening_config=None, retarded_config=None, iw_time_grid=None,
+                 scgw_grid=None):
         if getattr(mf, "mo_energy", None) is None:
             raise RuntimeError("GW requires a converged mean-field object; call mf.kernel() first.")
         self.qp_solver = qp_solver
         self.method = str(method).lower()
-        self.beta, self.mixing = float(beta), float(mixing)
+        if scgw_grid is not None:
+            from .sparse_ir import SparseIRGrid
+
+            if self.method != "scgw" or not isinstance(scgw_grid, SparseIRGrid):
+                raise ValueError("scgw_grid requires method='scgw' and a SparseIRGrid")
+            if ((beta is not None and beta != scgw_grid.beta)
+                    or (nw is not None and nw != scgw_grid.nw)):
+                raise ValueError("Explicit beta and nw must match the sparse-IR grid")
+            beta, nw = scgw_grid.beta, scgw_grid.nw
+        self.scgw_grid = scgw_grid
+        self.beta, self.mixing = float(100.0 if beta is None else beta), float(mixing)
         self.max_cycle, self.conv_tol, self.damp = max_cycle, conv_tol, damp
         self.g_orbitals = None if g_orbitals is None else tuple(g_orbitals)
         self.screening_occupied = None if screening_occupied is None else tuple(screening_occupied)
@@ -131,7 +142,7 @@ class GW:
         self._streamed_ri = False
         self._conventional = False
         self._ri_key = self._ri_factors = None
-        self.nw = int(nw)
+        self.nw = int(100 if nw is None else nw)
         self.eta = float(eta)
         self.mo_energy = None
         self.mo_coeff = mf.mo_coeff
@@ -172,6 +183,8 @@ class GW:
             self.beta, self.mixing,
             self.max_memory, self.screening_config, self.retarded_config,
             tuple(_array_signature(x) for x in jax.tree.leaves(self.iw_time_grid)),
+            jax.tree.structure(self.scgw_grid),
+            tuple(_array_signature(x) for x in jax.tree.leaves(self.scgw_grid)),
             self.auxbasis, self._packed_ri, self._streamed_ri, self._conventional,
             tuple(None if x is None else tuple(x) for x in
                   (self.g_orbitals, self.screening_occupied, self.screening_virtual)),
@@ -361,8 +374,12 @@ class GW:
         self._source_key = None
         if self.method not in {"g0w0", "evgw", "evgw0", "qsgw", "scgw"}:
             raise ValueError("GW method must be g0w0, evgw, evgw0, qsgw or scgw")
-        if (self._packed_ri or self._streamed_ri) and self.method in {"qsgw", "scgw"}:
-            raise NotImplementedError("Packed and streamed auxiliary RI are available for restricted G0W0 and evGW methods")
+        if self.scgw_grid is not None and self.method != "scgw":
+            raise ValueError("scgw_grid requires method='scgw'")
+        if self.method in {"qsgw", "scgw"} and self._streamed_ri:
+            raise NotImplementedError("Matrix GW requires stored RI factors")
+        if self.method in {"qsgw", "scgw"} and self._packed_ri and self.scgw_grid is None:
+            raise NotImplementedError("Matrix GW supports packed RI only with a sparse-IR scGW grid")
         if self.method == "scgw" and any(config is not None for config in
                                          (self.screening_config, self.retarded_config)):
             raise NotImplementedError("Matsubara scGW does not use the CD screening configuration")
@@ -425,7 +442,9 @@ class GW:
                     screening_virtual=tuple(range(nocc, nmo)))
             else:
                 from .scgw import scgw_matsubara_restricted
-                res = scgw_matsubara_restricted(**common, beta=self.beta,
+                res = scgw_matsubara_restricted(**common, beta=self.beta, grid=self.scgw_grid,
+                    max_memory=self.max_memory if self.scgw_grid is not None else None,
+                    reserved_bytes=extra if self.scgw_grid is not None else 0,
                     mixing=self.mixing, nuclear_repulsion=result.nuclear_repulsion)
             self.result, self.converged = res, res.converged
             self.mo_energy, self.mo_coeff = res.mo_energy, res.mo_coeff

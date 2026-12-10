@@ -122,6 +122,11 @@ frequency grid and occupations for the Dyson iteration and its implicit
 response. The independent-node `gw_matsubara_step` interface also accepts
 custom frequency arrays.
 
+For the bounded electronic scGW route, build a sparse-IR grid with
+`build_sparse_ir_grid`, then pass `scgw_grid=grid` to the `GW` facade
+or `grid=grid` to the array driver. See [SCGW.md](SCGW.md) for installation,
+bandwidth refinement and memory controls.
+
 ## Quasiparticle diagnostics and provenance
 
 `GWResult` records QP energies, self-energy, residuals, computed/converged masks,
