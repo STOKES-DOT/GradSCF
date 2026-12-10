@@ -32,6 +32,8 @@ References
 
 from __future__ import annotations
 
+from functools import partial
+
 from collections.abc import Sequence
 from math import isfinite
 from numbers import Integral
@@ -804,8 +806,15 @@ __all__ = ["g0w0_cd_restricted", "g0w0_cd_unrestricted"]
 
 # Shared by the facade and fixed-orbital outer methods. Physical preparation
 # remains a dynamic PyTree; only the declared algorithm/layout is static.
-_run_g0w0_numerics = jax.jit(g0w0_cd_restricted, static_argnames=(
+_G0W0_STATIC_ARGS = (
     "nocc", "nw", "orbs", "diff_mode", "qp_solver", "linearized", "evaluate_only",
     "g_orbitals", "screening_occupied", "screening_virtual", "resolvent_expansion", "qp_tol",
     "max_memory", "screening_config", "reserved_bytes",
-))
+)
+_run_g0w0_numerics = jax.jit(g0w0_cd_restricted, static_argnames=_G0W0_STATIC_ARGS)
+
+
+@partial(jax.jit, static_argnames=_G0W0_STATIC_ARGS)
+def _run_g0w0_residual(**kwargs):
+    """Compile the on-shell residual without returning final-state diagnostics."""
+    return g0w0_cd_restricted(evaluate_only=True, **kwargs).qp_residual

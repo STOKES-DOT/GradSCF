@@ -12,11 +12,41 @@ def inputs():
         density_matrix=jnp.diag(jnp.array([2., 0.])), nw=12, max_iter=60, tol=1e-11)
 
 
+@pytest.mark.parametrize("premature_acceptance", [False, True])
+def test_eager_evgw_verifies_convergence_with_full_result(premature_acceptance):
+    from gradscf.gw.evgw import _evgw_loop
+    from gradscf.gw.types import GWResult
+
+    initial = jnp.array([-.6, .7])
+    target = jnp.array([-.65, .72])
+    residual_calls = []
+    full_calls = []
+
+    def residual_driver(mo_energy_poles, **kwargs):
+        residual_calls.append(mo_energy_poles)
+        if premature_acceptance and len(residual_calls) == 1:
+            return jnp.zeros_like(mo_energy_poles)
+        return mo_energy_poles - target
+
+    def full_driver(mo_energy_poles, **kwargs):
+        full_calls.append(mo_energy_poles)
+        return GWResult(mo_energy=mo_energy_poles, mo_coeff=jnp.eye(2),
+                        converged=True, qp_residual=mo_energy_poles - target)
+
+    result = _evgw_loop(full_driver, initial, nocc=1, max_iter=2,
+                       residual_driver=residual_driver)
+    np.testing.assert_array_equal(residual_calls, jnp.stack((initial, target)))
+    expected = jnp.stack((initial, target)) if premature_acceptance else target[None, :]
+    np.testing.assert_array_equal(full_calls, expected)
+    np.testing.assert_array_equal(result.mo_energy, target)
+
+
 @pytest.mark.parametrize("update_w", [False, True])
 def test_evgw_prepares_fixed_vertices_once(monkeypatch, update_w):
     from gradscf.gw import evgw_cd_restricted, g0w0_cd_restricted, integrals, screened
-    from gradscf.gw.g0w0 import _run_g0w0_numerics
+    from gradscf.gw.g0w0 import _run_g0w0_numerics, _run_g0w0_residual
     _run_g0w0_numerics.clear_cache()
+    _run_g0w0_residual.clear_cache()
     prepared, screened_at = [], []
     original, screening = integrals.prepare_selected_factors, screened.screened_w_selected
     def prepare(*args, **kwargs):
@@ -31,7 +61,8 @@ def test_evgw_prepares_fixed_vertices_once(monkeypatch, update_w):
     result = evgw_cd_restricted(**kw, update_w=update_w)
     assert bool(result.converged)
     assert len(prepared) == 1, "Energy updates must reuse fixed ordered MO vertices"
-    assert len(screened_at) == 1  # Trace once; the independent residual below checks live W.
+    # Dynamic W is traced once per graph. Fixed W0 is built outside both graphs.
+    assert len(screened_at) == 1 + int(update_w)
     base = {k: v for k, v in kw.items() if k not in ("max_iter", "tol")}
     check = g0w0_cd_restricted(**base, mo_energy_poles=result.mo_energy,
         screening_energy=None if update_w else kw["mo_energy"], evaluate_only=True)
@@ -64,9 +95,10 @@ def test_evgw_preparation_uses_the_driver_float64_contract():
 
 def test_evgw_does_not_retrace_each_outer_energy_update(monkeypatch, record_property):
     from gradscf.gw import evgw_cd_restricted, g0w0
-    compiled = getattr(g0w0, "_run_g0w0_numerics", None)
-    if compiled is not None:
-        compiled.clear_cache()
+    compiled = g0w0._run_g0w0_numerics
+    compiled_residual = g0w0._run_g0w0_residual
+    compiled.clear_cache()
+    compiled_residual.clear_cache()
     calls, original = [], g0w0._qp_loop
     def counted(**kwargs):
         calls.append(1)
@@ -74,14 +106,15 @@ def test_evgw_does_not_retrace_each_outer_energy_update(monkeypatch, record_prop
     monkeypatch.setattr(g0w0, "_qp_loop", counted)
     result = evgw_cd_restricted(**inputs())
     assert bool(result.converged)
-    assert len(calls) == 1, "Outer energy updates must reuse the numerical program"
+    assert len(calls) == 2, "Compile one residual graph and one final-result graph"
     record_property("cold_qp_traces", len(calls))
     changed = inputs()
     changed["mo_energy"] = changed["mo_energy"]+jnp.array([.01, -.02])
     updated = evgw_cd_restricted(**changed)
-    assert len(calls) == 1, "A new input object must not recompile the same layout"
+    assert len(calls) == 2, "A new input object must not recompile the same layout"
     record_property("new_object_qp_traces_total", len(calls))
     assert np.max(np.abs(np.asarray(result.mo_energy-updated.mo_energy))) > 1e-5
     compiled.clear_cache()
+    compiled_residual.clear_cache()
     fresh = evgw_cd_restricted(**changed)
     np.testing.assert_allclose(updated.mo_energy, fresh.mo_energy, atol=1e-12)

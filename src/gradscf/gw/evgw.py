@@ -40,6 +40,7 @@ from jaxtyping import Array
 from .g0w0 import (
     g0w0_cd_restricted,
     _run_g0w0_numerics,
+    _run_g0w0_residual,
     g0w0_cd_unrestricted,
 )
 from .types import GWResult
@@ -74,6 +75,7 @@ def _evgw_loop(
     diis_space: int = 0,
     initial_guess=None,
     differentiation: SCFDifferentiationConfig | None = None,
+    residual_driver: Callable[..., Array] | None = None,
     **kwargs,
 ) -> GWResult:
     """Shared fixed-point iteration around a G0W0 driver.
@@ -162,11 +164,20 @@ def _evgw_loop(
     for _ in range(int(max_iter)):
         if occupations is not None:
             require_occupation_gap(e_old, occupations, "evGW")
-        result = driver(mo_energy_poles=e_old, evaluate_only=True, **kwargs)
-        residual = result.qp_residual
-        delta = jnp.max(jnp.abs(residual))
-        if float(delta) < tol:
-            return _converged_result(result, computed, tol, True)
+        if residual_driver is None:
+            result = driver(mo_energy_poles=e_old, evaluate_only=True, **kwargs)
+            residual = result.qp_residual
+        else:
+            residual = residual_driver(mo_energy_poles=e_old, **kwargs)
+        delta = float(jnp.max(jnp.abs(residual)))
+        if delta < tol:
+            if residual_driver is not None:
+                result = driver(mo_energy_poles=e_old, evaluate_only=True, **kwargs)
+                # Certify the returned state with the residual of the full graph.
+                residual = result.qp_residual
+                delta = float(jnp.max(jnp.abs(residual)))
+            if delta < tol:
+                return _converged_result(result, computed, tol, True)
         e_old = e_old - (1.0 - damping) * residual
     raise ArithmeticError(
         f"evGW did not converge in {max_iter} iterations (last max|Dyson residual| = "
@@ -275,6 +286,7 @@ def evgw_cd_restricted(
     result = _evgw_loop(
         _run_g0w0_numerics,
         mo_energy,
+        residual_driver=_run_g0w0_residual,
         mo_energy=mo_energy,
         mo_coeff=mo_coeff,
         nocc=int(nocc),
