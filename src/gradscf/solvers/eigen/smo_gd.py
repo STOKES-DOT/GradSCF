@@ -41,10 +41,27 @@ def _normalize_basis(vectors, images, epsilon):
     return vectors @ transform, images @ transform
 
 
-def _paired_ritz(vectors, nroots, epsilon):
+@jax.jit
+def _project_metric(vectors):
+    product = vectors.real.T @ vectors.imag
+    return product - product.T
+
+
+@jax.jit
+def _metric_extension_blocks(basis, extension):
+    cross = basis.real.T @ extension.imag - basis.imag.T @ extension.real
+    return cross, _project_metric(extension)
+
+
+def _extend_metric(metric, basis, extension):
+    # The old metric stays valid because extending the basis leaves its
+    # existing columns unchanged.
+    cross, block = map(np.asarray, _metric_extension_blocks(basis, extension))
+    return np.block([[metric, cross], [-cross.T, block]])
+
+
+def _paired_ritz(skew, nroots, epsilon):
     """Solve the real squared metric and recover a single vector per pair."""
-    metric = np.asarray((vectors.conj().T @ vectors).imag)
-    skew = (metric - metric.T) * .5
     _, directions = np.linalg.eigh(skew.T @ skew)
     used = np.zeros((skew.shape[0], 0), dtype=skew.dtype)
     coefficients, reciprocals = [], []
@@ -66,7 +83,7 @@ def _paired_ritz(vectors, nroots, epsilon):
         coefficients.append((u + 1j * v) / sqrt(2.))
         reciprocals.append(reciprocal)
         if len(reciprocals) == nroots:
-            return jnp.asarray(np.stack(coefficients, axis=1)), jnp.asarray(reciprocals)
+            return np.stack(coefficients, axis=1), np.asarray(reciprocals)
     raise ArithmeticError("SMO-GD trial space has too few positive metric pairs.")
 
 
@@ -170,9 +187,12 @@ def solve_smo_gd(a, b, *, nroots=1, atol=1e-9, maxiter=100,
     trial = jnp.concatenate((initial, 1j * initial), axis=1)
     matvec_count = trial.shape[1]
     basis, images = _normalize_basis(trial, hessian(trial), epsilon)
+    metric = np.asarray(_project_metric(basis))
+    if diagonal is not None:
+        floor = jnp.fmax(1e-8, 64 * epsilon * jnp.max(jnp.abs(diagonal)))
     restarts = 0
     for iteration in range(1, maxiter + 1):
-        coefficients, reciprocal = _paired_ritz(basis, nroots, epsilon)
+        coefficients, reciprocal = _paired_ritz(metric, nroots, epsilon)
         values, x, y, rx, ry, residuals, converged = _physical_ritz(
             basis, images, coefficients, reciprocal, atol
         )
@@ -183,14 +203,16 @@ def solve_smo_gd(a, b, *, nroots=1, atol=1e-9, maxiter=100,
         dx, dy = -rx[:, active], -ry[:, active]
         if diagonal is not None:
             omega = values[active][None, :]
-            floor = max(1e-8, 64 * epsilon * float(jnp.max(jnp.abs(diagonal))))
             dx /= _nonzero_denominator(diagonal[:, None] - omega, floor)
             dy /= _nonzero_denominator(diagonal[:, None] + omega, floor)
         trial = jnp.concatenate((dx+dy.conj(), -1j * (dx-dy.conj())), axis=1)
         if basis.shape[1] + trial.shape[1] > width:
             # Retain both partners and rotate cached Hessian images at restart.
-            retained = sqrt(2.) * jnp.concatenate((coefficients.real, coefficients.imag), axis=1)
-            basis, images = basis @ retained, images @ retained
+            retained = sqrt(2.) * np.concatenate((coefficients.real, coefficients.imag), axis=1)
+            retained_device = jnp.asarray(retained)
+            basis, images = basis @ retained_device, images @ retained_device
+            rotated = retained.T @ metric @ retained
+            metric = (rotated - rotated.T) * .5
             restarts += 1
 
         trial, norms = _orthogonalize_correction(basis, images, trial)
@@ -204,6 +226,7 @@ def solve_smo_gd(a, b, *, nroots=1, atol=1e-9, maxiter=100,
         extension, h_extension = _normalize_basis(trial, hessian(trial), epsilon)
         if extension.shape[1] == 0:
             break
+        metric = _extend_metric(metric, basis, extension)
         basis = jnp.concatenate((basis, extension), axis=1)
         images = jnp.concatenate((images, h_extension), axis=1)
 

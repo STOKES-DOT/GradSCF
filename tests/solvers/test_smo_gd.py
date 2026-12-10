@@ -105,3 +105,17 @@ def test_smo_gd_unfinished_state_reports_physical_residuals():
     assert not np.any(result.converged)
     np.testing.assert_allclose(result.residual_norms, _residual(a, b, result),
                                atol=1e-12)
+
+
+def test_smo_gd_metric_update_matches_direct_projection():
+    from gradscf.solvers.eigen.smo_gd import _extend_metric, _project_metric
+
+    rng = np.random.default_rng(27)
+    vectors = rng.normal(size=(15, 9)) + 1j * rng.normal(size=(15, 9))
+    basis, extension = jnp.asarray(vectors[:, :6]), jnp.asarray(vectors[:, 6:])
+    metric = np.asarray(_project_metric(basis))
+    retained, _ = np.linalg.qr(rng.normal(size=(6, 4)))
+    updated = _extend_metric(retained.T @ metric @ retained, basis @ retained, extension)
+    complete = np.column_stack((np.asarray(basis) @ retained, extension))
+    np.testing.assert_allclose(updated, (complete.conj().T @ complete).imag,
+                               atol=1e-13, rtol=0)
