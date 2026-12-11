@@ -123,6 +123,75 @@ def test_uks_counts_and_independent_spin_gauges():
     np.testing.assert_allclose(result.reward, 0., atol=1e-12)
 
 
+def test_thermal_uks_score_and_gradient_at_a_degenerate_frontier():
+    density = jnp.stack((.5*jnp.eye(2), jnp.zeros((2, 2))))
+    target = iks.Target(density, jnp.eye(2), (1, 0), layout='uks')
+    zero = jnp.zeros((2, 2, 2))
+    temperature = .02
+    model = iks.WuYang(target, jnp.zeros((2, 2)), zero, baseline=zero,
+                       temperature=temperature, grid=(jnp.eye(2), jnp.ones(2)))
+    direction = jnp.stack((jnp.diag(jnp.array([-1., 1.])), jnp.eye(2)))
+    score = jax.jit(lambda prepared, amplitude: prepared.score(amplitude*direction))
+    teacher = score(model, 0.)
+    assert teacher.valid and teacher.gap == 0
+    np.testing.assert_allclose(teacher.density, density, atol=1e-12)
+    np.testing.assert_allclose(teacher.variational_gap, 0., atol=1e-12)
+
+    amplitude = .03
+    candidate = score(model, amplitude)
+    defect = 2*temperature*np.log(np.cosh(amplitude/(2*temperature)))
+    assert candidate.valid
+    np.testing.assert_allclose(candidate.variational_gap, defect, atol=1e-12)
+    np.testing.assert_allclose(candidate.delta, -defect, atol=1e-12)
+    derivative = jax.grad(lambda a: score(model, a).value)(amplitude)
+    np.testing.assert_allclose(derivative, -np.tanh(amplitude/(2*temperature)), atol=1e-12)
+    at_tie = jax.grad(lambda a: score(model, a).value)(0.)
+    np.testing.assert_allclose(at_tie, 0., atol=1e-12)
+    density_response = jax.jvp(lambda a: score(model, a).density, (0.,), (1.,))[1]
+    np.testing.assert_allclose(density_response[0], -direction[0]/(4*temperature), atol=1e-12)
+
+
+@pytest.mark.parametrize('nbeta', [0, 2])
+def test_thermal_score_removes_unobservable_empty_or_full_spin_potential(nbeta):
+    # One ULP of overlap asymmetry is harmless until it is multiplied by a
+    # large constant gauge in a spin channel with fixed density.
+    overlap = jnp.array([[1.1, .05+1e-16], [.05, .9]])
+    inverse = jnp.linalg.inv(overlap)
+    target = iks.Target(jnp.stack((.5*inverse, nbeta/2*inverse)),
+                        overlap, (1, nbeta), layout='uks')
+    base = jnp.broadcast_to(jnp.diag(jnp.array([-.3, .2])), (2, 2, 2))
+    zero = jnp.zeros_like(base)
+    model = iks.WuYang(target, jnp.zeros((2, 2)), base, baseline=zero, temperature=.02)
+    expected = model.score(zero)
+    trial = model.score(zero.at[1].set(1e8*jnp.diag(jnp.array([1., .8]))))
+    assert expected.valid and trial.valid
+    np.testing.assert_allclose(trial.value, expected.value, atol=1e-12)
+    np.testing.assert_allclose(trial.density, expected.density, atol=1e-12)
+    np.testing.assert_allclose(trial.fock, expected.fock, atol=1e-12)
+
+
+def test_thermal_score_rejects_nan_in_empty_spin_potential():
+    zero = jnp.zeros((2, 2, 2))
+    density = zero.at[0, 0, 0].set(1.)
+    target = iks.Target(density, jnp.eye(2), (1, 0), layout='uks')
+    bad = zero.at[1].set(jnp.nan)
+    model = iks.WuYang(target, jnp.eye(2), zero, baseline=zero, temperature=.02)
+    score = model.score(bad)
+    assert not score.valid and np.isnan(score.reward)
+    with pytest.raises(ValueError, match='Baseline'):
+        iks.WuYang(target, jnp.eye(2), zero, baseline=bad, temperature=.02)
+
+
+def test_thermal_score_rejects_materially_negative_free_energy_gap():
+    zero = jnp.zeros((2, 2, 2))
+    density = zero.at[0].set(jnp.diag(jnp.array([1.+2e-7, -2e-7])))
+    target = iks.Target(density, jnp.eye(2), (1, 0), layout='uks', occupation_tolerance=1e-6)
+    model = iks.WuYang(target, jnp.eye(2), zero, baseline=zero, temperature=3.1668e-4)
+    score = model.score(zero.at[0].set(jnp.diag(jnp.array([-1., 1.]))))
+    assert score.variational_gap < -1e-8
+    assert not score.valid and np.isnan(score.reward)
+
+
 def test_local_field_reuses_the_blocked_potential_map_and_parameter_ad():
     from gradscf.integrals.grids.blocks import AOGrid
     grid = AOGrid(jnp.array([[.1*i, .2, .07*i] for i in range(7)]),

@@ -30,9 +30,10 @@ for HF references; its W0 arrays are currently recomputed with fixed spectra.
 
 Indices are zero-based original MO indices, not renumbered active-space
 indices. `None` means all allowed indices; an empty tuple removes the
-corresponding correlation sum. These windows do not truncate mean-field J/K
-or change electron count. All bare MO factors are still formed and stored.
-Changing the optical window later in BSE does not alter W.
+corresponding correlation sum. The selected direct CD route transforms the
+response and exchange windows before screening, while bare exchange uses
+the complete reference occupied space. Changing the optical window later
+in BSE does not alter W.
 
 For example, excluding the first doubly occupied core orbital from G and W
 uses `g_orbitals=range(1,nmo)` and `screening_occupied=range(1,nocc)`.
@@ -44,6 +45,87 @@ spectrum, preserving older calls. `evgw_cd_restricted(update_w=False)` exposes
 the fixed-W variant without another iteration implementation. These additions
 currently target the real closed-shell molecular route; unrestricted/periodic
 window controls and new self-consistency methods are not implied.
+
+## Packed molecular RI
+
+For restricted CD GW with an independent auxiliary basis, retain lower
+triangular AO pairs using `gw.GW(mf, method="g0w0").density_fit("weigend", packed=True)`.
+The existing array calls `g0w0_cd_restricted` and `evgw_cd_restricted` also
+accept real metric-whitened `df_factors` of shape `(naux, nao*(nao+1)//2)`
+in NumPy lower-triangle order, with a full-weight diagonal. The AO→MO
+transformation expands one auxiliary block at a time. The packed factors
+remain resident through preparation and the native independent fit produces
+the complete packed tensor. Both the dense and packed array paths retain
+the same Coulomb metric and CD equations.
+
+## Streamed native RI
+
+`gw.GW(mf, method="g0w0").density_fit("weigend", streamed=True)` builds the
+selected molecular RI vertices from raw native auxiliary-shell blocks. The
+AO→MO projection precedes whitening with the complete auxiliary Coulomb
+metric. The restricted G0W0, evGW and evGW0 facade paths can use this
+fixed-geometry preparation. The prepared vertices and CD solver keep the
+usual array response rules. BSE export requires selecting the dense or
+packed independent RI representation so the full AO/MO factors are
+available.
+
+## Fixed-grid imaginary-time screening prototype
+
+Restricted G0W0, evGW and evGW0 accept an optional `iw_time_grid` in
+the `GW` facade and array drivers. Construct it with
+`gradscf.gw.imaginary_time.fit_imaginary_time_grid`. Supply the existing
+positive frequencies from `scaled_legendre_grid(nw)` and a positive gap
+interval covering the intended screening spectra. The host fit is frozen
+for differentiation, with the RI vertices and orbital energies live in
+the numerical response. The kernel validates values and gap derivatives
+on the actual spectrum. The static zero-frequency term and retarded CD
+part evaluate their screening weights directly from the orbital gaps.
+
+This prototype uses dense molecular Coulomb RI, a packed bank of
+imaginary-time auxiliary responses and the existing direct dielectric
+solve. It reduces the number of dense Gram products when the selected
+time grid is shorter than the frequency grid. Complete occupied-virtual
+vertices remain available for the exact retarded CD residues.
+
+## Independent retarded screening
+
+Pass `retarded_config=LinearSolverConfig(method="gmres")` to molecular
+restricted RI-G0W0, evGW, evGW0 or qsGW to apply the real-axis dielectric
+through its complete occupied-virtual vertices. This avoids forming an
+auxiliary-square complex matrix for each residue. The solve uses the
+existing finite-broadening kernel and checks the true linear residual.
+Imaginary-axis screening keeps its direct solver when `screening_config`
+is omitted, including when G0W0 or evGW uses an `iw_time_grid`. An explicit
+`screening_config` continues to configure both axes if `retarded_config`
+is omitted.
+
+```python
+from gradscf.gw import GW
+from gradscf.solvers import LinearSolverConfig
+
+real_axis = LinearSolverConfig(method="gmres", rtol=1e-10, atol=1e-13)
+gw = GW(mf, method="g0w0", retarded_config=real_axis).density_fit("weigend", streamed=True)
+gw.run(orbs=(homo, lumo))
+```
+
+The restarted Krylov solver uses the shared implicit response rules. Its
+runtime depends on the pole frequency, the gap, the number of right-hand
+sides and the hardware. The dense solver remains the default.
+
+## Molecular Matsubara scGW
+
+The standard midpoint grid uses the transpose relation between the bubble
+at `tau` and `beta - tau`. The molecular scGW driver reuses the screening
+solve for positive and negative bosonic frequencies, including for the
+reference response used in the analytic tails. It retains the complete
+frequency grid and occupations for the Dyson iteration and its implicit
+response. The independent-node `gw_matsubara_step` interface also accepts
+custom frequency arrays.
+
+For the bounded electronic scGW route, build a sparse-IR grid with
+`build_sparse_ir_grid`, then pass `scgw_grid=grid` to the `GW` facade
+or `grid=grid` to the array driver. See [SCGW.md](SCGW.md) for installation,
+bandwidth refinement and memory controls.
 
 ## Quasiparticle diagnostics and provenance
 

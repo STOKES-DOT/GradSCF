@@ -68,3 +68,22 @@ def test_dense_frequency_batch_charges_weighted_transition_factors():
     weighted = 2*q*no*nv*16
     assert plan.working_bytes >= plan.frequency_batch*weighted
     assert plan.resident_bytes+plan.working_bytes <= 80_000_000
+
+
+def test_plan_can_separate_matrix_free_real_axis_and_direct_imaginary_axis():
+    from gradscf.gw._memory import plan_gw
+    from gradscf.solvers import LinearSolverConfig
+
+    import jax
+    import jax.numpy as jnp
+
+    factors = jax.ShapeDtypeStruct((600, 200, 200), jnp.float64)
+    coeff = jax.ShapeDtypeStruct((200, 200), jnp.float64)
+    controls = dict(nocc=16, n_targets=2, n_g=200, screening_shape=(16, 184), nw=48)
+    cfg = LinearSolverConfig(method="gmres", rtol=1e-11, atol=1e-13)
+    plan = plan_gw(factors, coeff, **controls, retarded_config=cfg)
+    assert plan.screening_config is None
+    assert plan.real_axis_config == cfg
+    assert plan.frequency_batch > 1
+    assert plan.imaginary_working_bytes <= plan.working_bytes
+    assert plan.projected_residue

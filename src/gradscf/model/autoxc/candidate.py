@@ -60,6 +60,33 @@ class Parameter:
             raise ValueError('Finite parameter bounds must contain its initial value')
 
 
+@dataclass(frozen=True)
+class OrbitalTerm:
+    """Frozen-reference HF exchange or doubles PT2 with a static range scale."""
+
+    kind: str
+    coefficient: str
+    kernel: str = 'coulomb'
+    range: str = 'full'
+    scale: float | None = None
+
+    def __post_init__(self):
+        if self.kind not in ('hf_exchange', 'pt2_energy', 'pt2_oep'):
+            raise ValueError('An orbital term must be HF exchange, PT2 energy or PT2 OEP')
+        if not isinstance(self.coefficient, str) or not self.coefficient.isidentifier():
+            raise ValueError('An orbital term coefficient must name a declared parameter')
+        if self.kernel == 'coulomb':
+            if self.range != 'full' or self.scale is not None:
+                raise ValueError('The Coulomb orbital term requires full range and no scale')
+            return
+        ranges = ('short', 'long') if self.kind == 'hf_exchange' else ('short', 'long', 'cross')
+        if self.kernel not in ('erf', 'yukawa') or self.range not in ranges:
+            raise ValueError('Unsupported orbital kernel or range for this term')
+        if isinstance(self.scale, bool) or not _finite(self.scale) or self.scale <= 0:
+            raise ValueError('A screened orbital kernel requires a positive finite scale in bohr^-1')
+        object.__setattr__(self, 'scale', float(self.scale))
+
+
 def _parse(expression, budget):
     if not isinstance(expression, str) or not expression.strip():
         raise ValueError('Supply a nonempty analytic formula')
@@ -129,12 +156,15 @@ class Candidate:
     Optional ``definitions`` are ordered ``(name, expression)`` pairs; each may
     refer to earlier definitions. Only definitions used by the formula are
     evaluated, and ``features`` reports their external leaf inputs.
+    Orbital terms declare contributions assembled by a fixed-reference binder.
+    The scalar expression's evaluation only evaluates the pointwise part.
     """
     formula: str
     parameters: tuple[Parameter, ...] = ()
     kind: str = 'potential'
     hypothesis: str = ''
     definitions: tuple[tuple[str, str], ...] = ()
+    orbital_terms: tuple[OrbitalTerm, ...] = ()
 
     def __post_init__(self):
         if self.kind not in ('energy', 'potential') or not isinstance(self.hypothesis, str):
@@ -144,6 +174,14 @@ class Candidate:
                 len({p.name for p in parameters}) != len(parameters)):
             raise ValueError('Supply uniquely named Parameters')
         object.__setattr__(self, 'parameters', parameters)
+        parameter_names = {p.name for p in parameters}
+        orbital_terms = tuple(self.orbital_terms)
+        if orbital_terms and self.kind != 'potential':
+            raise ValueError('Orbital terms require the potential candidate contract')
+        if any(not isinstance(term, OrbitalTerm) or term.coefficient not in parameter_names
+               for term in orbital_terms):
+            raise ValueError('Each orbital term requires an OrbitalTerm and a declared parameter')
+        object.__setattr__(self, 'orbital_terms', orbital_terms)
         try:
             definitions = tuple(self.definitions)
         except TypeError as exc:
@@ -168,7 +206,6 @@ class Candidate:
                 raise ValueError('Definitions may refer only to earlier definitions')
             trees[name] = tree
         formula = _parse(self.formula, budget)
-        parameter_names = {p.name for p in parameters}
         for tree in (formula, *trees.values()):
             if any(isinstance(node, ast.Name) and node.id.startswith(_SOURCE_PREFIX)
                    and node.id.removeprefix(_SOURCE_PREFIX) in parameter_names
@@ -200,6 +237,17 @@ class Candidate:
     def pair_operators(self):
         trees = (self._tree, *(tree for _, tree in self._definition_trees))
         return frozenset().union(*map(_pair_calls, trees))
+
+    @property
+    def energy_only_parameters(self):
+        """Declared PT2 weights absent from the scalar potential and HF terms."""
+        pt2 = {term.coefficient for term in self.orbital_terms if term.kind == 'pt2_energy'}
+        if not pt2:
+            return ()
+        trees = (self._tree, *(tree for _, tree in self._definition_trees))
+        operator = set().union(*map(_references, trees))
+        operator.update(term.coefficient for term in self.orbital_terms if term.kind != 'pt2_energy')
+        return tuple(p.name for p in self.parameters if p.name in pt2 - operator)
 
     @property
     def fixed_pair_definitions(self):
@@ -299,6 +347,8 @@ class Candidate:
         if self.definitions:
             payload['definitions'] = [{'name': name, 'expression': expression}
                                       for name, expression in self.definitions]
+        if self.orbital_terms:
+            payload['orbital_terms'] = [asdict(term) for term in self.orbital_terms]
         return payload
 
     @classmethod
@@ -307,10 +357,12 @@ class Candidate:
             payload = json.loads(payload)
         required = {'formula', 'parameters', 'kind', 'hypothesis'}
         if (not isinstance(payload, dict) or not required <= payload.keys() or
-                payload.keys() - required - {'definitions'}):
+                payload.keys() - required - {'definitions', 'orbital_terms'}):
             raise ValueError('Candidate JSON requires formula, parameters, kind and hypothesis')
         if 'definitions' in payload and not isinstance(payload['definitions'], list):
             raise ValueError('Candidate definitions must be a JSON array')
+        if 'orbital_terms' in payload and not isinstance(payload['orbital_terms'], list):
+            raise ValueError('Candidate orbital terms must be a JSON array')
         try:
             definitions = []
             for item in payload.get('definitions', ()):
@@ -318,9 +370,10 @@ class Candidate:
                     raise ValueError('Definition JSON requires name and expression')
                 definitions.append((item['name'], item['expression']))
             return cls(payload['formula'], tuple(Parameter(**p) for p in payload['parameters']),
-                       payload['kind'], payload['hypothesis'], tuple(definitions))
+                       payload['kind'], payload['hypothesis'], tuple(definitions),
+                       tuple(OrbitalTerm(**term) for term in payload.get('orbital_terms', ())))
         except TypeError as exc:
-            raise ValueError('Malformed candidate parameter fields') from exc
+            raise ValueError('Malformed candidate parameter or orbital-term fields') from exc
 
     @property
     def digest(self):
@@ -344,6 +397,15 @@ PROPOSAL_SCHEMA = {
             'type': 'object', 'additionalProperties': False,
             'required': ['name', 'expression'],
             'properties': {'name': {'type': 'string'}, 'expression': {'type': 'string'}}}},
+        'orbital_terms': {'type': 'array', 'items': {
+            'type': 'object', 'additionalProperties': False,
+            'required': ['kind', 'coefficient', 'kernel', 'range'],
+            'properties': {
+                'kind': {'type': 'string', 'enum': ['hf_exchange', 'pt2_energy', 'pt2_oep']},
+                'coefficient': {'type': 'string'},
+                'kernel': {'type': 'string', 'enum': ['coulomb', 'erf', 'yukawa']},
+                'range': {'type': 'string', 'enum': ['full', 'short', 'long', 'cross']},
+                'scale': {'type': ['number', 'null']}}}},
         'parameters': {'type': 'array', 'items': {
             'type': 'object', 'additionalProperties': False,
             'required': ['name', 'value', 'lower', 'upper'],
@@ -351,4 +413,4 @@ PROPOSAL_SCHEMA = {
                            for k in ('value', 'lower', 'upper')}}}}}}
 
 
-__all__ = ['Candidate', 'Parameter', 'PROPOSAL_SCHEMA']
+__all__ = ['Candidate', 'OrbitalTerm', 'Parameter', 'PROPOSAL_SCHEMA']

@@ -11,8 +11,8 @@ from gradscf.model.autoxc import Candidate
 SLOTS = ('x_local', 'x_semilocal', 'x_nonlocal',
          'c_local', 'c_semilocal', 'c_nonlocal')
 LOCAL = frozenset(('n',))
-SEMILOCAL = LOCAL | {'sigma', 'grad', 's', 'u', 'lap', 'q', 'z', 'rho_occ',
-                     'tau', 'tau_occ', 'alpha'}
+SEMILOCAL = LOCAL | {'sigma', 'grad', 's', 'u', 'lap', 'q', 'z', 'rho_occ', 'tau_occ'}
+ORBITAL_KINDS = {'x_nonlocal': ('hf_exchange',), 'c_nonlocal': ('pt2_energy', 'pt2_oep')}
 
 
 def _rename(expression, names, *, ignore_amplitudes=False):
@@ -54,7 +54,7 @@ class Genome:
         if set(self.genes) != set(SLOTS):
             raise ValueError('A genome requires the six XC gene slots')
         if any(not isinstance(c, Candidate) or c.kind != 'potential' for c in self.genes.values()):
-            raise ValueError('Every gene must define a local potential contribution')
+            raise ValueError('Every gene must use the XC potential candidate contract')
         if any(not isinstance(name, str) or not name.isidentifier() for name in self.shared):
             raise ValueError('Shared parameters require identifier names')
         object.__setattr__(self, 'genes', MappingProxyType(dict(self.genes)))
@@ -80,17 +80,22 @@ class Genome:
         return replace(self, genes={**self.genes, **{slot: donor.genes[slot] for slot in slots}})
 
     def active(self, slot):
-        node = ast.parse(self.genes[slot].formula, mode='eval').body
-        return not (isinstance(node, ast.Constant) and node.value == 0)
+        gene = self.genes[slot]
+        node = ast.parse(gene.formula, mode='eval').body
+        return bool(gene.orbital_terms) or not (isinstance(node, ast.Constant) and node.value == 0)
 
     def gene_structure(self, slot):
         gene = self.genes[slot]
         names = {p.name: f'parameter_{i}' if p.name not in self.shared else 'shared_' + p.name
                  for i, p in enumerate(gene.parameters)}
         names.update({name: f'definition_{i}' for i, (name, _) in enumerate(gene.definitions)})
-        return [_rename(gene.formula, names, ignore_amplitudes=True),
-                [_rename(expr, names, ignore_amplitudes=True) for _, expr in gene.definitions],
-                len(gene.parameters)]
+        structure = [_rename(gene.formula, names, ignore_amplitudes=True),
+                     [_rename(expr, names, ignore_amplitudes=True) for _, expr in gene.definitions],
+                     len(gene.parameters)]
+        if gene.orbital_terms:
+            structure.append([(term.kind, term.kernel, term.range, term.scale, names[term.coefficient])
+                              for term in gene.orbital_terms])
+        return structure
 
     @property
     def structure(self):
@@ -99,6 +104,7 @@ class Genome:
     def compile(self, registry, *, feature_operators=()):
         definitions, parameters, contributions = [], {}, []
         features = set()
+        orbital_terms = []
         for slot in SLOTS:
             gene = self.genes[slot]
             allowed = (LOCAL if slot.endswith('_local') else
@@ -110,8 +116,10 @@ class Genome:
             available_operators = feature_operators if is_nonlocal_slot else ()
             if gene.pair_operators - set(available_operators):
                 raise ValueError(f'{slot}: pair density operators are unavailable')
+            if any(term.kind not in ORBITAL_KINDS.get(slot, ()) for term in gene.orbital_terms):
+                raise ValueError(f'{slot}: orbital terms belong in their exchange or correlation nonlocal slot')
             if is_nonlocal_slot and self.active(slot) and not (
-                    gene.pair_operators or gene.features - SEMILOCAL):
+                    gene.orbital_terms or gene.pair_operators or gene.features - SEMILOCAL):
                 raise ValueError(f'{slot}: active gene requires a nonlocal input')
             if set(gene.initial) & registry:
                 raise ValueError(f'{slot}: parameter masks an input feature')
@@ -124,12 +132,14 @@ class Genome:
                 if (old.lower, old.upper) != (param.lower, param.upper):
                     raise ValueError(f'{slot}: incompatible bounds for shared parameter {param.name}')
             definitions.extend((names[name], _rename(expr, names)) for name, expr in gene.definitions)
+            orbital_terms.extend(replace(term, coefficient=names[term.coefficient])
+                                 for term in gene.orbital_terms)
             if self.active(slot):
                 name = f'{slot}_potential'
                 definitions.append((name, _rename(gene.formula, names)))
                 contributions.append(name)
         candidate = Candidate(' + '.join(contributions) or '0', tuple(parameters.values()),
-                              definitions=tuple(definitions))
+                              definitions=tuple(definitions), orbital_terms=tuple(orbital_terms))
         if candidate.features != features:
             raise ValueError('A compiled gene identifier masks an input feature')
         return candidate

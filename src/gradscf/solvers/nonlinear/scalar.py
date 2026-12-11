@@ -90,7 +90,8 @@ class _State(NamedTuple):
     stalled: object
 
 
-def solve_scalar_roots(function, x0, *, x1=None, config=None, scan=False):
+def solve_scalar_roots(function, x0, *, x1=None, config=None, scan=False,
+                       masked_function=None):
     """Solve independent roots; scan=True differentiates the finite trajectory.
 
     Newton uses JVP slopes, bounds steps, halves residual-increasing steps,
@@ -103,12 +104,15 @@ def solve_scalar_roots(function, x0, *, x1=None, config=None, scan=False):
 
     Evaluation counters count whole-batch callback evaluations (including JVP
     primals), not active lanes or FLOPs. Derivative evaluations are a subset.
-    Full batches may be evaluated even when some lanes have already converged.
+    A secant caller can supply masked_function(x, active) to evaluate only
+    unconverged lanes after initialization. Inactive outputs are ignored.
     In scan mode, rejected-trial values are stopped and accepted values are
     recomputed to keep domain errors out of the differentiated trajectory.
     No global root bracket, pole-crossing guarantee or implicit AD is supplied.
     """
     cfg = ScalarRootConfig() if config is None else config
+    if masked_function is not None and cfg.method != 'secant':
+        raise ValueError('Masked residual evaluation requires the secant method')
     x0 = jnp.asarray(x0)
     if x0.ndim != 1 or not jnp.issubdtype(x0.dtype, jnp.floating):
         raise ValueError('Independent scalar roots require a real floating (n,) vector')
@@ -157,7 +161,11 @@ def solve_scalar_roots(function, x0, *, x1=None, config=None, scan=False):
         newton = s.fx / jnp.where(use_ad, slope, 1.)
         step = jnp.clip(jnp.where(use_ad, newton, secant), -cfg.step_cap, cfg.step_cap)
         candidate = jnp.where(active, s.x-step, s.x)
-        fc, sc = evaluate(candidate)
+        if masked_function is None:
+            fc, sc = evaluate(candidate)
+        else:
+            fc = jnp.where(active, masked_function(candidate, active), s.fx)
+            sc = jnp.zeros_like(candidate)
         fevals += 1
         devals += int(cfg.method == 'newton' and not scan)
         backtracks = s.backtracks

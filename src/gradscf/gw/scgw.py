@@ -32,7 +32,8 @@ from gradscf.integrals.molecular.jk import build_jk_from_df
 from ..scf._pytree import pytree_dataclass
 from ..scf.autodiff import SCFDifferentiationConfig
 from .g0w0 import _mo_factors
-from .matsubara import MatsubaraGrid, matsubara_grid, dyson_green_and_density, gw_matsubara_step
+from .matsubara import MatsubaraGrid, _canonical_gw_matsubara_step, dyson_green_and_density, matsubara_grid
+from .sparse_ir import SparseIRGrid
 
 
 @pytree_dataclass(static_fields=("nw", "beta"))
@@ -55,8 +56,9 @@ class SCGWResult:
     The returned Fock/Sigma are the ones used in the returned Dyson G.
     The ``mapped_*`` fields are rebuilt from that same G; their difference
     from the Dyson inputs is bounded by the convergence residual. The GM
-    energy is the GW functional of this returned G, with analytic reference
-    tails in its bosonic Pi Wc sum.
+    energy is the GW functional of this returned G. The uniform grid uses
+    the analytic-tail bosonic sum. The sparse-IR grid uses a fermionic
+    coefficient contraction.
 
     With fixed phonons, fock_mo includes DW and self_energy_iw/sigma_moment
     include Fan. total_energy is None because no coupled energy functional
@@ -81,7 +83,7 @@ class SCGWResult:
     static_mo_coeff: jnp.ndarray
     fixed_point_residual: jnp.ndarray
     particle_number_error: jnp.ndarray
-    grid: MatsubaraGrid
+    grid: MatsubaraGrid | SparseIRGrid
     converged: bool | jnp.ndarray
     nw: int
     n_iter: int | jnp.ndarray
@@ -92,11 +94,39 @@ class SCGWResult:
     debye_waller: jnp.ndarray | None = None
 
 
+def _scgw_jk(b, density, grid):
+    if isinstance(grid, SparseIRGrid):
+        from ._scgw_tiles import build_jk
+
+        return build_jk(b, density, auxiliary_block=grid.auxiliary_block)
+    return build_jk_from_df(b, density)
+
+
+def _scgw_initial_fock(hcore, b, nocc, grid):
+    density = jnp.diag(jnp.where(jnp.arange(hcore.shape[0]) < nocc, 2.0, 0.0))
+    coulomb, exchange = _scgw_jk(b, density, grid)
+    return hcore + coulomb - .5 * exchange
+
+
+def _scgw_dyson(fock, sigma, mu, grid, reference):
+    if isinstance(grid, SparseIRGrid):
+        from ._scgw_ir import _dyson_green_and_density
+
+        return _dyson_green_and_density(fock, sigma, mu, grid, reference)
+    return dyson_green_and_density(fock, sigma, mu, grid)
+
+
 def _scgw_step(green, fock, mu, b, hcore, density, grid, moment, phonons=None):
     """One physical map shared by eager iteration and its implicit residual."""
-    step = gw_matsubara_step(green, fock, mu, b, grid, moment)
-    jmat, kmat = build_jk_from_df(b, density)
+    if isinstance(grid, SparseIRGrid):
+        from ._scgw_ir import _sparse_gw_step
+
+        step = _sparse_gw_step(green, mu, b, grid)
+    else:
+        step = _canonical_gw_matsubara_step(green, fock, mu, b, grid, moment)
+    jmat, kmat = _scgw_jk(b, density, grid)
     step['fock'] = hcore + jmat - .5 * kmat
+    step['coulomb'], step['exchange'] = jmat, kmat
     if phonons is not None:
         from .ep_coupling import fan_self_energy, debye_waller
         ep = fan_self_energy(step['green_tau'], fock, mu, phonons, grid)
@@ -109,10 +139,10 @@ def _scgw_step(green, fock, mu, b, hcore, density, grid, moment, phonons=None):
     return step
 
 
-def _solve_chemical_potential(fock, sigma, guess, grid, target, particle_tol):
+def _solve_chemical_potential(fock, sigma, guess, grid, target, particle_tol, reference=None):
     """Bracketed number solve with density from the interacting Dyson G."""
     def evaluate(mu):
-        green, density = dyson_green_and_density(fock, sigma, mu, grid)
+        green, density = _scgw_dyson(fock, sigma, mu, grid, reference)
         count = float(2 * jnp.trace(density))
         if not np.isfinite(count):
             raise ArithmeticError("Nonfinite scGW density during the chemical-potential solve.")
@@ -125,20 +155,22 @@ def _solve_chemical_potential(fock, sigma, guess, grid, target, particle_tol):
     # One compiled search avoids per-probe Python dispatch/device round trips;
     # the common initial-hit case keeps its single original Dyson evaluation.
     from .scgw_response import _chemical_potential
-    mu, valid = _chemical_potential(fock, sigma, jnp.asarray(guess), grid, target, particle_tol)
+    mu, valid = _chemical_potential(fock, sigma, jnp.asarray(guess), grid, target,
+                                     particle_tol, reference)
     if not bool(valid):
-        raise ArithmeticError("scGW chemical potential failed the bracket/particle-number check; increase nw.")
+        refine = "refine the IR cutoff and bandwidth" if reference is not None else "increase nw"
+        raise ArithmeticError(f"scGW chemical potential failed the bracket/particle-number check; {refine}.")
     _, green, density = evaluate(mu)
     return float(mu), green, density
 
 
 def _assemble_scgw_result(*, coeff, hcore, b, nuclear_repulsion, fock, sigma, moment,
-                          mu, grid, nocc, n_iter, converged, phonons=None):
+                          mu, grid, nocc, n_iter, converged, phonons=None, reference=None):
     """Recompute all observables from one state, retaining explicit input AD."""
-    green, per_spin_density = dyson_green_and_density(fock, sigma, mu, grid)
+    green, per_spin_density = _scgw_dyson(fock, sigma, mu, grid, reference)
     density = 2 * per_spin_density
     step = _scgw_step(green, fock, mu, b, hcore, density, grid, moment, phonons)
-    jmat, kmat = build_jk_from_df(b, density)
+    jmat, kmat = step['coulomb'], step['exchange']
     new_fock = step['fock']
     residual = jnp.maximum(jnp.max(jnp.abs(new_fock - fock)), jnp.max(jnp.abs(step["sigma_iw"] - sigma)))
     residual = jnp.maximum(residual, jnp.max(jnp.abs(step["sigma_moment"] - moment)) / (jnp.pi / grid.beta))
@@ -152,7 +184,8 @@ def _assemble_scgw_result(*, coeff, hcore, b, nuclear_repulsion, fock, sigma, mo
         correlation_energy=ec,
         total_energy=(e_one + e_h + e_x + ec + nuclear_repulsion) if phonons is None else None,
         density_matrix=coeff @ density @ coeff.T, density_mo=density,
-        green_iw=green, self_energy_iw=sigma, sigma_moment=moment, fock_mo=fock,
+        green_iw=green.samples if isinstance(grid, SparseIRGrid) else green,
+        self_energy_iw=sigma, sigma_moment=moment, fock_mo=fock,
         mapped_fock_mo=new_fock, mapped_self_energy_iw=step["sigma_iw"],
         static_mo_energy=static_energy, static_mo_coeff=coeff @ static_rotation,
         fixed_point_residual=jax.lax.stop_gradient(residual), particle_number_error=jnp.trace(density) - 2 * nocc,
@@ -172,8 +205,11 @@ def scgw_matsubara_restricted(
     df_factors: Array,
     hcore_matrix: Array,
     nuclear_repulsion: float = 0.0,
-    nw: int = 100,
-    beta: float = 100.0,
+    nw: int | None = None,
+    beta: float | None = None,
+    grid: SparseIRGrid | None = None,
+    max_memory: float | None = None,
+    reserved_bytes: int = 0,
     max_iter: int = 50,
     tol: float = 1e-6,
     mixing: float = 0.5,
@@ -189,9 +225,13 @@ def scgw_matsubara_restricted(
     The input spectrum initializes mu; the occupied orbitals initialize
     density. Both G and the self-energy subsequently have full matrices.
 
-    beta is in Ha^-1. nw counts positive fermionic frequencies (2*nw total),
-    independent of beta. Increase nw at fixed beta before assessing the
-    low-temperature limit by increasing beta. eta is not used on this axis.
+    beta is in Ha^-1. For the uniform grid, nw counts positive fermionic
+    frequencies (2*nw total); both controls default to 100. An explicit
+    SparseIRGrid specifies beta and the fermionic sample count. Refine its
+    frequency cutoff and basis tolerance independently at fixed beta.
+    max_memory bounds estimated sparse-IR forward working arrays in decimal
+    MB, with reserved_bytes for caller-owned resident arrays. XLA runtime
+    and differentiation workspaces have separate lifetimes.
     mixing applies to full Fock, Sigma(iw), and its high-frequency moment.
     Convergence uses unmixed residuals (Ha) and particle_tol (electrons).
     Results are finite-temperature internal energies, not free energies.
@@ -226,7 +266,16 @@ def scgw_matsubara_restricted(
         raise ValueError("max_iter, tol and particle_tol must be positive and finite.")
     if not 0.0 < mixing <= 1.0:
         raise ValueError("mixing must be in (0, 1].")
-    grid = matsubara_grid(nw=nw, beta=beta)
+    if grid is None:
+        grid = matsubara_grid(nw=100 if nw is None else nw, beta=100.0 if beta is None else beta)
+    elif not isinstance(grid, SparseIRGrid):
+        raise TypeError("scGW grid must be a SparseIRGrid")
+    elif ((beta is not None and beta != grid.beta) or (nw is not None and nw != grid.nw)):
+        raise ValueError("Explicit beta and nw must match the sparse-IR grid")
+    if isinstance(grid, SparseIRGrid) and phonons is not None:
+        raise NotImplementedError("Sparse-IR scGW currently supports electronic GW only")
+    if (max_memory is not None or reserved_bytes != 0) and not isinstance(grid, SparseIRGrid):
+        raise ValueError("scGW memory controls require a sparse-IR grid")
     coeff = jnp.asarray(mo_coeff, dtype=jnp.float64)
     energy = jnp.asarray(mo_energy, dtype=jnp.float64)
     nocc = int(nocc)
@@ -237,12 +286,33 @@ def scgw_matsubara_restricted(
     if phonons is not None:
         from .ep_coupling import validate_model
         validate_model(phonons, norb=energy.size)
-    hcore = coeff.T @ jnp.asarray(hcore_matrix, dtype=jnp.float64) @ coeff
-    b = _mo_factors(jnp.asarray(df_factors, dtype=jnp.float64), coeff)
+    hcore_ao = jnp.asarray(hcore_matrix, dtype=jnp.float64)
+    hcore = coeff.T @ hcore_ao @ coeff
     # Physical real Hamiltonians and pair vertices are symmetric. This also
     # defines the symmetric-matrix tangent convention for response inputs.
     hcore = 0.5 * (hcore + hcore.T)
-    b = 0.5 * (b + b.swapaxes(-1, -2))
+    if isinstance(grid, SparseIRGrid):
+        from .._memory import array_storage_bytes, validate_reserved_bytes
+        from ._scgw_ir import _check_forward_memory
+        from ._scgw_tiles import transform_mo_factors
+
+        factors = df_factors if hasattr(df_factors, "shape") else jnp.asarray(df_factors)
+        reserved = validate_reserved_bytes(reserved_bytes) + array_storage_bytes(energy)
+        for original, converted in ((mo_coeff, coeff), (hcore_matrix, hcore_ao)):
+            if hasattr(original, "dtype") and original.dtype != converted.dtype:
+                reserved += array_storage_bytes(original)
+        # The host input or lower-precision factor array can remain live
+        # while creating its double-precision device copy.
+        if isinstance(factors, np.ndarray) or factors.dtype != jnp.float64:
+            reserved += factors.size * jnp.dtype(jnp.float64).itemsize
+        _check_forward_memory(factors, coeff, hcore_ao, grid, max_memory, reserved_bytes=reserved)
+        b = transform_mo_factors(jnp.asarray(factors, dtype=jnp.float64), coeff,
+                                 auxiliary_block=grid.auxiliary_block)
+    else:
+        b = _mo_factors(jnp.asarray(df_factors, dtype=jnp.float64), coeff)
+        b = .5 * (b + b.swapaxes(-1, -2))
+    fock = _scgw_initial_fock(hcore, b, nocc, grid)
+    reference = jnp.diag(fock) if isinstance(grid, SparseIRGrid) else None
     if differentiation is not None:
         from .scgw_response import implicit_scgw
         return implicit_scgw(
@@ -250,11 +320,8 @@ def scgw_matsubara_restricted(
             nuclear_repulsion=nuclear_repulsion, grid=grid, max_iter=int(max_iter),
             tol=float(tol), mixing=float(mixing), particle_tol=float(particle_tol),
             config=differentiation, charge_response_tol=charge_response_tol,
-            phonons=phonons,
+            phonons=phonons, initial_fock=fock, reference=reference,
         )
-    density = jnp.diag(jnp.where(jnp.arange(energy.size) < nocc, 2.0, 0.0))
-    jmat, kmat = build_jk_from_df(b, density)
-    fock = hcore + jmat - 0.5 * kmat
     sigma = jnp.zeros((2 * grid.nw, energy.size, energy.size), dtype=jnp.complex128)
     moment = jnp.zeros_like(fock)
     mu = float(0.5 * (energy[nocc - 1] + energy[nocc]))
@@ -262,7 +329,7 @@ def scgw_matsubara_restricted(
 
     for iteration in range(1, int(max_iter) + 1):
         mu, green, per_spin_density = _solve_chemical_potential(
-            fock, sigma, mu, grid, 2 * nocc, particle_tol
+            fock, sigma, mu, grid, 2 * nocc, particle_tol, reference
         )
         density = 2 * per_spin_density
         step = _scgw_step(green, fock, mu, b, hcore, density, grid, moment, phonons)
@@ -281,7 +348,7 @@ def scgw_matsubara_restricted(
                 coeff=coeff, hcore=hcore, b=b, nuclear_repulsion=nuclear_repulsion,
                 fock=fock, sigma=sigma, moment=moment, mu=mu, grid=grid,
                 nocc=nocc, n_iter=iteration, converged=True,
-                phonons=phonons,
+                phonons=phonons, reference=reference,
             )
         fock = (1 - mixing) * fock + mixing * new_fock
         sigma = (1 - mixing) * sigma + mixing * new_sigma

@@ -92,6 +92,8 @@ class BoundLocalPotential:
     panels: object = None
     sample_details: object = None
     pair_block: int = 0
+    ao_term_indices: object = None
+    ao_term_panels: object = None
 
     def _vector(self,parameters):
         return jnp.asarray([parameters[p.name] for p in self.candidate.parameters],dtype=self.baseline.dtype)
@@ -109,7 +111,10 @@ class BoundLocalPotential:
         if self.cached_affine:
             return self.offset+jnp.tensordot(vector,self.panels,axes=1)
         raw=project_potential(self.grid,self._values(vector),max_memory=self.max_memory)
-        return transform_fock(raw,self.transform)
+        matrix = transform_fock(raw, self.transform)
+        if self.ao_term_panels is not None:
+            matrix = matrix + jnp.tensordot(vector[self.ao_term_indices], self.ao_term_panels, axes=1)
+        return matrix
 
     def potential(self,parameters):
         return self.baseline+self._correction(self._vector(parameters))
@@ -123,13 +128,16 @@ class BoundLocalPotential:
             return value,jnp.einsum('ij,pij->p',gradient,self.panels)
         raw_gradient=self.transform@gradient@self.transform.T
         cotangent=project_potential_pullback(self.grid,raw_gradient,max_memory=self.max_memory)
+        result = jnp.zeros_like(vector)
+        if self.ao_term_panels is not None:
+            direction_gradient = jnp.einsum('ij,pij->p', gradient, self.ao_term_panels)
+            result = result.at[self.ao_term_indices].add(direction_gradient)
         if self.pair_block:
             pullback = _pair_programs(self.candidate, self.names, self.pair_block)[1]
-            return value, pullback(vector, self.inputs, self.grid.coords, self.grid.weights, cotangent)
+            return value, result + pullback(vector, self.inputs, self.grid.coords, self.grid.weights, cotangent)
         size=self.inputs.shape[1]
         cotangent=jnp.pad(cotangent,(0,self.inputs.shape[0]*size-cotangent.size)).reshape((-1,size))
         pullback=_field_programs(self.candidate,self.names)[1]
-        result=jnp.zeros_like(vector)
         for fields,weight in zip(self.inputs,cotangent):
             result=result+pullback(vector,fields,weight)
         return value,result
@@ -139,7 +147,8 @@ class BoundLocalPotential:
 
 
 def bind_local_potential(problem,grid,candidate,inputs,*,baseline=None,reporter=None,
-                         transform=None,max_memory=8000.,block_size=8192,cache_affine=True):
+                         transform=None,max_memory=8000.,block_size=8192,cache_affine=True,
+                         ao_directions=None):
     """Bind a formula to fixed sampled scalar features and the shared WY map.
 
     No term/parameter limit or density prefactor is imposed. Nonlinear
@@ -147,6 +156,7 @@ def bind_local_potential(problem,grid,candidate,inputs,*,baseline=None,reporter=
     physical programs are independent of formula identity. Affine panels are
     cached only if their estimated storage fits one quarter of max_memory.
     This budget covers the projection/cache, not opaque model or compiler RSS.
+    Frozen AO directions are keyed by declared parameter in the problem AO frame.
     External neural/callable fields can use WuYang.local directly.
     """
     if candidate.kind!='potential' or not candidate.features<=set(inputs):
@@ -158,6 +168,17 @@ def bind_local_potential(problem,grid,candidate,inputs,*,baseline=None,reporter=
     baseline=jnp.asarray(problem.baseline_potential if baseline is None else baseline)
     if baseline.ndim!=2:
         raise NotImplementedError('Sampled analytic binding currently requires real RKS matrices')
+    ao_indices = ao_panels = None
+    if ao_directions:
+        names_by_parameter = {p.name: i for i,p in enumerate(candidate.parameters)}
+        if ao_directions.keys() - names_by_parameter.keys():
+            raise ValueError('AO directions require declared candidate parameters')
+        matrices = tuple(jnp.asarray(matrix) for matrix in ao_directions.values())
+        if any(matrix.shape != baseline.shape or jnp.iscomplexobj(matrix)
+               or not bool(jnp.all(jnp.isfinite(matrix))) for matrix in matrices):
+            raise ValueError('Frozen AO directions must be finite real matrices in the problem basis')
+        ao_indices = jnp.asarray([names_by_parameter[name] for name in ao_directions])
+        ao_panels = jnp.stack(matrices)
     transform=jnp.eye(grid.nao,dtype=baseline.dtype) if transform is None else jnp.asarray(transform)
     if transform.shape!=(grid.nao,baseline.shape[0]):
         raise ValueError('AO embedding must map grid AOs to the problem space')
@@ -206,6 +227,10 @@ def bind_local_potential(problem,grid,candidate,inputs,*,baseline=None,reporter=
             directions=local_directions()
             panels=_embed(project_potential(grid,directions,max_memory=max_memory),transform)
         else:panels=jnp.zeros((0,)+baseline.shape,dtype=baseline.dtype)
+        if ao_panels is not None:
+            panels = panels.at[ao_indices].add(ao_panels)
+            ao_indices = ao_panels = None
         jax.block_until_ready((offset,panels))
     return BoundLocalPotential(problem,reporter,grid,candidate,chunks,names,baseline,
-                               transform,max_memory,cached,offset,panels,pair_block=pair_block)
+                               transform,max_memory,cached,offset,panels,pair_block=pair_block,
+                               ao_term_indices=ao_indices,ao_term_panels=ao_panels)

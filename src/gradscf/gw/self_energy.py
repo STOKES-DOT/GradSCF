@@ -263,7 +263,7 @@ def sigma_residue_part(
             def evaluate(_):
                 solved = _response_solve_one(frequency, channels, eta, naux,
                     dtype, conjugate, response_scale, right=right,
-                    config=None if execution_plan is None else execution_plan.screening_config)
+                    config=None if execution_plan is None else execution_plan.real_axis_config)
                 return jnp.dot(left, solved, precision=Precision.HIGHEST)
             return jax.lax.cond(enabled, evaluate,
                                 lambda _: jnp.zeros((), dtype=dtype), None)

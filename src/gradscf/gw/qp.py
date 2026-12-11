@@ -95,7 +95,7 @@ class QPRootResult(NamedTuple):
 
 
 def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
-                             target=None, config=None, scan=False):
+                             target=None, config=None, scan=False, masked_function=None):
     """Select independent QP roots using the shared nonlinear solver.
 
     Refine the initial, reference, on-shell, AD-linearized and two displaced
@@ -126,7 +126,8 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
                        reference-cfg.step_cap, reference+cfg.step_cap))
 
     def refine(seed):
-        solved = solve_scalar_roots(function, seed, config=cfg, scan=scan)
+        solved = solve_scalar_roots(function, seed, config=cfg, scan=scan,
+                                    masked_function=masked_function)
         residual, slope = jax.jvp(function, (solved.roots,),
                                   (jnp.ones_like(solved.roots),))
         valid = (solved.converged & jnp.isfinite(residual)
@@ -166,7 +167,7 @@ def qp_residual(omega: Array, e_mf: Array, delta_v: Array, ctx: dict) -> Array:
     return omega - e_mf - (jnp.real(sigma) + delta_v)
 
 
-def sigma_cd_batch(omega: Array, shared: dict, stacked: dict) -> Array:
+def sigma_cd_batch(omega: Array, shared: dict, stacked: dict, *, active=None) -> Array:
     """Independent QP lanes with representation-specific, live PyTree vertices."""
     stacked = {"p_index": jnp.arange(omega.size), **stacked}
     def evaluate(w, local):
@@ -180,14 +181,22 @@ def sigma_cd_batch(omega: Array, shared: dict, stacked: dict) -> Array:
     naux = stacked["b_pm"].shape[1] if "b_pm" in stacked else 0
     sequential = ("transition" in shared or _projected_molecular_residue(shared)
                   or omega.size*naux*naux*32 > _BATCH_MEM_LIMIT)
+    if active is not None:
+        # A scalar conditional in a sequential map actually skips the
+        # retarded solves. An outer vmap can execute both branches.
+        def evaluate_active(args):
+            w, local, enabled = args
+            return jax.lax.cond(enabled, lambda: evaluate(w, local),
+                                lambda: jnp.zeros((), dtype=jnp.complex128))
+        return jax.lax.map(evaluate_active, (omega, stacked, active))
     if sequential:
         return jax.lax.map(lambda args: evaluate(*args), (omega, stacked))
     return jax.vmap(evaluate)(omega, stacked)
 
 
-def qp_residual_batch(omega, e_mf, delta_v, shared, stacked):
+def qp_residual_batch(omega, e_mf, delta_v, shared, stacked, *, active=None):
     """The same Dyson residual for factor and conventional Coulomb products."""
-    return omega-e_mf-delta_v-jnp.real(sigma_cd_batch(omega, shared, stacked))
+    return omega-e_mf-delta_v-jnp.real(sigma_cd_batch(omega, shared, stacked, active=active))
 
 
 def _df_dw_batch(root, e_mf, delta_v, shared, stacked):
@@ -197,12 +206,20 @@ def _df_dw_batch(root, e_mf, delta_v, shared, stacked):
 
 
 def _qp_forward(f, x0, *, tol, maxiter, method, scan=False, reference=None,
-                target=None, return_info=False):
+                target=None, return_info=False, masked_function=None):
     cfg = ScalarRootConfig(method=method, ftol=tol, xtol=tol, maxiter=maxiter,
                            step_cap=_STEP_CAP, slope_floor=_DFDW_MIN)
     out = solve_quasiparticle_roots(f, x0 if reference is None else reference,
-                                  initial_guess=x0, target=target, config=cfg, scan=scan)
+                                  initial_guess=x0, target=target, config=cfg, scan=scan,
+                                  masked_function=masked_function)
     return out if return_info else (out.roots, out.converged)
+
+
+def _masked_qp_residual(e_mf, delta_v, shared, stacked, method):
+    if (method == "secant" and e_mf.size > 1 and "transition" not in shared
+            and _projected_molecular_residue(shared)):
+        return lambda w, active: qp_residual_batch(w, e_mf, delta_v, shared, stacked, active=active)
+    return None
 
 
 @partial(jax.custom_jvp, nondiff_argnums=(5, 6, 7, 8, 9))
@@ -213,7 +230,8 @@ def _qp_solve_implicit(
     context = {**shared, "conjugate": conjugate}
     f = lambda w: qp_residual_batch(w, e_mf, delta_v, context, stacked)
     out = _qp_forward(f, x0, tol=tol, maxiter=maxiter, method=method,
-                      reference=e_mf, target=x0 if continuation else None, return_info=True)
+                      reference=e_mf, target=x0 if continuation else None, return_info=True,
+                      masked_function=_masked_qp_residual(e_mf, delta_v, context, stacked, method))
     # Encode auxiliary status as a real output inside the custom rule. Boolean
     # custom outputs can acquire active float0 tangents on some JAX versions.
     status = jnp.stack((out.converged, out.candidate_count, out.branch_valid)).astype(out.roots.dtype)
@@ -338,7 +356,8 @@ def solve_qp_batch(
         count, branch = status[1].astype(jnp.int32), status[2] > .5
     else:
         info = _qp_forward(f, x0, tol=float(tol), maxiter=int(maxiter), method=method,
-            scan=True, reference=e_mf, target=x0 if initial_guess is not None else None, return_info=True)
+            scan=True, reference=e_mf, target=x0 if initial_guess is not None else None, return_info=True,
+            masked_function=_masked_qp_residual(e_mf, delta_v, shared, stacked, method))
         root, done, count, branch = info.roots, info.converged, info.candidate_count, info.branch_valid
 
     # Status is an observable, not a differentiable output of the custom

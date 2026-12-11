@@ -21,6 +21,33 @@ def test_model_owns_xc100_workflow_assets_and_swarm_api():
     assert campaign['unbounded_waits'] and campaign['max_seconds'] is None
 
 
+def test_xc100_pointwise_actions_and_inherited_genes(tmp_path):
+    from gradscf.model.autoxc.swarm.genome import Genome, SLOTS
+    from gradscf.model.autoxc.swarm.search import ACTIONS, _mask
+    from gradscf.model.autoxc.workflows.xc100.campaign import Campaign
+
+    policy = Campaign(tmp_path, candidate_mode='open_xc').policy
+    fields = frozenset(policy['features'])
+    assert fields == {'n', 'sigma', 'grad', 's', 'u', 'lap', 'q', 'z', 'tau', 'alpha'}
+    assert policy['nonlocal_fields'] == ['alpha', 'tau']
+    ops = policy['feature_operators']
+    parent = Genome({k: Candidate('-n' if k == 'x_local' else '0') for k in SLOTS})
+    enabled = {slot for (slot, _), legal in zip(ACTIONS, _mask(parent, fields, ops)) if legal}
+    assert enabled == set(SLOTS)
+    donor = parent.replace_gene('c_semilocal', Candidate('tanh(z)*u'))
+    assert parent.cross(donor, ['c_semilocal']).compile(fields, feature_operators=ops).features == {'n', 'u', 'z'}
+    orbital = Candidate('n*u*tanh(alpha)+tau')
+    donor = parent.replace_gene('c_nonlocal', orbital)
+    assert parent.cross(donor, ['c_nonlocal']).compile(fields, feature_operators=ops).features == {'n', 'u', 'tau', 'alpha'}
+    with pytest.raises(ValueError, match='unavailable inputs'):
+        parent.replace_gene('c_semilocal', orbital).compile(fields, feature_operators=ops)
+    with pytest.raises(ValueError, match='requires a nonlocal input'):
+        parent.replace_gene('c_nonlocal', Candidate('u')).compile(fields, feature_operators=ops)
+    donor = donor.replace_gene('c_nonlocal', Candidate('pair_average(n, exp(-r2))'))
+    with pytest.raises(ValueError, match='pair density operators'):
+        parent.cross(donor, ['c_nonlocal']).compile(fields, feature_operators=ops)
+
+
 def test_six_genes_compile_one_candidate_with_shared_and_private_parameters():
     from gradscf.model.autoxc.swarm.genome import Genome, SLOTS
 
@@ -109,6 +136,34 @@ def test_candidate_defined_nonlocal_gene_uses_primitive_fields_and_inherits_its_
         parent.replace_gene('c_local', gene).compile({'n'}, feature_operators=('pair_average',))
 
 
+@pytest.mark.parametrize('pt2_kind', ['pt2_energy', 'pt2_oep'])
+def test_swarm_routes_and_inherits_hf_exchange_and_pt2_channels(pt2_kind):
+    from gradscf.model.autoxc.candidate import OrbitalTerm
+    from gradscf.model.autoxc.swarm.genome import Genome, SLOTS
+
+    parent = Genome({slot: Candidate('0') for slot in SLOTS})
+    hf = Candidate('0', (Parameter('x', .25, 0., 1.),),
+                   orbital_terms=(OrbitalTerm('hf_exchange', 'x'),))
+    pt2 = Candidate('0', (Parameter('c', .2, 0., 1.),),
+                    orbital_terms=(OrbitalTerm(pt2_kind, 'c', 'yukawa', 'long', .4),))
+    donor = parent.replace_gene('x_nonlocal', hf).replace_gene('c_nonlocal', pt2)
+    child = parent.cross(donor, ('x_nonlocal', 'c_nonlocal'))
+    assert child.active('x_nonlocal') and child.active('c_nonlocal')
+    candidate = child.compile({'n', 'tau'})
+    assert candidate.features == set()
+    assert candidate.orbital_terms == (
+        replace(hf.orbital_terms[0], coefficient='x_nonlocal_p_x'),
+        replace(pt2.orbital_terms[0], coefficient='c_nonlocal_p_c'),
+    )
+    assert candidate.energy_only_parameters == (('c_nonlocal_p_c',) if pt2_kind == 'pt2_energy' else ())
+    assert child.with_coefficients(dict(candidate.initial, c_nonlocal_p_c=.4)).structure == child.structure
+    assert Genome.from_dict(child.to_dict()).structure == child.structure
+    with pytest.raises(ValueError, match='c_nonlocal'):
+        parent.replace_gene('c_nonlocal', hf).compile({'n', 'tau'})
+    with pytest.raises(ValueError, match='c_semilocal'):
+        parent.replace_gene('c_semilocal', pt2).compile({'n', 'tau'})
+
+
 def test_contextual_thompson_distinguishes_context_and_respects_action_mask():
     import numpy as np
     from gradscf.model.autoxc.swarm.bandit import ContextualBandit
@@ -151,7 +206,9 @@ def test_thompson_feedback_sharing_follows_the_ga_switch(tmp_path, monkeypatch, 
     genes = {slot: Candidate('0') for slot in SLOTS}
     genes['x_local'] = Candidate('-n')
     activate = ACTIONS.index(('c_local', 'activate'))
-    monkeypatch.setattr(ContextualBandit, 'select', lambda *args: activate)
+    replace_local = ACTIONS.index(('x_local', 'replace'))
+    monkeypatch.setattr(ContextualBandit, 'select',
+                        lambda self, context, legal, margin, rng: activate if legal[activate] else replace_local)
 
     class Scorer:
         configuration = {'fingerprint': 'mutation-sharing'}
@@ -163,19 +220,21 @@ def test_thompson_feedback_sharing_follows_the_ga_switch(tmp_path, monkeypatch, 
     def factory(slot, session_id):
         class Designer:
             def propose(self, data):
-                return Candidate(f'n**{slot+2}').to_dict()
+                formula = f'n**{slot+2}' if data['action']['slot'] == 'c_local' else f'-n**{slot+2}'
+                return Candidate(formula).to_dict()
 
         yield Designer()
 
     result = asyncio.run(run_swarm(
         factory, Scorer(), [Genome(genes)], directory=tmp_path,
-        config=SwarmConfig(agents=2, generations=1, steps=1, ga=ga,
+        config=SwarmConfig(agents=2, generations=2, steps=1, ga=ga,
                            concurrency=1, crossover_probability=0.),
         registry={'n'}, protocol={},
     ))
-    seen = sorted(row['mutation_selection']['completed_evaluations'] for row in result['trials'])
-    assert seen == ([0, 1] if ga else [0, 0])
-    assert result['mutation_learning']['valid_evaluations'] == 2
+    seen = [[row['mutation_selection']['completed_evaluations'] for row in result['trials']
+             if row['generation'] == generation] for generation in (1, 2)]
+    assert seen == [[0, 0], [2, 2] if ga else [1, 1]]
+    assert result['mutation_learning']['valid_evaluations'] == 4
 
 
 @pytest.mark.parametrize('ga', [False, True])
@@ -250,6 +309,54 @@ def test_swarm_switch_and_budget_and_resume(tmp_path, ga, mutation):
     assert asyncio.run(run_swarm(factory, Scorer(), genomes, **kwargs)) == result
     assert (len(assessments), len(feedbacks)) == before_calls
     assert json.loads((tmp_path / 'swarm.json').read_text()) == result
+
+
+def test_ga_retries_an_interrupted_generation_from_the_previous_checkpoint(tmp_path, monkeypatch):
+    pytest.importorskip('multi_agent_ga')
+    from gradscf.model.autoxc.swarm.bandit import ContextualBandit
+    from gradscf.model.autoxc.swarm.genome import Genome, SLOTS
+    from gradscf.model.autoxc.swarm.search import ACTIONS, SwarmConfig, run_swarm
+
+    genes = {slot: Candidate('0') for slot in SLOTS}
+    genes['x_local'] = Candidate('-n')
+    activate = ACTIONS.index(('c_local', 'activate'))
+    monkeypatch.setattr(ContextualBandit, 'select', lambda *args: activate)
+
+    submissions = []
+
+    class Scorer:
+        configuration = {'fingerprint': 'ga-interruption'}
+
+        def evaluate(self, candidate):
+            submissions.append(candidate.digest)
+            if len(submissions) == 3:
+                raise ConnectionError('worker disconnected')
+            return Evaluation(0., True, {})
+
+    @contextmanager
+    def factory(slot, session_id):
+        class Designer:
+            def propose(self, data):
+                return Candidate(f'n**{slot+2}').to_dict()
+
+        yield Designer()
+
+    def run():
+        return asyncio.run(run_swarm(
+            factory, Scorer(), [Genome(genes)], directory=tmp_path,
+            config=SwarmConfig(agents=2, generations=1, steps=1, ga=True, concurrency=1),
+            registry={'n'}, protocol={},
+        ))
+
+    with pytest.raises(ConnectionError, match='worker disconnected'):
+        run()
+    checkpoint = tmp_path / 'ga' / 'generation-00000001.json'
+    assert not checkpoint.exists()
+    result = run()
+    assert checkpoint.is_file()
+    assert len(submissions) == 4 and submissions[-1] == submissions[-2]
+    assert [row['mutation_selection']['completed_evaluations'] for row in result['trials']] == [0, 0]
+    assert result['mutation_learning']['valid_evaluations'] == 2
 
 
 def test_thompson_resumes_partial_segment_without_relearning_or_reevaluating(tmp_path, monkeypatch):
@@ -336,8 +443,7 @@ def test_swarm_cli_passes_agent_count_and_releases_worker(tmp_path, monkeypatch)
     from pathlib import Path
     import runpy
     import sys
-    import gradscf.model.autoxc.workflows.xc100.distributed as distributed
-    import gradscf.model.autoxc.swarm.search as swarm
+    from gradscf.model.autoxc.workflows.xc100 import swarm
 
     calls = {}
 
@@ -362,7 +468,7 @@ def test_swarm_cli_passes_agent_count_and_releases_worker(tmp_path, monkeypatch)
         calls['registry'] = kwargs['registry']
         return {'attempts': 6, 'best': {'evaluation': {'reward': .1}}}
 
-    monkeypatch.setattr(distributed, 'RemoteEvaluator', Worker)
+    monkeypatch.setattr(swarm, 'RemoteEvaluator', Worker)
     monkeypatch.setattr(swarm, 'run_swarm', search)
     script = Path('examples/iks/xc100_swarm.py')
     monkeypatch.setattr(sys, 'argv', [
@@ -373,3 +479,46 @@ def test_swarm_cli_passes_agent_count_and_releases_worker(tmp_path, monkeypatch)
     assert calls['released'] and calls['registry'] == ['n']
     assert calls['config'].agents == 3 and calls['config'].steps == 2
     assert not calls['config'].ga and calls['config'].mutation == 'uniform'
+
+
+def test_swarm_continues_after_worker_policy_rejects_proposal(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from gradscf.model.autoxc.candidate import OrbitalTerm
+    from gradscf.model.autoxc.swarm import search
+    from gradscf.model.autoxc.swarm.genome import Genome, SLOTS
+    from gradscf.model.autoxc.workflows.xc100.campaign import Campaign
+    from gradscf.model.autoxc.workflows.xc100.distributed import RemoteEvaluator
+
+    campaign = Campaign(tmp_path, candidate_mode='standalone_potential')
+    worker = RemoteEvaluator('node', '/test', {}, receipt_directory=tmp_path/'receipts')
+    worker.ready = {'policy': campaign.policy, 'configuration': {'fingerprint': 'test'}}
+    dispatched = []
+
+    def evaluate(candidate):
+        dispatched.append(candidate)
+        worker.validate_proposal(candidate)
+        return Evaluation(1., True, candidate.initial)
+
+    monkeypatch.setattr(worker, 'evaluate', evaluate)
+    monkeypatch.setattr(search, '_mask', lambda *args: [
+        action == ('x_nonlocal', 'activate') for action in search.ACTIONS
+    ])
+    proposals = iter([
+        Candidate('0', (Parameter('a', .25, 0., 1.),), orbital_terms=(OrbitalTerm('hf_exchange', 'a'),)),
+        Candidate('tau'),
+    ])
+
+    @contextmanager
+    def factory(*args):
+        yield SimpleNamespace(propose=lambda _: next(proposals).to_dict())
+
+    founder = Genome({slot: Candidate('-n' if slot == 'x_local' else '0') for slot in SLOTS})
+    result = asyncio.run(search.run_swarm(
+        factory, worker, (founder,), directory=tmp_path/'run',
+        config=search.SwarmConfig(agents=1, generations=1, steps=2, mutation='uniform'),
+        registry=campaign.policy['features'], protocol={},
+    ))
+    first, second = result['trials']
+    assert first['status'] == 'invalid_proposal' and 'frozen_hybrid' in first['error']
+    assert second['status'] == 'evaluated'
+    assert [c.features for c in dispatched] == [{'n'}, {'n', 'tau'}]

@@ -26,6 +26,14 @@ ACTIONS = tuple((slot, operation) for slot in SLOTS
 MUTATION_STRATEGIES = ('thompson', 'uniform')
 
 
+class _IncompleteGeneration(BaseException):
+    """Interrupt the GA core, which counts ordinary exceptions as finished offspring."""
+
+    def __init__(self, error):
+        super().__init__(error)
+        self.error = error
+
+
 @dataclass(frozen=True)
 class SwarmConfig:
     agents: int = 4
@@ -95,7 +103,7 @@ def _best(trials):
                key=lambda r: r['evaluation']['reward'], default=None)
 
 
-def _score(record, genome, evaluate, registry, seen, feature_operators):
+def _score(record, genome, evaluate, registry, seen, feature_operators, validate):
     record['structure'] = genome.structure
     record['genome'] = genome.to_dict()
     if genome.structure in seen:
@@ -103,6 +111,8 @@ def _score(record, genome, evaluate, registry, seen, feature_operators):
         return
     try:
         candidate = genome.compile(registry, feature_operators=feature_operators)
+        if validate is not None:
+            validate(candidate)
     except ValueError as exc:
         record.update(status='invalid_proposal', error=str(exc))
         return
@@ -121,7 +131,7 @@ def _score(record, genome, evaluate, registry, seen, feature_operators):
 
 
 def _segment(factory, evaluate, registry, config, slot, generation, parent, donor,
-             previous, mutation_history, brief, feature_operators):
+             previous, mutation_history, brief, feature_operators, validate):
     rng = np.random.default_rng([config.seed, generation, slot])
     last = previous[-1] if previous else {}
     session_id = last.get('session_id')
@@ -159,7 +169,7 @@ def _segment(factory, evaluate, registry, config, slot, generation, parent, dono
                 slots = sorted(rng.choice(differing, size=count, replace=False).tolist())
                 record.update(operation='crossover', donor=donor['structure'], swapped_slots=slots)
                 _score(record, genome.cross(donor_genome, slots), evaluate, registry,
-                       seen | {donor['structure']}, feature_operators)
+                       seen | {donor['structure']}, feature_operators, validate)
                 if (record.get('evaluation') or {}).get('valid'):
                     current = record
                     seen.add(record['structure'])
@@ -214,7 +224,7 @@ def _segment(factory, evaluate, registry, config, slot, generation, parent, dono
                     if agent is not None:
                         session_id = getattr(agent, 'session_id', session_id)
             if child is not None:
-                _score(record, child, evaluate, registry, seen, feature_operators)
+                _score(record, child, evaluate, registry, seen, feature_operators, validate)
             if (record.get('evaluation') or {}).get('valid'):
                 last_gain = record['evaluation']['reward'] - current['evaluation']['reward']
                 current = record
@@ -228,11 +238,12 @@ def _segment(factory, evaluate, registry, config, slot, generation, parent, dono
 
 
 async def run_swarm(factory, evaluator, founders, *, directory, config, registry, protocol,
-                    brief='', feature_operators=()):
+                    brief='', feature_operators=(), evaluation_lanes=()):
     """Evaluate a fixed number of proposals per agent in either search mode.
 
     Completed per-agent segments and GA generations can be replayed on restart.
-    Thompson learning is shared in GA mode and local to each independent lineage.
+    Thompson learning is shared at generation boundaries in GA mode and local
+    to each independent lineage otherwise.
     """
     directory, registry = Path(directory), frozenset(registry)
     feature_operators = tuple(sorted(set(feature_operators)))
@@ -259,6 +270,7 @@ async def run_swarm(factory, evaluator, founders, *, directory, config, registry
     agent_queue = AgentQueue(config.concurrency)
     execution = evaluator.configuration.get('worker', {}).get('execution', {})
     allocated_threads = sum(map(len, execution.get('cpu_masks', ()))) or None
+    validate = getattr(evaluator, 'validate_proposal', None)
 
     def evaluate(candidate):
         return evaluation_queue.submit(candidate).result()
@@ -278,13 +290,14 @@ async def run_swarm(factory, evaluator, founders, *, directory, config, registry
         started = perf_counter()
         mutation_history = mutation_histories[0 if config.ga else slot] if mutation_histories else None
         result = _segment(factory, evaluate, registry, config, slot, generation, parent, donor,
-                          previous, mutation_history, brief, feature_operators)
+                          previous, mutation_history, brief, feature_operators, validate)
         result.update(inputs=inputs, agent_queue_seconds=agent_queue_seconds,
                       agent_slot_seconds=perf_counter() - started)
         write_json(path, result)
         return result
 
-    with (directory / '.swarm.lock').open('a') as lock, EvaluationQueue(evaluator.evaluate) as evaluation_queue:
+    lanes = (worker.evaluate for worker in evaluation_lanes)
+    with (directory / '.swarm.lock').open('a') as lock, EvaluationQueue(evaluator.evaluate, *lanes) as evaluation_queue:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         History(directory, configuration)
         seed_path = directory / 'founders.json'
@@ -295,7 +308,7 @@ async def run_swarm(factory, evaluator, founders, *, directory, config, registry
                 if key not in assessed:
                     record = dict(agent=slot, step=0, generation=0, operation='founder',
                                   parent=None, error=None, evaluation_id=f'founder:{slot}')
-                    _score(record, genome, evaluate, registry, set(), feature_operators)
+                    _score(record, genome, evaluate, registry, set(), feature_operators, validate)
                     if not (record.get('evaluation') or {}).get('valid'):
                         raise ValueError('Every founder must complete the joint fit')
                     assessed[key] = record
@@ -308,7 +321,8 @@ async def run_swarm(factory, evaluator, founders, *, directory, config, registry
             journal = directory/'mutations'
             if config.ga:
                 mutation_histories = (MutationHistory(journal, len(ACTIONS), len(context),
-                                                      _best(seeds)['evaluation']['reward']),)
+                                                      _best(seeds)['evaluation']['reward'],
+                                                      generation_synchronous=True),)
             else:
                 mutation_histories = tuple(
                     MutationHistory(journal/f'{slot:03d}', len(ACTIONS), len(context),
@@ -322,11 +336,14 @@ async def run_swarm(factory, evaluator, founders, *, directory, config, registry
                                   True, json.dumps(row, allow_nan=False))
 
             async def offspring(request):
-                parent = request.parent.evidence
-                donor = request.donor.evidence if request.donor else None
-                result = await agent_queue.run(run_segment, request.slot, request.generation, parent, donor)
-                best = _best(result['trials'])
-                return individual(best) if best is not None else None
+                try:
+                    parent = request.parent.evidence
+                    donor = request.donor.evidence if request.donor else None
+                    result = await agent_queue.run(run_segment, request.slot, request.generation, parent, donor)
+                    best = _best(result['trials'])
+                    return individual(best) if best is not None else None
+                except Exception as error:
+                    raise _IncompleteGeneration(error) from error
 
             ga = GeneticSearch(GAConfig(
                 # The GA core reserves the elite separately. All agent slots still get trials.
@@ -339,10 +356,15 @@ async def run_swarm(factory, evaluator, founders, *, directory, config, registry
             for generation in range(1, config.generations+1):
                 # Check all committed segments immediately rather than proceeding past an I/O failure.
                 if not (directory/'ga'/f'generation-{generation:08d}.json').is_file():
-                    await ga.run(population, generations=generation, directory=directory/'ga')
+                    try:
+                        await ga.run(population, generations=generation, directory=directory/'ga')
+                    except _IncompleteGeneration as error:
+                        raise error.error from None
                 for slot in range(config.agents):
                     if not segment_path(slot, generation).is_file():
                         raise RuntimeError(f'Missing GA segment for generation {generation}, agent {slot}')
+                if mutation_histories:
+                    mutation_histories[0].finish_generation(generation)
             await ga.run(population, generations=config.generations, directory=directory/'ga')
         else:
             async def independent(slot, parent):

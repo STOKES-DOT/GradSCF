@@ -16,6 +16,7 @@ Caruso et al., Phys. Rev. B 88, 075105 (2013).
 """
 
 from dataclasses import dataclass
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -95,11 +96,16 @@ def _reference_polarizability(b, energy, occupation, grid):
     return (2 * jnp.einsum("Pij,wij,Qji->wPQ", b, chi, b)).real
 
 
-def _screened(pi):
+def _screened(pi, *, paired_boson=False):
+    if paired_boson:
+        pi = pi[pi.shape[0] // 2:]
     eye = jnp.eye(pi.shape[-1], dtype=pi.dtype)
     # Only one frequency factorization is live; reverse mode recomputes it.
     # Full physical Pi/W outputs and the reference-tail definitions are intact.
-    return jax.lax.map(jax.checkpoint(lambda value: jnp.linalg.solve(eye-value, value)), pi)
+    screened = jax.lax.map(jax.checkpoint(lambda value: jnp.linalg.solve(eye-value, value)), pi)
+    if paired_boson:
+        screened = jnp.concatenate((screened[1:][::-1], screened), axis=0)
+    return screened
 
 
 def _boson_product_sum(a, b, beta):
@@ -119,9 +125,9 @@ def _boson_product_sum(a, b, beta):
     return jnp.where(close, limit, quotient)
 
 
-def _reference_screening(b, energy, occupation, pi_ref, grid):
+def _reference_screening(b, energy, occupation, pi_ref, grid, *, paired_boson):
     """Analytic finite-T reference RPA Wc, including any static zero mode."""
-    wc_iv = _screened(pi_ref)
+    wc_iv = _screened(pi_ref, paired_boson=paired_boson)
     left, right = jnp.triu_indices(energy.shape[0], k=1)
     if left.shape[0]:
         gap = energy[right] - energy[left]
@@ -173,9 +179,23 @@ def _reference_self_energy(b, b_ref, energy, coeff, occupation, mu, gref_iw, ref
     return sigma - jnp.einsum("Pik,wkl,Qlj,PQ->wij", b, gref_iw, b, reference["static"])
 
 
-def _bubble(g_tau, b):
-    # G(-tau) = -G(beta-tau). Factor two is the restricted spin sum.
-    return -2 * jnp.einsum("Pij,tjk,Qkl,tli->tPQ", b, g_tau, b, g_tau[::-1])
+def _bubble_difference_inu(g_tau, gref_tau, b, cosine):
+    """Fold the time-reversed bubble for the symmetric polarizability."""
+    ntime = g_tau.shape[0]
+    half = (ntime + 1) // 2
+
+    def half_bubble(green):
+        # G(-tau) = -G(beta-tau). Factor two is the restricted spin sum.
+        return -2 * jnp.einsum(
+            "Pij,tjk,Qkl,tli->tPQ", b, green[:half], b, green[::-1][:half]
+        )
+
+    # Cyclicity of the trace gives Pi(beta-tau) = Pi(tau).T. Pair the
+    # cosine columns here, then symmetrize the response at the caller.
+    folded_cosine = cosine[:, :half] + cosine[:, ::-1][:, :half]
+    if ntime % 2:
+        folded_cosine = folded_cosine.at[:, -1].set(cosine[:, half - 1])
+    return jnp.einsum("wt,tPQ->wPQ", folded_cosine, half_bubble(g_tau) - half_bubble(gref_tau))
 
 
 @jax.jit
@@ -191,6 +211,10 @@ def gw_matsubara_step(green_iw, fock, mu, b, grid, sigma_moment=None):
     reference/RPA tails still require nondegenerate resolved spectra. This
     kernel is not an implicit derivative of the outer self-consistent state.
     """
+    return _gw_matsubara_step(green_iw, fock, mu, b, grid, sigma_moment, paired_boson=False)
+
+
+def _gw_matsubara_step(green_iw, fock, mu, b, grid, sigma_moment=None, *, paired_boson):
     _, gref_iw, gref_tau = _reference_green(fock, mu, grid)
     residual_g = green_iw - gref_iw
     phase_f = jnp.exp(-1j * grid.tau[:, None] * grid.fermion)
@@ -220,23 +244,27 @@ def gw_matsubara_step(green_iw, fock, mu, b, grid, sigma_moment=None):
                     correlation_energy=jnp.asarray(0.0, dtype=fock.dtype))
 
     return jax.lax.cond(jnp.any(b != 0), lambda _: _gw_correlation(
-        g_tau, gref_iw, gref_tau, fock, mu, b, grid, phase_f
+        g_tau, gref_iw, gref_tau, fock, mu, b, grid, phase_f, paired_boson=paired_boson
     ), zero_correlation, operand=None)
 
 
-def _gw_correlation(g_tau, gref_iw, gref_tau, fock, mu, b, grid, phase_f):
+# The canonical molecular driver owns the symmetric frequency grid and
+# supplies real vertices. Re(chi_ref) and the cosine transform are even in nu.
+_canonical_gw_matsubara_step = jax.jit(partial(_gw_matsubara_step, paired_boson=True))
+
+
+def _gw_correlation(g_tau, gref_iw, gref_tau, fock, mu, b, grid, phase_f, *, paired_boson):
     """Interacting reference/RPA tail path, separated from the exact B=0 limit."""
     energy, coeff = jnp.linalg.eigh(fock)
     occupation = jax.nn.sigmoid(-grid.beta * (energy - mu))
     b_ref = jnp.einsum("Ppq,pi,qj->Pij", b, coeff, coeff)
     pi_ref = _reference_polarizability(b_ref, energy, occupation, grid)
-    bubble_delta = _bubble(g_tau, b) - _bubble(gref_tau, b)
-    # Real restricted Pi(tau) is even about beta/2: use its cosine transform.
     cosine = jnp.cos(grid.boson[:, None] * grid.tau)
-    pi = pi_ref + grid.beta / (2 * grid.nw) * jnp.einsum("wt,tPQ->wPQ", cosine, bubble_delta)
+    bubble_delta_inu = _bubble_difference_inu(g_tau, gref_tau, b, cosine)
+    pi = pi_ref + grid.beta / (2 * grid.nw) * bubble_delta_inu
     pi = 0.5 * (pi + pi.swapaxes(-1, -2))
-    wc_iv = _screened(pi)
-    reference = _reference_screening(b_ref, energy, occupation, pi_ref, grid)
+    wc_iv = _screened(pi, paired_boson=paired_boson)
+    reference = _reference_screening(b_ref, energy, occupation, pi_ref, grid, paired_boson=paired_boson)
     difference = wc_iv - reference["iw"]
     wc_tau = reference["tau"] + jnp.einsum("wt,w,wPQ->tPQ", cosine, grid.boson_weights, difference) / grid.beta
     wc_zero = reference["zero"] + jnp.einsum("w,wPQ->PQ", grid.boson_weights, difference) / grid.beta

@@ -17,9 +17,30 @@ def verify_vendor(native):
                 raise RuntimeError(f"Vendored source checksum mismatch: {path}")
 
 
-def main():
-    import jax
+def build_native(*, build_dir, output_dir, jobs=2, blas_library=None, diagnostics=False):
+    """Build the bundled integral sources against the available XLA FFI headers."""
+    import jaxlib
 
+    native = Path(__file__).resolve().parent
+    include = Path(jaxlib.__file__).resolve().parent / "include"
+    if not (include / "xla/ffi/api/ffi.h").is_file():
+        raise RuntimeError(f"XLA FFI headers are missing from the installed jaxlib: {include}")
+    verify_vendor(native)
+    blas_args = []
+    if blas_library is not None:
+        if not blas_library.is_file():
+            raise ValueError("blas_library must point to an existing LP64 BLAS library")
+        blas_args = [f"-DGRADSCF_BLAS_LIBRARY={blas_library.resolve()}"]
+    subprocess.run([
+        "cmake", "-S", str(native), "-B", str(build_dir.resolve()),
+        "-DCMAKE_BUILD_TYPE=Release", f"-DJAX_INCLUDE_DIR={include}",
+        f"-DGRADSCF_OUTPUT_DIR={output_dir.resolve()}", *blas_args,
+        f"-DGRADSCF_LIBCINT_DIAGNOSTICS={'ON' if diagnostics else 'OFF'}",
+    ], check=True)
+    subprocess.run(["cmake", "--build", str(build_dir.resolve()), "--parallel", str(jobs)], check=True)
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path)
     parser.add_argument("--blas-library", type=Path, help="Existing LP64 BLAS runtime library (Linux override).")
@@ -30,24 +51,10 @@ def main():
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     native = Path(__file__).resolve().parent
-    if not (native / "CMakeLists.txt").is_file():
-        parser.error(f"Native sources are missing from {native}")
-    verify_vendor(native)
-    build_dir = (args.build_dir or native / "build").resolve()
-    output_dir = Path(__file__).resolve().parent / "lib"
-    blas_args = []
-    if args.blas_library is not None:
-        if not args.blas_library.is_file():
-            parser.error("--blas-library must point to an existing LP64 BLAS library")
-        blas_args = [f"-DGRADSCF_BLAS_LIBRARY={args.blas_library.resolve()}"]
-    subprocess.run([
-        "cmake", "-S", str(native), "-B", str(build_dir),
-        "-DCMAKE_BUILD_TYPE=Release", f"-DJAX_INCLUDE_DIR={jax.ffi.include_dir()}",
-        f"-DGRADSCF_OUTPUT_DIR={output_dir}", *blas_args,
-        f"-DGRADSCF_LIBCINT_DIAGNOSTICS={'ON' if args.diagnostics else 'OFF'}",
-    ], check=True)
-    subprocess.run(["cmake", "--build", str(build_dir), "--parallel", str(args.jobs)],
-                   check=True)
+    if args.blas_library is not None and not args.blas_library.is_file():
+        parser.error("--blas-library must point to an existing LP64 BLAS library")
+    build_native(build_dir=args.build_dir or native / "build", output_dir=native / "lib",
+                 jobs=args.jobs, blas_library=args.blas_library, diagnostics=args.diagnostics)
 
 
 if __name__ == "__main__":

@@ -51,6 +51,54 @@ def test_joint_reward_preserves_wu_yang_and_ranks_energy_accuracy(tmp_path):
     assert result.fit['inner_objective'] == 'wu_yang'
 
 
+def test_frozen_energy_only_pt2_fit_is_shared_by_all_molecules():
+    import pytest
+
+    from gradscf.model.autoxc import Candidate, OrbitalTerm, Parameter
+    from gradscf.model.autoxc.workflows.xc100.inverse_reward import inverse_reward
+
+    candidate = Candidate('0', (Parameter('a', 0., 0., 1.),),
+                          orbital_terms=(OrbitalTerm('pt2_energy', 'a'),))
+    samples = {key: dict(value=1., xc_energy_hartree=-1., density_l1=0.,
+                         density_error=0., pt2_correlation_hartree=0.,
+                         energy_only_directions={'a': -.1})
+               for key in ('x', 'y')}
+    references = [dict(system_id=key, nelec=2, inverse_wu_yang_hartree=1.,
+                       reference_xc_energy_hartree=energy)
+                  for key,energy in (('x', -1.03), ('y', -1.05))]
+    result = inverse_reward(Evaluation(0., True, {'a': 0.}, samples), references, candidate)
+    assert result.valid and 70. < result.reward < 100.
+    assert any(result.parameters['a'] == pytest.approx(x) for x in (.3, .5))
+    for sample in result.samples.values():
+        assert sample['pt2_correlation_hartree'] == pytest.approx(-.1*result.parameters['a'])
+    assert samples['x']['xc_energy_hartree'] == -1.
+
+
+def test_stationarity_score_uses_energy_first_weights():
+    from gradscf.model.autoxc.workflows.xc100.inverse_reward import score_with_stationarity
+
+    errors, points = score_with_stationarity(
+        wu_yang_gap=.002, xc_energy_error=-.002, rotation_norm2=.0002,
+        density_l1=.01, density_l2=.01, electrons=2)
+    assert errors == dict(wu_yang=.001, energy=.001, brillouin=.0001,
+                          density_l1=.01, density_l2=.01)
+    assert points == dict(wu_yang=15., energy=30., brillouin=2.5, density=2.5)
+
+    _, maximum = score_with_stationarity(
+        wu_yang_gap=-1e-12, xc_energy_error=0., rotation_norm2=0.,
+        density_l1=0., density_l2=0., electrons=1)
+    assert maximum == dict(wu_yang=30., energy=60., brillouin=5., density=5.)
+
+
+def test_stationarity_score_rejects_invalid_residuals():
+    import pytest
+    from gradscf.model.autoxc.workflows.xc100.inverse_reward import score_with_stationarity
+
+    with pytest.raises(ValueError, match='residual'):
+        score_with_stationarity(wu_yang_gap=0., xc_energy_error=0., rotation_norm2=-.001,
+                                density_l1=0., density_l2=0., electrons=1)
+
+
 def test_q_path_energy_scales_raw_density_gradient_and_laplacian():
     import jax.numpy as jnp
     import numpy as np
@@ -84,6 +132,25 @@ def test_q_path_recomputes_candidate_kernel_on_scaled_density():
     values = q_path_energy_density(candidate, {}, rho, None, None, 1e-12, pair=pair)
     expected = rho * ((weights @ (rho**2)) + rho.prod()*weights[::-1])/3
     np.testing.assert_allclose(values, expected, atol=1e-12)
+
+
+def test_q_path_scales_tau_and_recomputes_alpha():
+    import jax.numpy as jnp
+    import numpy as np
+
+    from gradscf.model.autoxc import Candidate
+    from gradscf.model.autoxc.workflows.xc100.molecule import q_path_energy_density
+
+    rho = jnp.array([.2, .8])
+    grad = jnp.array([[.1, .2, 0.], [.3, .4, .2]])
+    tau = jnp.array([.1, .4])
+    uniform = .3*(3*np.pi**2)**(2/3)*rho**(5/3)
+    excess = tau-jnp.sum(grad**2, axis=1)/(8*rho)
+    # alpha(t)=t^(-2/3)*alpha(1) for D_t=tD, with negligible density floor.
+    expected = rho*(tau/2 + 3*excess/uniform)
+    actual = q_path_energy_density(Candidate('tau + alpha'), {}, rho, grad, None,
+                                   1e-24, tau=tau)
+    np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=1e-12)
 
 
 def test_joint_worker_publishes_fixed_scales_and_joint_selection(tmp_path, monkeypatch):

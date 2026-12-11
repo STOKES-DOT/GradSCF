@@ -40,6 +40,7 @@ from jaxtyping import Array
 from .g0w0 import (
     g0w0_cd_restricted,
     _run_g0w0_numerics,
+    _run_g0w0_residual,
     g0w0_cd_unrestricted,
 )
 from .types import GWResult
@@ -74,6 +75,7 @@ def _evgw_loop(
     diis_space: int = 0,
     initial_guess=None,
     differentiation: SCFDifferentiationConfig | None = None,
+    residual_driver: Callable[..., Array] | None = None,
     **kwargs,
 ) -> GWResult:
     """Shared fixed-point iteration around a G0W0 driver.
@@ -162,11 +164,20 @@ def _evgw_loop(
     for _ in range(int(max_iter)):
         if occupations is not None:
             require_occupation_gap(e_old, occupations, "evGW")
-        result = driver(mo_energy_poles=e_old, evaluate_only=True, **kwargs)
-        residual = result.qp_residual
-        delta = jnp.max(jnp.abs(residual))
-        if float(delta) < tol:
-            return _converged_result(result, computed, tol, True)
+        if residual_driver is None:
+            result = driver(mo_energy_poles=e_old, evaluate_only=True, **kwargs)
+            residual = result.qp_residual
+        else:
+            residual = residual_driver(mo_energy_poles=e_old, **kwargs)
+        delta = float(jnp.max(jnp.abs(residual)))
+        if delta < tol:
+            if residual_driver is not None:
+                result = driver(mo_energy_poles=e_old, evaluate_only=True, **kwargs)
+                # Certify the returned state with the residual of the full graph.
+                residual = result.qp_residual
+                delta = float(jnp.max(jnp.abs(residual)))
+            if delta < tol:
+                return _converged_result(result, computed, tol, True)
         e_old = e_old - (1.0 - damping) * residual
     raise ArithmeticError(
         f"evGW did not converge in {max_iter} iterations (last max|Dyson residual| = "
@@ -201,10 +212,13 @@ def evgw_cd_restricted(
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     reserved_bytes: int = 0,
     screening_config=None,
+    retarded_config=None,
+    iw_time_grid=None,
     v_mf_matrix=None,
     eri=None,
     eri_pair_matrix=None,
     direct_basis=None,
+    _preparation=None,
 ) -> GWResult:
     """Spin-restricted evGW with contour deformation.
 
@@ -249,7 +263,14 @@ def evgw_cd_restricted(
     gi = _window_indices(g_orbitals, range(mo_energy.size), "g_orbitals")
     oi = _window_indices(screening_occupied, range(nocc), "screening_occupied")
     va = _window_indices(screening_virtual, range(nocc, mo_energy.size), "screening_virtual")
-    if df_factors is None:
+    if _preparation is not None:
+        if "vertices" not in _preparation or any(x is not None for x in (
+                df_factors, eri, eri_pair_matrix, direct_basis)):
+            raise ValueError("Precomputed selected RI requires a single streamed integral source")
+        data = _preparation
+    elif df_factors is None:
+        if iw_time_grid is not None or retarded_config is not None:
+            raise NotImplementedError("Separate CD screening requires selected molecular RI vertices")
         from .conventional import prepare, screened
         data = prepare(mo_coeff, mo_energy,
             source=dict(eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis),
@@ -264,17 +285,20 @@ def evgw_cd_restricted(
             orbs=orbs, g_orbitals=gi, screening_occupied=oi, screening_virtual=va,
             nw=nw, fock=fock_matrix, hcore=hcore_matrix, density=density_matrix,
             v_mf=v_mf_matrix, max_memory=max_memory, reserved_bytes=reserved_bytes,
-            screening_config=screening_config)
+            screening_config=screening_config, retarded_config=retarded_config)
     if not update_w:
         frequencies, _ = scaled_legendre_grid(nw)
         frequencies = jnp.concatenate((jnp.zeros(1), frequencies))
         pair = (mo_energy[jnp.asarray(oi, dtype=jnp.int32)],
                 mo_energy[jnp.asarray(va, dtype=jnp.int32)])
-        data["projected"] = (screen_restricted(data, pair, frequencies) if df_factors is not None
-            else screened(data, (pair[1][None, :]-pair[0][:, None]).reshape(-1), frequencies))
+        projected = (screen_restricted(data, pair, frequencies, iw_time_grid=iw_time_grid)
+                     if "vertices" in data
+                     else screened(data, (pair[1][None, :]-pair[0][:, None]).reshape(-1), frequencies))
+        data = {**data, "projected": projected}
     result = _evgw_loop(
         _run_g0w0_numerics,
         mo_energy,
+        residual_driver=_run_g0w0_residual,
         mo_energy=mo_energy,
         mo_coeff=mo_coeff,
         nocc=int(nocc),
@@ -295,7 +319,8 @@ def evgw_cd_restricted(
         screening_energy=None if update_w else mo_energy,
         _preparation=data, eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis,
         max_memory=max_memory, reserved_bytes=reserved_bytes,
-        screening_config=screening_config, v_mf_matrix=v_mf_matrix,
+        screening_config=screening_config, retarded_config=retarded_config,
+        iw_time_grid=iw_time_grid, v_mf_matrix=v_mf_matrix,
         g_orbitals=gi,
         screening_occupied=oi,
         screening_virtual=va,

@@ -61,3 +61,23 @@ def test_low_temperature_gapped_chemical_potential_is_resolved():
     np.testing.assert_allclose(out.entropy,expected_entropy,rtol=1e-12,atol=0.)
     slope=jax.grad(lambda shift:fermi_occupations(e+shift,jnp.array([1.]),.01,jnp.ones(1)).chemical_potential.sum())(0.)
     np.testing.assert_allclose(slope,1.,atol=1e-9)
+
+
+def test_cold_spin_occupations_and_response_survive_underflow_in_gap():
+    from gradscf.pbc.occupations import fermi_density
+
+    fock = jax.vmap(jnp.diag)(jnp.array([[-.65, .15], [.2, .2]]))[:, None]
+    tangent = jnp.array([[[[.3, .16], [.16, -.1]]], [[[.1, 0.], [0., .1]]]])
+    temperature = 3.166811563e-4
+
+    def evaluate(h):
+        density, occupations = fermi_density(
+            h, jnp.eye(2)[None], jnp.ones(2), temperature, jnp.ones(1))
+        return density, occupations.chemical_potential
+
+    (density, mu), (response, dmu) = jax.jvp(evaluate, (fock,), (tangent,))
+    np.testing.assert_allclose(density[:, 0], [np.diag([1., 0.]), .5*np.eye(2)], atol=1e-12)
+    np.testing.assert_allclose(mu, [-.25, .2], atol=1e-12)
+    np.testing.assert_allclose(response[:, 0], [[[0., -.2], [-.2, 0.]], [[0., 0.], [0., 0.]]],
+                               atol=1e-11)
+    np.testing.assert_allclose(dmu, [.1, .1], atol=1e-11)

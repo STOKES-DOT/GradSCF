@@ -69,6 +69,25 @@ def test_small_cpu_facade_does_not_trace_auxiliary_residue_solve(small_rhf, monk
     assert np.max(np.abs(np.asarray(result.sigma_qp))) > 1e-6
 
 
+def test_restricted_facade_accepts_independent_cd_screening(small_rhf):
+    from gradscf.gw import GW
+    from gradscf.gw.freq import scaled_legendre_grid
+    from gradscf.gw.imaginary_time import fit_imaginary_time_grid
+    from gradscf.solvers import LinearSolverConfig
+
+    frequencies, _ = scaled_legendre_grid(8)
+    gap = float(small_rhf.mo_energy[1] - small_rhf.mo_energy[0])
+    grid = fit_imaginary_time_grid(frequencies, gap_min=gap * .8, gap_max=gap * 1.2)
+    cfg = LinearSolverConfig(method="gmres", rtol=1e-11, atol=1e-13)
+    expected = GW(small_rhf, nw=8, eta=.02).run().result
+    obj = GW(small_rhf, nw=8, eta=.02, iw_time_grid=grid, retarded_config=cfg).run()
+    _assert_qp_equal(obj.result, expected)
+    assert obj.state_signature()
+    obj.retarded_config = None
+    with pytest.raises(RuntimeError, match="changed"):
+        obj.state_signature()
+
+
 def test_zero_eta_inactive_dark_pole_resolvent_matches_direct():
     from gradscf.gw import g0w0_cd_restricted
     from gradscf.integrals.molecular.jk import build_jk_from_df

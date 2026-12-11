@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+from jax.scipy.special import entr
 
 from gradscf.solvers.eigen.spectral import inverse_sqrt
 from .response import density_errors
@@ -12,11 +13,30 @@ from .potential import Potential
 from .types import Target, _check
 
 
+def _trace(a, density):
+    return jnp.einsum('...ij,...ji->', a, density).real
+
+
+@jax.custom_jvp
+def _stationary_free_energy(fock, density, entropy, temperature):
+    return _trace(fock, density)-temperature*entropy
+
+
+@_stationary_free_energy.defjvp
+def _stationary_free_energy_jvp(primals, tangents):
+    fock, density, entropy, temperature = primals
+    dfock, _, _, dtemperature = tangents
+    # Fixed spin counts make the density and entropy terms stationary.
+    value = _stationary_free_energy(fock, density, entropy, temperature)
+    return value, _trace(dfock, density)-entropy*dtemperature
+
+
 class WuYangScore(NamedTuple):
     """W, delta W, Es, G and gap are Ha; reward and relative density error are dimensionless.
 
     Unrequested grid error is NaN. Invalid candidates have NaN reward; the raw
     diagnostics remain available. This is not a pointwise exact-potential error.
+    At finite temperature spectral is the fixed-spin free energy.
     """
     value: object
     delta: object
@@ -45,10 +65,16 @@ class WuYang:
     including internal degeneracy of an isolated occupied subspace. They do
     not certify the candidate's eventual SCF solution or functional integrability.
     All AO matrices must use the target's identical basis/order and atomic units.
+
+    For UKS, temperature (kBT in Ha) selects the fixed-spin Fermi ensemble
+    used by iUKS. The spectral term includes -kBT*S in both baseline and
+    candidate, with the frontier gap reported only as a diagnostic. Matrix
+    scores of nonlocal meta-GGA/hybrid operators are frozen GKS diagnostics.
+    The ensemble path provides first-order model-parameter derivatives.
     """
 
     def __init__(self, target, kinetic, base_fock, *, baseline, grid=None,
-                 energy_scale=1e-3, gap_tolerance=1e-7):
+                 energy_scale=1e-3, gap_tolerance=1e-7, temperature=None):
         if not isinstance(target, Target):
             raise TypeError('WuYang requires an iKS Target')
         if target.layout not in ('rks', 'uks'):
@@ -56,9 +82,13 @@ class WuYang:
         for value in (energy_scale, gap_tolerance):
             if not isfinite(value) or value <= 0:
                 raise ValueError('Energy scale and gap tolerance must be positive and finite')
+        if temperature is not None and (target.layout != 'uks'
+                                        or not isfinite(temperature) or temperature <= 0):
+            raise ValueError('Finite-temperature scoring requires UKS and positive kBT in Hartree')
         _check(target.valid, 'Invalid Wu-Yang target')
         self.target, self.grid = target, grid
         self.energy_scale, self.gap_tolerance = energy_scale, gap_tolerance
+        self.temperature = None if temperature is None else float(temperature)
         self.x = inverse_sqrt(target.overlap, 1e-12)
         _check(jnp.min(jnp.linalg.eigvalsh(target.overlap)) > 1e-12,
                'Wu-Yang overlap must be positive definite without clipping')
@@ -69,20 +99,28 @@ class WuYang:
         self.counts = (target.nelec//2,) if target.layout == 'rks' else target.nelec
         if not 0 < sum(self.counts):
             raise ValueError('A Wu-Yang target needs electrons')
-        self.baseline_potential = self.gauge(self._matrix(baseline))
+        self.target_entropy = jnp.asarray(0., dtype=self.x.dtype)
+        if self.temperature is not None:
+            root = target.overlap@self.x
+            natural = jnp.clip(jnp.linalg.eigvalsh(root@target.density@root), 0., 1.)
+            self.target_entropy = jnp.sum(entr(natural)+entr(1.-natural))
+        baseline = self._matrix(baseline)
+        _check(self._valid_matrix(baseline), 'Baseline potential must be finite and symmetric')
+        self.baseline_potential = self.gauge(baseline)
         self.baseline = self._evaluate(self.baseline_potential)
-        _check(self.baseline.valid, 'Baseline must have a finite, isolated occupied subspace')
+        _check(self.baseline.valid, 'Baseline must satisfy the selected occupation and density protocol')
 
     def tree_flatten(self):
         children = (self.target, self.kinetic, self.base_fock, self.x,
-                    self.baseline_potential, self.baseline, self.grid)
-        return children, (self.energy_scale, self.gap_tolerance, self.counts)
+                    self.baseline_potential, self.baseline, self.grid, self.target_entropy)
+        return children, (self.energy_scale, self.gap_tolerance, self.counts, self.temperature)
 
     @classmethod
     def tree_unflatten(cls, metadata, children):
         obj = object.__new__(cls)
         names = ('target', 'kinetic', 'base_fock', 'x', 'baseline_potential',
-                 'baseline', 'grid', 'energy_scale', 'gap_tolerance', 'counts')
+                 'baseline', 'grid', 'target_entropy', 'energy_scale', 'gap_tolerance',
+                 'counts', 'temperature')
         for name, value in zip(names, (*children, *metadata)):
             setattr(obj, name, value)
         return obj
@@ -100,13 +138,18 @@ class WuYang:
                 (jnp.max(jnp.abs(matrix-matrix.swapaxes(-1, -2))) <= 1e-10))
 
     def gauge(self, potential):
-        """Remove the scalar S channel, independently for fixed UKS populations."""
+        """Remove scalar gauges and the unobservable fixed-population endpoints."""
+        if self.temperature is not None:
+            counts = jnp.asarray(self.counts)
+            active = (counts > 0) & (counts < potential.shape[-1])
+            # For empty/full spin spaces the density is fixed for every
+            # potential, so the entire channel cancels in the variational gap.
+            potential = jnp.where(active[:, None, None], potential, 0.)
         white = self.x@potential@self.x
         constant = jnp.trace(white, axis1=-2, axis2=-1)/white.shape[-1]
         return potential-constant[..., None, None]*self.target.overlap
 
-    def _evaluate(self, potential):
-        fock = self.base_fock+potential
+    def _occupied_state(self, fock):
         blocks = fock[None] if self.target.layout == 'rks' else fock
         weight = 2 if self.target.layout == 'rks' else 1
         densities, gaps, valid, energies = [], [], [], []
@@ -125,16 +168,35 @@ class WuYang:
         density = jnp.stack(densities)
         if self.target.layout == 'rks':
             density = density[0]
-        trace = lambda a, d: jnp.einsum('...ij,...ji->', a, d).real
-        # Hellmann–Feynman sum: first parameter derivatives need no projector
-        # response solve. The shared spectral primitive retains higher response.
-        spectral = jnp.sum(jnp.stack(energies))
-        value = spectral-trace(fock-self.kinetic, self.target.density)
-        excess = trace(fock, self.target.density)-spectral
-        good = (self._valid_matrix(potential) & jnp.all(jnp.stack(valid)) &
+        return density, jnp.sum(jnp.stack(energies)), jnp.min(jnp.stack(gaps)), jnp.all(jnp.stack(valid))
+
+    def _thermal_state(self, fock):
+        from gradscf.pbc.occupations import fermi_density
+
+        density, filling, energies = fermi_density(
+            fock[:, None], self.target.overlap[None], jnp.asarray(self.counts),
+            self.temperature, jnp.ones(1, dtype=fock.dtype), return_spectrum=True)
+        density = density[:, 0]
+        spectral = _stationary_free_energy(
+            fock, density, jax.lax.stop_gradient(filling.entropy), self.temperature)
+        gaps = [energies[spin, 0, count]-energies[spin, 0, count-1]
+                for spin, count in enumerate(self.counts) if 0 < count < fock.shape[-1]]
+        gap = jnp.min(jnp.stack(gaps)) if gaps else jnp.asarray(jnp.inf, fock.dtype)
+        return density, spectral, jax.lax.stop_gradient(gap), filling.converged
+
+    def _evaluate(self, potential):
+        fock = self.base_fock+potential
+        occupation = self._occupied_state if self.temperature is None else self._thermal_state
+        density, spectral, gap, valid = occupation(fock)
+        value = spectral-_trace(fock-self.kinetic, self.target.density)
+        excess = (_trace(fock, self.target.density)-spectral
+                  -(self.temperature or 0.)*self.target_entropy)
+        good = (self._valid_matrix(potential) & valid &
                 jnp.isfinite(value) & jnp.all(jnp.isfinite(density)))
+        if self.temperature is not None:
+            good &= excess >= -1e-8
         result = WuYangScore(value, jnp.asarray(0.), jnp.asarray(0.), spectral, density,
-                             fock, jnp.min(jnp.stack(gaps)), excess, jnp.asarray(jnp.nan), good)
+                             fock, gap, excess, jnp.asarray(jnp.nan), good)
         return self.diagnose(result)
 
     def diagnose(self, result):
@@ -149,12 +211,14 @@ class WuYang:
 
     def score(self, potential):
         """One candidate solve; the prepared baseline is reused without global caches."""
-        potential = self.gauge(self._matrix(potential))
+        potential = self._matrix(potential)
+        valid_potential = self._valid_matrix(potential)
+        potential = self.gauge(potential)
         result = self._evaluate(potential)
         delta = (result.spectral-self.baseline.spectral-jnp.einsum('...ij,...ji->',
                  potential-self.baseline_potential, self.target.density).real)
         electrons = self.target.nelec if self.target.layout == 'rks' else sum(self.target.nelec)
-        valid = result.valid & self.baseline.valid & jnp.isfinite(delta)
+        valid = valid_potential & result.valid & self.baseline.valid & jnp.isfinite(delta)
         reward = jnp.where(valid, delta/(electrons*self.energy_scale), jnp.nan)
         return result._replace(delta=delta, reward=reward, valid=valid)
 

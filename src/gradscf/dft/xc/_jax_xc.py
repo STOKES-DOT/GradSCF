@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import sys
 from dataclasses import dataclass
 from functools import lru_cache, update_wrapper
 from types import FunctionType
@@ -121,6 +122,9 @@ def _family_from_name(name: str) -> str:
     return "unknown"
 
 
+_conventional_after_optional_failure = None
+
+
 def load_jax_xc() -> tuple[Any, str]:
     """Load the installed ``jax_xc`` package.
 
@@ -128,8 +132,25 @@ def load_jax_xc() -> tuple[Any, str]:
     XC formulas. The active runtime environment must provide ``jax_xc``.
     """
 
+    global _conventional_after_optional_failure
+    conventional = sys.modules.get("jax_xc.functionals")
+    if (conventional is not None and conventional is _conventional_after_optional_failure
+            and "jax_xc" not in sys.modules):
+        return _JAXXCModule(conventional), "upstream"
     try:
         module = importlib.import_module("jax_xc")
+    except AttributeError as exc:
+        # Upstream loads the conventional formulas before experimental AutoFD.
+        # Keep the successful submodule when AutoFD accesses a removed registry.
+        module = sys.modules.get("jax_xc.functionals")
+        message = str(exc)
+        missing_registry = (
+            message == "module 'jax.core' has no attribute 'raise_to_shaped_mappings'"
+            or message.startswith("jax.core.raise_to_shaped_mappings was removed in JAX ")
+        )
+        if module is None or not missing_registry:
+            raise
+        _conventional_after_optional_failure = module
     except (ImportError, OSError) as exc:
         causes = []
         current = exc

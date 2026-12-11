@@ -68,6 +68,7 @@ def _static_self_energy(
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     reserved_bytes: int = 0,
     screening_config: LinearSolverConfig | None = None,
+    retarded_config: LinearSolverConfig | None = None,
 ) -> Array:
     """Exact mode-A endpoint products without frequency or endpoint W cubes.
 
@@ -79,7 +80,8 @@ def _static_self_energy(
     b_mn, b_ov, mo_energy, freqs, wts = map(jnp.asarray, (b_mn, b_ov, mo_energy, freqs, wts))
     dtype = jnp.result_type(b_mn, mo_energy, freqs, wts, jnp.float64)
     plan = plan_qsgw(b_mn, b_ov, nw=len(freqs), max_memory=max_memory,
-                    reserved_bytes=reserved_bytes, screening_config=screening_config, dtype=dtype)
+                    reserved_bytes=reserved_bytes, screening_config=screening_config,
+                    retarded_config=retarded_config, dtype=dtype)
     return _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta,
                                       nocc=int(nocc), plan=plan)
 
@@ -135,7 +137,7 @@ def _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta, *, no
     # Every own pole uses this same finite-eta retarded dielectric.
     own = jax.checkpoint(lambda right: _response_solve_one(jnp.asarray(0., dtype=dtype),
         channels, eta, naux, jnp.complex128, False, right=right,
-        config=plan.screening_config).real)(jnp.diagonal(b_mn, axis1=1, axis2=2))
+        config=plan.real_axis_config).real)(jnp.diagonal(b_mn, axis1=1, axis2=2))
 
     def endpoint(p):
         def at_pole(q, row):
@@ -145,7 +147,7 @@ def _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta, *, no
                 # S is complex symmetric for real response vertices. Its two
                 # actions give the required row and column, not a full Sigma.
                 solved = _response_solve_one(jnp.abs(mo_energy[q]-mo_energy[p]), channels,
-                    eta, naux, jnp.complex128, False, right=right, config=plan.screening_config).real
+                    eta, naux, jnp.complex128, False, right=right, config=plan.real_axis_config).real
                 values = (jnp.dot(solved[:, 0], b_mn[:, q, :], precision='highest')
                           + jnp.dot(b_mn[:, :, q].T, solved[:, 1], precision='highest'))
                 return .5*weight*values
@@ -176,6 +178,7 @@ def qsgw_cd_restricted(
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     reserved_bytes: int = 0,
     screening_config: LinearSolverConfig | None = None,
+    retarded_config: LinearSolverConfig | None = None,
 ) -> GWResult:
     """Spin-restricted qsGW with contour deformation.
 
@@ -195,9 +198,10 @@ def qsgw_cd_restricted(
         Outer self-consistency controls. ``damping`` mixes eigenvalues;
         ``tol`` bounds the undamped energy update and the largest entry of
         ``F_MO - diag(energy)`` (Ha). ``tol_density`` bounds the density change.
-    max_memory, reserved_bytes, screening_config:
+    max_memory, reserved_bytes, screening_config, retarded_config:
         Shared decimal-MB working budget, caller-owned resident bytes, and
-        optional shared GMRES screening configuration. All orbitals are retained.
+        optional shared GMRES screening configuration. retarded_config can
+        select matrix-free solves only for the real-axis endpoint terms.
 
     Returns
     -------
@@ -246,7 +250,8 @@ def qsgw_cd_restricted(
             df_factors=df_factors, hcore=hcore, nw=int(nw), eta=float(eta),
             max_iter=int(max_iter), tol=float(tol), tol_density=float(tol_density),
             damping=float(damping), config=differentiation, max_memory=max_memory,
-            reserved_bytes=reserved_bytes, screening_config=screening_config)
+            reserved_bytes=reserved_bytes, screening_config=screening_config,
+            retarded_config=retarded_config)
 
     freqs, wts = scaled_legendre_grid(nw)
     initial_coeff = coeff
@@ -266,7 +271,7 @@ def qsgw_cd_restricted(
         v_qsgw = _static_self_energy(
             b_mn=b_mn, b_ov=b_ov, mo_energy=energy, nocc=nocc, ef=ef,
             freqs=freqs, wts=wts, eta=float(eta),
-            max_memory=max_memory, screening_config=screening_config,
+            max_memory=max_memory, screening_config=screening_config, retarded_config=retarded_config,
             reserved_bytes=reserved_bytes+array_storage_bytes(df_factors, mo_energy, hcore,
                 initial_coeff, coeff, energy, density, j_mat, vx_mo),
         )
@@ -309,7 +314,7 @@ def qsgw_cd_restricted(
 
 def _implicit_qsgw(*, mo_energy, coeff, nocc, df_factors, hcore, nw, eta,
                    max_iter, tol, tol_density, damping, config, max_memory,
-                   reserved_bytes, screening_config):
+                   reserved_bytes, screening_config, retarded_config):
     """Gauge-free symmetric Fock root in the starting orthonormal MO frame.
 
     The input C0 defines the fixed metric/subspace (C0.T S C0 = I). All
@@ -327,7 +332,7 @@ def _implicit_qsgw(*, mo_energy, coeff, nocc, df_factors, hcore, nw, eta,
     resident = reserved_bytes+array_storage_bytes(df_factors, mo_energy, coeff, hcore,
         b_frame, h_frame, rows, cols, freqs, wts)+8*nmo*nmo*mo_energy.dtype.itemsize
     plan = plan_qsgw(b_frame, b_frame[:, :nocc, nocc:], nw=nw, max_memory=max_memory,
-                    reserved_bytes=resident, screening_config=screening_config)
+                    reserved_bytes=resident, screening_config=screening_config, retarded_config=retarded_config)
 
     def unpack(state):
         matrix = jnp.zeros((nmo, nmo), dtype=state.dtype).at[rows, cols].set(state)
@@ -343,7 +348,8 @@ def _implicit_qsgw(*, mo_energy, coeff, nocc, df_factors, hcore, nw, eta,
         static = _static_self_energy(
             b_mn=b_mn, b_ov=b_mn[:, :nocc, nocc:], mo_energy=energy, nocc=nocc,
             ef=.5 * (energy[nocc - 1] + energy[nocc]), freqs=freqs, wts=wts, eta=eta,
-            max_memory=max_memory, reserved_bytes=resident, screening_config=screening_config)
+            max_memory=max_memory, reserved_bytes=resident, screening_config=screening_config,
+            retarded_config=retarded_config)
         new_fock = h_frame + build_j_from_df(b_frame, density)
         new_fock = new_fock + rotation @ (_exchange_mo(b_mn, nocc) + static) @ rotation.T
         return .5 * (new_fock + new_fock.T), energy, rotation, density

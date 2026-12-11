@@ -32,6 +32,8 @@ References
 
 from __future__ import annotations
 
+from functools import partial
+
 from collections.abc import Sequence
 from math import isfinite
 from numbers import Integral
@@ -78,8 +80,12 @@ def _window_indices(indices, allowed, name):
     return tuple(map(int, selected))
 
 
-def _mo_factors(df_factors: Array, mo_coeff: Array) -> Array:
+def _mo_factors(df_factors: Array, mo_coeff: Array, *, max_memory=DEFAULT_MAX_MEMORY_MB) -> Array:
     """Transform low-rank factors to the MO basis: B_Q[m,n] (naux,nmo,nmo)."""
+    df_factors = jnp.asarray(df_factors)
+    if df_factors.ndim == 2:
+        from ..ao2mo.df import transform_df_factors
+        return transform_df_factors(df_factors, mo_coeff, mo_coeff, max_memory=max_memory)
     return jnp.einsum(
         "Qpq,pm,qn->Qmn",
         jnp.asarray(df_factors),
@@ -299,6 +305,17 @@ def _qp_loop(
                                   qp_candidate_count=count, qp_branch_valid=branch))
 
 
+# Keep validated host inputs and memory planning outside this reusable
+# numerical stage. The orbital lists have already been normalized to tuples.
+_run_selected_qp_loop = jax.jit(
+    _qp_loop,
+    static_argnames=(
+        "nocc", "orbs", "diff_mode", "qp_solver", "conjugate", "linearized",
+        "evaluate_only", "g_orbitals", "return_weight", "return_diagnostics", "qp_tol",
+    ),
+)
+
+
 def g0w0_cd_restricted(
     *,
     mo_energy: Array,
@@ -328,6 +345,8 @@ def g0w0_cd_restricted(
     qp_tol: float = 1e-6,
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     screening_config=None,
+    retarded_config=None,
+    iw_time_grid=None,
     v_mf_matrix=None,
     reserved_bytes: int = 0,
     _preparation=None,
@@ -349,9 +368,9 @@ def g0w0_cd_restricted(
     nocc:
         Number of doubly occupied orbitals.
     df_factors:
-        Coulomb factors ``(naux, nao, nao)`` from declared spectral
-        factorization or explicit auxiliary-basis 2c/3c RI. The array driver
-        does not silently change the integral approximation.
+        Metric-whitened Coulomb factors in dense ``(naux, nao, nao)`` or
+        real symmetric lower-triangular ``(naux, nao*(nao+1)//2)`` storage
+        in NumPy tril_indices order.
     eri, eri_pair_matrix, direct_basis:
         Alternative real four-center sources (full, packed, or native selected
         AO2MO). Supply exactly one source when df_factors is omitted. This
@@ -408,6 +427,12 @@ def g0w0_cd_restricted(
     screening_config:
         Optional shared GMRES configuration. Omit for dense screening;
         explicit direct or cached-RPA combinations are rejected clearly.
+    retarded_config:
+        Optional matrix-free GMRES for real-axis residues only. With this
+        option the imaginary-axis solver can use direct or imaginary-time screening.
+    iw_time_grid:
+        Optional fixed positive-frequency imaginary-time fit for the direct
+        molecular RI path. The static and retarded CD conventions remain live.
     v_mf_matrix:
         Optional actual SCF F-h-J in AO form when GW uses another fit.
     reserved_bytes:
@@ -425,7 +450,10 @@ def g0w0_cd_restricted(
             raise ValueError("qp_initial must be a real (nmo,) spectrum")
         if linearized or evaluate_only:
             raise ValueError("qp_initial requires a nonlinear QP solve")
-    if df_factors is None:
+    streamed = df_factors is None and _preparation is not None and "vertices" in _preparation
+    if df_factors is None and not streamed:
+        if iw_time_grid is not None or retarded_config is not None:
+            raise NotImplementedError("Separate CD screening requires selected molecular RI vertices")
         if resolvent_expansion or any(x is not None for x in (wmn_fixed, wmn_static_fixed, resolvent_data_fixed)):
             raise NotImplementedError("Conventional four-center GW does not accept factor-based cached/resolvent screening")
         from .conventional import g0w0_conventional
@@ -444,7 +472,7 @@ def g0w0_cd_restricted(
         raise ValueError("Supply exactly one integral representation")
     mo_energy = jnp.asarray(mo_energy, dtype=jnp.float64)
     mo_coeff = jnp.asarray(mo_coeff, dtype=jnp.float64)
-    df_factors = jnp.asarray(df_factors)
+    df_factors = None if streamed else jnp.asarray(df_factors)
     nocc = int(nocc)
     nmo = mo_energy.shape[0]
     if screening_config is not None:
@@ -463,9 +491,13 @@ def g0w0_cd_restricted(
     oi = _window_indices(screening_occupied, range(nocc), "screening_occupied")
     va = _window_indices(screening_virtual, range(nocc, nmo), "screening_virtual")
     oi_array, va_array = jnp.asarray(oi, dtype=jnp.int32), jnp.asarray(va, dtype=jnp.int32)
-    selected = not (resolvent_expansion or resolvent_data_fixed is not None
-                    or wmn_fixed is not None or wmn_static_fixed is not None
-                    or jnp.iscomplexobj(df_factors))
+    full_screening = (resolvent_expansion or resolvent_data_fixed is not None
+                      or wmn_fixed is not None or wmn_static_fixed is not None)
+    if streamed and full_screening:
+        raise ValueError("Streamed selected RI requires the direct selected-window screening path")
+    selected = not (full_screening or (not streamed and jnp.iscomplexobj(df_factors)))
+    if (iw_time_grid is not None or retarded_config is not None) and not selected:
+        raise ValueError("Separate CD screening requires the direct selected-window path")
     prepared = None
     if selected:
         from .integrals import prepare_restricted, screen_restricted
@@ -474,7 +506,7 @@ def g0w0_cd_restricted(
             screening_occupied=oi, screening_virtual=va, nw=nw,
             fock=fock_matrix, hcore=hcore_matrix, density=density_matrix,
             v_mf=v_mf_matrix, max_memory=max_memory, reserved_bytes=reserved_bytes,
-            screening_config=screening_config)
+            screening_config=screening_config, retarded_config=retarded_config)
         vertices, plan = data["vertices"], data["plan"]
         b_mn, b_ov = None, vertices["b_ov"]
     else:
@@ -490,7 +522,7 @@ def g0w0_cd_restricted(
             screening_size=len(oi)*len(va))
         if needed > available:
             raise ValueError("Full/resolvent GW forward workspace exceeds max_memory; use selected direct/GMRES screening")
-        b_mn = _mo_factors(df_factors, mo_coeff)
+        b_mn = _mo_factors(df_factors, mo_coeff, max_memory=max_memory)
         b_ov = b_mn[:, oi_array[:, None], va_array[None, :]]
 
     if selected:
@@ -528,7 +560,8 @@ def g0w0_cd_restricted(
     if selected:
         projected = data.get("projected")
         if projected is None:
-            projected = screen_restricted(data, screen_pairs, jnp.concatenate([jnp.zeros(1), freqs]))
+            projected = screen_restricted(data, screen_pairs, jnp.concatenate([jnp.zeros(1), freqs]),
+                                          iw_time_grid=iw_time_grid)
         prepared = dict(wmn_p=projected[1:].transpose(1, 0, 2),
             wmn_static=projected[0], b_pm=vertices["b_pm"].transpose(1, 0, 2),
             b_mp=vertices["b_mp"].transpose(1, 0, 2), p_index=jnp.asarray(orbs))
@@ -543,7 +576,8 @@ def g0w0_cd_restricted(
         wmn_static = (screened_w_imag_axis(b_mn, response_fn, jnp.zeros(1))[0]
                       if wmn_static_fixed is None else wmn_static_fixed)
 
-    qp_energy, sigma_qp, converged_mask, converged, residual, weight, diagnostics = _qp_loop(
+    solve_qp_loop = _run_selected_qp_loop if selected else _qp_loop
+    qp_energy, sigma_qp, converged_mask, converged, residual, weight, diagnostics = solve_qp_loop(
         mo_energy=poles,
         b_mn=b_mn,
         channels=((screen_pairs, b_ov, 2.0),),
@@ -804,8 +838,15 @@ __all__ = ["g0w0_cd_restricted", "g0w0_cd_unrestricted"]
 
 # Shared by the facade and fixed-orbital outer methods. Physical preparation
 # remains a dynamic PyTree; only the declared algorithm/layout is static.
-_run_g0w0_numerics = jax.jit(g0w0_cd_restricted, static_argnames=(
+_G0W0_STATIC_ARGS = (
     "nocc", "nw", "orbs", "diff_mode", "qp_solver", "linearized", "evaluate_only",
     "g_orbitals", "screening_occupied", "screening_virtual", "resolvent_expansion", "qp_tol",
-    "max_memory", "screening_config", "reserved_bytes",
-))
+    "max_memory", "screening_config", "retarded_config", "reserved_bytes",
+)
+_run_g0w0_numerics = jax.jit(g0w0_cd_restricted, static_argnames=_G0W0_STATIC_ARGS)
+
+
+@partial(jax.jit, static_argnames=_G0W0_STATIC_ARGS)
+def _run_g0w0_residual(**kwargs):
+    """Compile the on-shell residual without returning final-state diagnostics."""
+    return g0w0_cd_restricted(evaluate_only=True, **kwargs).qp_residual

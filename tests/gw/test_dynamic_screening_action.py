@@ -44,3 +44,48 @@ def test_explicit_direct_configuration_is_rejected_instead_of_ignored():
     with pytest.raises(ValueError, match="GMRES"):
         screened_action(.3, ((jnp.array([-.5, .5]), jnp.ones((2, 1, 1))*.1, 2.),),
                         jnp.ones(2), config=LinearSolverConfig(method="direct", max_dense=1))
+
+
+@pytest.mark.parametrize("complex_factors", [False, True])
+def test_retarded_polarizability_real_contraction_and_derivatives(complex_factors):
+    from gradscf.gw.polarizability import rho_response_real
+
+    rng = np.random.default_rng(81)
+    factors = rng.normal(size=(7, 2, 3)) * .07
+    if complex_factors:
+        factors = factors + .03j * rng.normal(size=factors.shape)
+    factors = jnp.asarray(factors)
+    occupied, virtual = jnp.array([-.9, -.6]), jnp.array([.2, .7, 1.2])
+
+    def parameters(t):
+        return (.78 + .02*t, occupied + .03*t, virtual - .01*t,
+                factors * (1 + .04*t), .02 + .001*t)
+
+    def reference(t):
+        omega, occ, vir, vertices, eta = parameters(t)
+        gaps = occ[:, None] - vir[None, :]
+        weights = 1 / (omega + gaps + 2j*eta) + 1 / (-omega + gaps)
+        flat_vertices = vertices.reshape(vertices.shape[0], -1)
+        return 2 * (flat_vertices * weights.reshape(-1)) @ flat_vertices.conj().T
+
+    def actual(t):
+        omega, occ, vir, vertices, eta = parameters(t)
+        return rho_response_real(omega, (occ, vir), vertices, eta=eta, conjugate=True)
+
+    t = jnp.asarray(.3)
+    expected = jax.jvp(reference, (t,), (jnp.ones_like(t),))
+    result = jax.jvp(actual, (t,), (jnp.ones_like(t),))
+    for lhs, rhs in zip(result, expected):
+        np.testing.assert_allclose(lhs, rhs, atol=1e-12, rtol=1e-12)
+
+    cotangent = jnp.arange(49).reshape(7, 7) * (.01 + .02j)
+    _, pullback = jax.vjp(actual, t)
+    _, reference_pullback = jax.vjp(reference, t)
+    np.testing.assert_allclose(pullback(cotangent)[0], reference_pullback(cotangent)[0],
+                               atol=1e-12, rtol=1e-12)
+
+    if not complex_factors:
+        ir = jax.jit(actual).lower(t).as_text()
+        contractions = [line for line in ir.splitlines() if "stablehlo.dot_general" in line]
+        assert contractions
+        assert all("complex" not in line for line in contractions)

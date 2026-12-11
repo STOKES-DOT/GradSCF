@@ -47,6 +47,7 @@ from .qp import (
 from .qsgw import qsgw_cd_restricted
 from .rgw import GW
 from .scgw import SCGWResult, scgw_cd_restricted, scgw_matsubara_restricted
+from .sparse_ir import SparseIRGrid, build_sparse_ir_grid
 from .screened import screened_w_imag_axis, StaticScreening, build_static_screening, apply_static_screening, solve_static_screening
 from .self_energy import (
     sigma_cd,
@@ -66,6 +67,8 @@ __all__ = [
     'scgw_cd_restricted',
     'scgw_matsubara_restricted',
     'SCGWResult',
+    'SparseIRGrid',
+    'build_sparse_ir_grid',
     'scaled_legendre_grid',
     'rho_response_iw',
     'rho_response_real',

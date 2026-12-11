@@ -93,24 +93,41 @@ class GW:
         scGW inverse temperature (Ha^-1) and accepted fixed-point mixing.
         Matsubara scGW does not supply inferred QP energies for static BSE.
     max_memory:
-        Known G0W0/evGW/qsGW working arrays in decimal MB, inherited from mf
-        or the shared 60000 MB default. This is not a process RSS limit;
-        Matsubara scGW and arbitrary outer AD/compiler residency are excluded.
+        Known G0W0/evGW/qsGW and sparse-IR scGW forward working arrays in
+        decimal MB, inherited from mf or the shared 60000 MB default.
+        Uniform-grid scGW and outer AD/compiler residency are excluded.
     screening_config:
         Optional shared GMRES config for molecular CD screening. Omit for bounded dense/small
         CPU RPA screening. Use density_fit(auxbasis) for independent RI.
+    retarded_config:
+        Optional matrix-free GMRES configuration for the real-axis CD terms.
+        The imaginary axis keeps its own screening configuration.
+    iw_time_grid:
+        Optional fixed imaginary-time fit for the imaginary axis in G0W0,
+        evGW and evGW0 with direct RI screening.
     """
 
-    def __init__(self, mf, *, nw: int = 100, eta: float = 1e-3,
+    def __init__(self, mf, *, nw: int | None = None, eta: float = 1e-3,
                  method: str = "g0w0", max_cycle: int = 20, conv_tol: float = 1e-6,
                  damp: float = 0.0, g_orbitals=None, screening_occupied=None,
-                 screening_virtual=None, qp_solver="secant", beta=100., mixing=.5,
-                 max_memory=None, screening_config=None):
+                 screening_virtual=None, qp_solver="secant", beta=None, mixing=.5,
+                 max_memory=None, screening_config=None, retarded_config=None, iw_time_grid=None,
+                 scgw_grid=None):
         if getattr(mf, "mo_energy", None) is None:
             raise RuntimeError("GW requires a converged mean-field object; call mf.kernel() first.")
         self.qp_solver = qp_solver
         self.method = str(method).lower()
-        self.beta, self.mixing = float(beta), float(mixing)
+        if scgw_grid is not None:
+            from .sparse_ir import SparseIRGrid
+
+            if self.method != "scgw" or not isinstance(scgw_grid, SparseIRGrid):
+                raise ValueError("scgw_grid requires method='scgw' and a SparseIRGrid")
+            if ((beta is not None and beta != scgw_grid.beta)
+                    or (nw is not None and nw != scgw_grid.nw)):
+                raise ValueError("Explicit beta and nw must match the sparse-IR grid")
+            beta, nw = scgw_grid.beta, scgw_grid.nw
+        self.scgw_grid = scgw_grid
+        self.beta, self.mixing = float(100.0 if beta is None else beta), float(mixing)
         self.max_cycle, self.conv_tol, self.damp = max_cycle, conv_tol, damp
         self.g_orbitals = None if g_orbitals is None else tuple(g_orbitals)
         self.screening_occupied = None if screening_occupied is None else tuple(screening_occupied)
@@ -119,10 +136,13 @@ class GW:
         from .._memory import resolve_memory_mb
         self.max_memory = resolve_memory_mb(max_memory, mf)
         self.screening_config = screening_config
+        self.retarded_config, self.iw_time_grid = retarded_config, iw_time_grid
         self.auxbasis = None
+        self._packed_ri = False
+        self._streamed_ri = False
         self._conventional = False
         self._ri_key = self._ri_factors = None
-        self.nw = int(nw)
+        self.nw = int(100 if nw is None else nw)
         self.eta = float(eta)
         self.mo_energy = None
         self.mo_coeff = mf.mo_coeff
@@ -161,7 +181,11 @@ class GW:
             self.eta,
             self.method, self.max_cycle, self.conv_tol, self.damp, self.qp_solver,
             self.beta, self.mixing,
-            self.max_memory, self.screening_config, self.auxbasis, self._conventional,
+            self.max_memory, self.screening_config, self.retarded_config,
+            tuple(_array_signature(x) for x in jax.tree.leaves(self.iw_time_grid)),
+            jax.tree.structure(self.scgw_grid),
+            tuple(_array_signature(x) for x in jax.tree.leaves(self.scgw_grid)),
+            self.auxbasis, self._packed_ri, self._streamed_ri, self._conventional,
             tuple(None if x is None else tuple(x) for x in
                   (self.g_orbitals, self.screening_occupied, self.screening_virtual)),
             reference_state_signature(mf, allow_range_separated=True),
@@ -211,6 +235,8 @@ class GW:
                 "coverage before a static BSE reference can be constructed.")
         if self._conventional and self.result is not None:
             raise NotImplementedError("Static BSE export of a conventional four-center GW source is not implemented; no implicit factorization is performed")
+        if self._streamed_ri and self.result is not None:
+            raise NotImplementedError("BSE export requires complete RI factors; use dense or packed independent RI")
         if self.result is None or self._ao_factors is None:
             raise RuntimeError("Run GW before requesting BSE inputs")
         naux = self._ao_factors.shape[0]
@@ -237,12 +263,21 @@ class GW:
                 mf._scf_inputs, mf._spec(), mf.mol.basis, cart=mf.mol.cart
             )
             self._dipole_ao = completed.dipole_integrals
+        ao_factors = self._ao_factors
+        mo_factors = _mo_factors(ao_factors, self.result.mo_coeff, max_memory=self.max_memory)
+        if ao_factors.ndim == 2:
+            from ..integrals.molecular.density_fitting import unpack_factors
+
+            nao = self.result.mo_coeff.shape[0]
+            if naux * nao * nao > max_factor_elements:
+                raise ValueError("BSE AO factors exceed max_factor_elements before unpacking")
+            ao_factors = unpack_factors(ao_factors, nao)
         return dict(
             qp_energy=self.result.mo_energy,
             screening_energy=self.result.screening_energy,
-            mo_factors=_mo_factors(self._ao_factors, self.result.mo_coeff),
+            mo_factors=mo_factors,
             mo_coeff=self.result.mo_coeff,
-            ao_factors=self._ao_factors,
+            ao_factors=ao_factors,
             nocc=int(np.count_nonzero(np.asarray(mf.mo_occ))),
             dipole_ao=self._dipole_ao,
             qp_computed_mask=self.result.qp_computed_mask,
@@ -259,7 +294,7 @@ class GW:
                 self._ri_factors = self._ao_factors = None
                 self._ri_key = None
                 self._ri_factors = auxiliary_factors(self._scf, self.auxbasis,
-                                                    max_memory=self.max_memory)
+                    max_memory=self.max_memory, packed=getattr(self, "_packed_ri", False))
                 self._ri_key = key
             return self._ri_factors
         inputs = getattr(self._scf, "_scf_inputs", None)
@@ -288,6 +323,7 @@ class GW:
         if self.method not in {"g0w0", "evgw", "evgw0"}:
             raise NotImplementedError("Conventional screening currently supports G0W0 and evGW")
         self._conventional, self.auxbasis = True, None
+        self._packed_ri = self._streamed_ri = False
         self._ri_key = self._ri_factors = self._ao_factors = None
         return self
 
@@ -313,12 +349,22 @@ class GW:
             raise RuntimeError("Conventional GW requires the actual AO basis or a native/packed Coulomb source")
         return {"direct_basis": bind_cartesian(basis).direct()}
 
-    def density_fit(self, auxbasis="def2-universal-jkfit"):
-        """Use independent fixed-geometry libcint RI, leaving SCF intact."""
+    def density_fit(self, auxbasis="def2-universal-jkfit", *, packed=False, streamed=False):
+        """Use independent fixed-geometry RI of the converged SCF reference.
+
+        packed=True retains triangular AO pairs for restricted CD GW.
+        streamed=True builds selected MO vertices from raw native tiles.
+        The streamed facade supplies a fixed-geometry QP reference.
+        """
         if not isinstance(auxbasis, str) or not auxbasis.strip():
             raise ValueError("auxbasis must name an explicit auxiliary basis")
+        if type(packed) is not bool or type(streamed) is not bool:
+            raise ValueError("packed and streamed must be booleans")
+        if packed and streamed:
+            raise ValueError("Select one representation with packed or streamed")
         self._conventional = False
         self.auxbasis = auxbasis
+        self._packed_ri, self._streamed_ri = packed, streamed
         self._ri_key = self._ri_factors = None
         return self
 
@@ -328,8 +374,17 @@ class GW:
         self._source_key = None
         if self.method not in {"g0w0", "evgw", "evgw0", "qsgw", "scgw"}:
             raise ValueError("GW method must be g0w0, evgw, evgw0, qsgw or scgw")
-        if self.screening_config is not None and self.method == "scgw":
+        if self.scgw_grid is not None and self.method != "scgw":
+            raise ValueError("scgw_grid requires method='scgw'")
+        if self.method in {"qsgw", "scgw"} and self._streamed_ri:
+            raise NotImplementedError("Matrix GW requires stored RI factors")
+        if self.method in {"qsgw", "scgw"} and self._packed_ri and self.scgw_grid is None:
+            raise NotImplementedError("Matrix GW supports packed RI only with a sparse-IR scGW grid")
+        if self.method == "scgw" and any(config is not None for config in
+                                         (self.screening_config, self.retarded_config)):
             raise NotImplementedError("Matsubara scGW does not use the CD screening configuration")
+        if self.iw_time_grid is not None and self.method in {"qsgw", "scgw"}:
+            raise NotImplementedError("The imaginary-time CD grid supports restricted G0W0 and evGW methods")
         if self.qp_solver not in {"secant", "newton", "hybrid"}:
             raise ValueError("qp_solver must be secant, newton or hybrid")
         if self.method != "g0w0" and self.qp_solver != "secant":
@@ -350,7 +405,7 @@ class GW:
             raise ValueError("Restricted GW requires integer closed-shell occupations, occupied first")
         if self._conventional and self.method not in {"g0w0", "evgw", "evgw0"}:
             raise NotImplementedError("Conventional screening currently supports G0W0 and evGW")
-        factors = None if self._conventional else self._df_factors()
+        factors = None if self._conventional or self._streamed_ri else self._df_factors()
         source = self._conventional_source() if self._conventional else dict(df_factors=factors)
         matrix_method = self.method in {"qsgw", "scgw"}
         v_mf = None
@@ -375,7 +430,8 @@ class GW:
             if self.method == "qsgw":
                 from .qsgw import qsgw_cd_restricted
                 res = qsgw_cd_restricted(**common, eta=self.eta, damping=self.damp,
-                    max_memory=self.max_memory, reserved_bytes=extra, screening_config=self.screening_config)
+                    max_memory=self.max_memory, reserved_bytes=extra, screening_config=self.screening_config,
+                    retarded_config=self.retarded_config)
                 # The driver certifies the entire static-Hamiltonian spectrum.
                 # Record that coverage explicitly for fixed-frame BSE consumers.
                 nmo = res.mo_energy.shape[0]
@@ -386,7 +442,9 @@ class GW:
                     screening_virtual=tuple(range(nocc, nmo)))
             else:
                 from .scgw import scgw_matsubara_restricted
-                res = scgw_matsubara_restricted(**common, beta=self.beta,
+                res = scgw_matsubara_restricted(**common, beta=self.beta, grid=self.scgw_grid,
+                    max_memory=self.max_memory if self.scgw_grid is not None else None,
+                    reserved_bytes=extra if self.scgw_grid is not None else 0,
                     mixing=self.mixing, nuclear_repulsion=result.nuclear_repulsion)
             self.result, self.converged = res, res.converged
             self.mo_energy, self.mo_coeff = res.mo_energy, res.mo_coeff
@@ -396,22 +454,40 @@ class GW:
         driver = _run_g0w0_numerics if self.method == "g0w0" else evgw_cd_restricted
         g_window, occupied_window, virtual_window = (
             self.g_orbitals, self.screening_occupied, self.screening_virtual)
-        if self.method == "g0w0":
+        if self.method == "g0w0" or self._streamed_ri:
             nmo = result.mo_energy.shape[0]
             orbs = _requested_orbitals(orbs, nmo)
             g_window = _window_indices(g_window, range(nmo), "g_orbitals")
             occupied_window = _window_indices(occupied_window, range(nocc), "screening_occupied")
             virtual_window = _window_indices(virtual_window, range(nocc, nmo), "screening_virtual")
-        controls = dict(qp_solver=self.qp_solver, max_memory=self.max_memory,
-            screening_config=self.screening_config,
-            v_mf_matrix=v_mf, reserved_bytes=extra,
-            resolvent_expansion=factors is not None and self.screening_config is None and _use_cpu_resolvent((result.mo_energy, result.mo_coeff,
-                factors, result.fock_matrix, result.hcore_matrix, result.density_matrix),
-                nmo=nmo, transitions=len(occupied_window)*len(virtual_window),
-                max_memory=self.max_memory, nw=self.nw, reserved_bytes=extra)) if self.method == "g0w0" else dict(
-            max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
-            update_w=self.method == "evgw", max_memory=self.max_memory,
-            screening_config=self.screening_config, reserved_bytes=extra, v_mf_matrix=v_mf)
+        if self._streamed_ri:
+            from .integrals import _auxiliary_plan, prepare_streamed_restricted
+            from .._memory import array_storage_bytes
+
+            with jax.default_device(jax.devices("cpu")[0]):
+                plan, parameters, aux_parameters = _auxiliary_plan(mf, self.auxbasis)
+            source["_preparation"] = prepare_streamed_restricted(
+                plan, parameters, aux_parameters, result.mo_coeff, result.mo_energy,
+                nocc=nocc, orbs=orbs, g_orbitals=g_window, screening_occupied=occupied_window,
+                screening_virtual=virtual_window, nw=self.nw, v_mf=v_mf,
+                max_memory=self.max_memory, screening_config=self.screening_config,
+                retarded_config=self.retarded_config, reserved_bytes=extra+array_storage_bytes(
+                    result.fock_matrix, result.hcore_matrix, result.density_matrix))
+        controls = dict(max_memory=self.max_memory, reserved_bytes=extra, v_mf_matrix=v_mf,
+            screening_config=self.screening_config, retarded_config=self.retarded_config,
+            iw_time_grid=self.iw_time_grid)
+        if self.method == "g0w0":
+            use_default_screening = all(config is None for config in
+                (self.screening_config, self.retarded_config, self.iw_time_grid))
+            controls.update(qp_solver=self.qp_solver,
+                resolvent_expansion=factors is not None and use_default_screening
+                and _use_cpu_resolvent((result.mo_energy, result.mo_coeff, factors,
+                    result.fock_matrix, result.hcore_matrix, result.density_matrix),
+                    nmo=nmo, transitions=len(occupied_window)*len(virtual_window),
+                    max_memory=self.max_memory, nw=self.nw, reserved_bytes=extra))
+        else:
+            controls.update(max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
+                            update_w=self.method == "evgw")
         from .._memory import array_device
         with jax.default_device(array_device(result.mo_energy)):
             res = driver(

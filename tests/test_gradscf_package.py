@@ -20,7 +20,7 @@ def test_gradscf_exposes_existing_scientific_namespaces():
     assert importlib.util.find_spec("gradscf") is not None
     package = importlib.import_module("gradscf")
     assert Path(package.__file__).resolve() == Path("src/gradscf/__init__.py").resolve()
-    for name in ("gto", "scf", "dft", "tdscf", "model", "training"):
+    for name in ("gto", "scf", "dft", "tdscf", "model"):
         assert getattr(package, name) is importlib.import_module(f"gradscf.{name}")
     for name in ("UHF", "ROHF", "GHF", "RKS", "UKS", "ROKS", "GKS"):
         cls = getattr(package.scf, name)

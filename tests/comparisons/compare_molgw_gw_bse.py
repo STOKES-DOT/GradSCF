@@ -93,7 +93,9 @@ def compare_case(executable, folder, case, *, nw=200, sigma_points=None,
         raise FileExistsError(f'Use a fresh comparison directory: {folder}')
     start=time.perf_counter()
     auxbasis = case.auxbasis
-    mf=scf.RHF(gto.M(atom=atom,basis=case.basis),conv_tol=1e-12)
+    # Match gaussian_type='CART' in the MOLGW input generated below.
+    mol = gto.M(atom=atom, basis=case.basis, cart=True)
+    mf = scf.RHF(mol, conv_tol=1e-12)
     if auxbasis is not None:
         mf.density_fit(auxbasis)
         mf.df_tol = 1e-6  # MolGW's absolute Coulomb-metric eigenvalue cutoff

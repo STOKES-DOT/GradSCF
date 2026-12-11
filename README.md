@@ -231,16 +231,48 @@ recorded example is not a claim of validation for every current configuration.
 
 ## Installation
 
-GradSCF is installed from source on Linux or macOS. The package requires
-Python 3.10+; repository tests use Python 3.11+. The bundled native integral
-library requires CMake 3.20+, a C99/C++17 compiler and BLAS. No upstream source
-is downloaded during the native build. See the tutorials and
-[native build guide](src/gradscf/integrals/_native/README.md) for setup.
+Install GradSCF from PyPI.
 
-Optional extras provide conventional XC (`upstreams`, including jax-xc),
-reference comparisons (`comparison-tests`), neural basis dependencies (`nnao`),
-and plotting/evaluation tools (`reproducibility`). PySCF is an optional
-independent comparison program, not a production Python integral dependency.
+```sh
+pip install gradscf
+pip install 'gradscf[model]'
+```
+
+The base package includes the native CPU integral backend. On glibc Linux
+x86-64 with CPython 3.10–3.12 it also installs `jax-xc` and its bundled Libxc
+for traditional DFT. The current upstream Libxc wheel requires glibc 2.34 or
+newer. Other architectures and Python versions need a compatible `jax-xc`
+build for conventional exchange-correlation functionals. The `model` extra
+adds Flax for neural XC, neural dispersion, and model training. NNAO has a
+separate [pinned MACE-JAX setup](src/gradscf/model/nnao/NNAO.md#mace-api-and-optional-dependencies).
+
+**JAX requirements.** Install a compatible JAX and JAXLIB pair for your
+Python version and device. The isolated build uses the XLA FFI headers
+from the corresponding JAXLIB minimum.
+
+| CPython | Minimum JAX and JAXLIB |
+| --- | --- |
+| 3.10–3.13 | 0.6.2 |
+| 3.14 | 0.8.1 |
+| 3.15+ | 0.11.1 |
+
+Optional dependencies such as Flax may require a newer JAX version. Set
+`JAX_ENABLE_X64=1` before running native CPU integrals.
+
+To install from a checkout, use Linux or Apple silicon macOS with
+CMake 3.20+ and a C99/C++17 toolchain. Linux source
+builds need an LP64 BLAS development library, such as `libblas-dev` or
+`libopenblas-dev` on Debian. macOS uses Accelerate.
+
+```sh
+pip install .
+pip install '.[model]'
+```
+
+Source installs compile the bundled integral library into a platform wheel.
+Editable installs (`pip install -e .`) build the library for the editable
+checkout. The native build uses pinned bundled sources. See the
+[native build guide](src/gradscf/integrals/_native/README.md) for manual rebuilds.
 
 ## Validation and contributing
 

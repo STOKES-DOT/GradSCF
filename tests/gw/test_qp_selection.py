@@ -72,3 +72,34 @@ def test_noniterative_qp_modes_do_not_certify_a_negative_weight(mode):
     assert abs(float(result[4][0])) < 1e-12  # A zero exists in both modes.
     assert float(result[5][0]) < 0
     assert not bool(result[3])
+
+
+@pytest.mark.parametrize("diff_mode", ["implicit", "explicit"])
+def test_projected_secant_skips_completed_qp_lanes(monkeypatch, diff_mode):
+    observed = []
+
+    def sigma(omega, context):
+        lane = context["p_index"]
+        jax.debug.callback(lambda p: observed.append(int(p)), lane, ordered=True)
+        return jnp.where(lane == 0, .02, .20 + .17 * (omega - .5)).astype(jnp.complex128)
+
+    monkeypatch.setattr(qp, "sigma_cd", sigma)
+    energy = jnp.array([-.5, .5])
+    occupied = jnp.array([True, False])
+
+    def solve(energy, conjugate):
+        return qp.solve_qp_batch(energy, jnp.zeros_like(energy), {"conjugate": conjugate}, {},
+                                 occupied=occupied, diff_mode=diff_mode,
+                                 return_diagnostics=True)
+
+    actual = jax.block_until_ready(jax.jit(lambda e: solve(e, False))(energy))
+    jax.effects_barrier()
+    actual_calls = len(observed)
+    assert observed.count(0) < observed.count(1)
+    observed.clear()
+    reference = jax.block_until_ready(jax.jit(lambda e: solve(e, True))(energy))
+    jax.effects_barrier()
+    assert actual_calls < len(observed)
+    for lhs, rhs in zip(jax.tree.leaves(actual), jax.tree.leaves(reference)):
+        np.testing.assert_array_equal(lhs, rhs)
+    assert np.all(actual[1])

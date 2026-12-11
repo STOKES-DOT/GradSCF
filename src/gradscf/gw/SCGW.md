@@ -37,7 +37,7 @@ The bubble already contains the factor of two for spin. `correlation_energy`
 stores this dynamical GM contribution, not `total_energy - HF_energy`.
 `total_energy` is a finite-temperature internal energy, not a free energy.
 
-## Grids and analytic reference subtraction
+## Uniform grid and analytic reference subtraction
 
 - `nw` counts positive fermionic frequencies: there are `2*nw` fermionic
   nodes and midpoint time samples. The bosonic grid includes zero and both
@@ -59,6 +59,60 @@ stores this dynamical GM contribution, not `total_energy - HF_energy`.
   conflated.
 - GM energy uses the bosonic Pi Wc sum with the infinite reference sum added
   analytically. A plain midpoint time integral has much larger cusp errors.
+
+## Sparse-IR grid for larger molecules
+
+Install the optional grid-construction dependency with
+`pip install 'gradscf[scgw]'`. Enable JAX float64 before building the grid.
+An explicit grid selects the sparse-IR equations through the existing scGW
+driver.
+
+```python
+import jax
+
+jax.config.update("jax_enable_x64", True)
+from gradscf.gw import GW, build_sparse_ir_grid
+
+grid = build_sparse_ir_grid(beta=80.0, wmax=14.2, eps=1e-12,
+                            auxiliary_block=32, orbital_block=32)
+result = GW(mf, method="scgw", scgw_grid=grid, max_cycle=100,
+            conv_tol=1e-6, max_memory=64_000).density_fit(
+                "def2-universal-jkfit", packed=True).run().result
+```
+
+`scgw_matsubara_restricted(..., grid=grid, max_memory=64_000)` accepts
+the same grid and dense or packed AO RI factors. The grid owns beta and the
+sample count. On this route, `result.grid.tau_f` and `result.grid.tau_b`
+give the fermion and boson time nodes. The Dyson matrices are evaluated on
+the signed frequencies in `result.grid.fermion`.
+
+The diagonal of the initial static Fock matrix defines the analytic
+reference. Sampled Dyson solves evaluate the decaying $G-G_{\rm ref}$
+directly. The dressed bubble and self-energy use the reconstructed complete
+$G$. The correlation energy comes from the Galitskii–Migdal contraction
+of the fermionic IR coefficients, and the $1/(i\omega)$ self-energy
+moment is handled analytically. This evaluates the frequency-dependent
+screening through auxiliary-space solves and avoids the orbital-pair
+eigensystem of the uniform-grid reference tail. The approach follows
+[MOLGW v3.5](https://github.com/molgw/molgw/blob/v3.5/src/m_scgw.f90#L549-L599)
+and [Li et al., PRB 101, 035144 (2020)](https://doi.org/10.1103/PhysRevB.101.035144).
+
+The AO-to-MO projection, J/K construction, polarization and self-energy
+contractions use exact tiles. The IR screening accumulator retains
+auxiliary-square blocks over the independent boson nodes and coefficients.
+`max_memory` checks estimated forward array sizes in decimal MB with the
+shared runtime reserve. XLA compilation, outer AD and process allocations
+are measured separately.
+
+To validate a new system, compare energies, density and charge conditioning
+after tightening the IR cutoff and then widening `wmax` at fixed beta.
+Use `wmax=14.2` Ha for the hydrogen-cluster example above and choose an
+appropriate spectral window for other systems. The singular-value cutoff
+controls IR truncation. Converging the observables requires the independent
+bandwidth and cutoff checks. The grid is fixed across a JVP or VJP. The
+Dyson matrix and chemical potential remain live through the same implicit
+fixed-point response as the uniform-grid solver. Electron–phonon coupling
+currently uses the uniform grid.
 
 ## API and returned state
 
@@ -89,7 +143,7 @@ Important result fields:
 
 | Field | Meaning |
 | --- | --- |
-| `grid` | Actual tau, fermionic/bosonic frequency nodes, endpoint weights, beta |
+| `grid` | Actual time and frequency nodes, grid transforms and beta |
 | `mo_coeff` | Fixed basis C0 used by the matrices, not QP orbitals |
 | `green_iw`, `self_energy_iw`, `fock_mo` | G and the F/Sigma used in its Dyson equation |
 | `mapped_self_energy_iw`, `mapped_fock_mo` | Sigma[G] and F[D] rebuilt from that G |

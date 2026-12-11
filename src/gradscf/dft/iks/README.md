@@ -144,11 +144,10 @@ It is a manufactured reference/interface check, not a molecular inversion or
 accuracy benchmark. The same raw metrics can feed an external agent's reward.
 
 The package provides physical targets, block-local potential maps, SCF metadata
-snapshots, an explicitly selected finite-temperature matrix-reference generator
-and fixed-reference functional evaluation. Zero-temperature Wu–Yang and coupled
-inverse-GKS optimization/backward remain unfinished in
-[the research plan](../IKS_RESEARCH.md). The matrix-reference method does not
-silently substitute for either of those methods.
+snapshots, zero-temperature local Wu–Yang and density matching, finite-temperature
+local iUKS, auxiliary thermal matrix references, and fixed-reference functional
+evaluation. The [research plan](../IKS_RESEARCH.md) describes coupled inverse GKS
+and response as separate work.
 
 ## AO target conventions
 
@@ -357,6 +356,39 @@ superseded for this bounded forward path. Spinor/coupled inverse-GKS and the
 inverse-map backward remain unimplemented. Invalid inversions return no usable
 OrbitalReference. Existing fixed-reference analytic/neural assessment and all
 three ordinary training modes retain their contracts.
+
+### Spin-unrestricted local iUKS
+
+```python
+target = iks.Target(spin_dm, overlap, (nalpha, nbeta), layout="uks")
+result = iks.iuks(target, potential_basis, base_fock)
+```
+
+The [Kanungo open-shell formulation](https://arxiv.org/html/2305.15620v2)
+uses independent spin chemical potentials and Fermi matrix response across
+degenerate subspaces. This implementation uses Gaussian AOs, a local
+potential basis, and grid quadrature. The default `temperature` is kBT in
+Hartree (100 K), with density weights `(rho_target + 1e-6)**(-t)` at
+`t = 0, 1, 2`. The final density criterion uses the unweighted joint norm,
+and `spin_density_error` reports the absolute L2 error for each spin.
+
+The returned `fock` is the total inverse KS operator. Fitted coefficients
+and constants describe the correction to `base_fock`. To obtain the full XC
+operator, subtract the core Hamiltonian and the Hartree operator of the
+reference density from `fock`. Forward replay uses the same spin counts and
+temperature. Gradient or density qualification failures leave
+`reference=None`. A failed final occupation solve raises an error.
+The reference can carry fractional occupations, while the existing
+integer-occupation reward still requires its own compatible reference.
+
+For fixed-reference scoring with the same ensemble, prepare
+`WuYang(target, kinetic, hcore_plus_target_hartree, baseline=vxc_reference,
+temperature=result.temperature, grid=grid)` and pass the candidate XC
+matrix to `score`. The spectral term is the fixed-spin free energy
+`Tr(FD) - kBT S(D)`. The variational gap subtracts that minimum from the
+same expression evaluated on the target. Scores of meta-GGA and hybrid
+matrices are frozen generalized-KS operator diagnostics. The ensemble
+score supplies first-order coefficient gradients.
 
 ### Finite-penalty ZMP and fixed local guides
 

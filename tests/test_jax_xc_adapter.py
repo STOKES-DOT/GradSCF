@@ -1,3 +1,6 @@
+import sys
+from types import ModuleType
+
 import jax
 import jax.numpy as jnp
 import pytest
@@ -69,6 +72,39 @@ def test_load_jax_xc_raises_when_installed_backend_is_missing(monkeypatch):
 
     with pytest.raises(jax_xc_adapter.MissingJAXXCError):
         load_jax_xc()
+
+
+@pytest.mark.parametrize("message, recover", [
+    ("module 'jax.core' has no attribute 'raise_to_shaped_mappings'", True),
+    ("jax.core.raise_to_shaped_mappings was removed in JAX v0.6.0. It is unused as of jax v0.4.36.", True),
+    ("module 'jax.core' has no attribute 'unrelated_symbol'", False),
+])
+def test_load_jax_xc_reuses_conventional_module_after_optional_import_failure(monkeypatch, message, recover):
+    import gradscf.dft.xc._jax_xc as adapter
+
+    monkeypatch.delitem(sys.modules, "jax_xc", raising=False)
+    monkeypatch.delitem(sys.modules, "jax_xc.functionals", raising=False)
+    conventional = ModuleType("jax_xc.functionals")
+    conventional.lda_x = _factory(1.0)
+    imports = []
+
+    def import_package(name):
+        assert name == "jax_xc"
+        imports.append(name)
+        monkeypatch.setitem(sys.modules, conventional.__name__, conventional)
+        raise AttributeError(message)
+
+    monkeypatch.setattr(adapter.importlib, "import_module", import_package)
+    if not recover:
+        with pytest.raises(AttributeError, match="unrelated_symbol"):
+            adapter.load_jax_xc()
+        return
+
+    for _ in range(2):
+        module, backend = adapter.load_jax_xc()
+        assert module._module is conventional and backend == "upstream"
+    assert imports == ["jax_xc"]
+    assert "jax_xc" not in sys.modules
 
 
 def test_has_jax_xc_false_when_adapter_cannot_load(monkeypatch):

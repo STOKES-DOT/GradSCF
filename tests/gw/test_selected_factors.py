@@ -29,3 +29,80 @@ def test_selected_factors_equal_full_then_slice_and_preserve_array_ad():
     for name in expected:
         np.testing.assert_allclose(actual[name], expected[name], atol=1e-12, rtol=1e-10)
         np.testing.assert_allclose(tangent[name], derivative[name], atol=1e-11, rtol=1e-9)
+
+
+def test_packed_ri_bounds_ao_unpacking_and_preserves_ad(monkeypatch):
+    from gradscf.gw.integrals import prepare_selected_factors
+    from gradscf.integrals.molecular import density_fitting
+    from gradscf.integrals.molecular.jk import build_j_from_df
+
+    rng = np.random.default_rng(18)
+    i, j = np.tril_indices(5)
+    packed = jnp.asarray(.05 * rng.standard_normal((67, len(i))))
+    coeff = jnp.asarray(np.linalg.qr(rng.standard_normal((5, 5)))[0])
+    density = jnp.asarray(rng.standard_normal((5, 5)))  # not symmetric
+    unpack = density_fitting.unpack_factors
+    widths = []
+
+    def measured_unpack(block, nao):
+        widths.append(block.shape[0])
+        return unpack(block, nao)
+
+    monkeypatch.setattr(density_fitting, "unpack_factors", measured_unpack)
+
+    def evaluate(t, packed_input):
+        values = packed * (1 + .02*t)
+        factors = values if packed_input else unpack(values, 5)
+        c, d = coeff + .03*t, density - .01*t
+        vertices = prepare_selected_factors(factors, c, nocc=2, orbs=(4, 1),
+            g_orbitals=(3, 0, 2), screening_occupied=(1, 0), screening_virtual=(4, 2))
+        return vertices, build_j_from_df(factors, d)
+
+    t = jnp.asarray(.2)
+    actual = jax.jit(lambda t: jax.jvp(lambda x: evaluate(x, True), (t,), (jnp.ones_like(t),)))(t)
+    expected = jax.jvp(lambda x: evaluate(x, False), (t,), (jnp.ones_like(t),))
+    for result, reference in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        np.testing.assert_allclose(result, reference, rtol=1e-12, atol=1e-12)
+    assert widths and max(widths) < packed.shape[0]
+
+    def loss(t, packed_input):
+        return sum(jnp.sum(x**2) for x in jax.tree.leaves(evaluate(t, packed_input)))
+
+    actual_gradient = jax.jit(jax.grad(lambda t: loss(t, True)))(t)
+    expected_gradient = jax.grad(lambda t: loss(t, False))(t)
+    np.testing.assert_allclose(actual_gradient, expected_gradient, rtol=1e-12, atol=1e-12)
+
+
+def test_native_streamed_windows_and_screening_match_whiten_first():
+    from gradscf import integrals
+    from gradscf.gw.integrals import prepare_restricted, prepare_streamed_restricted, screen_restricted
+
+    atom = "O 0 0 0; H 0 .75 .58; H 0 -.75 .58"
+    orbital, parameters = integrals.prepare_basis(atom, "sto-3g", cart=False)
+    auxiliary, aux_parameters = integrals.prepare_basis(atom, "weigend", cart=False)
+    ri = integrals.make_auxiliary_plan(orbital, auxiliary)
+    n = orbital.nao
+    rng = np.random.default_rng(72)
+    c = jnp.asarray(np.linalg.qr(rng.standard_normal((n, n)))[0])
+    e = jnp.linspace(-1., 1., n)
+    v_mf = jnp.diag(e/3)
+    # G deliberately omits two reference occupied orbitals used in exchange.
+    controls = dict(nocc=3, orbs=(6, 1), g_orbitals=(5, 2, 4),
+                    screening_occupied=(2, 0), screening_virtual=(6, 4),
+                    nw=8, v_mf=v_mf)
+    packed = prepare_restricted(ri.factors(parameters, aux_parameters), c, e,
+                                 fock=v_mf, hcore=v_mf, density=v_mf, **controls)
+    streamed = prepare_streamed_restricted(ri, parameters, aux_parameters, c, e, **controls)
+    for name in packed["vertices"]:
+        np.testing.assert_allclose(streamed["vertices"][name], packed["vertices"][name],
+                                   atol=2e-12, rtol=1e-11)
+    np.testing.assert_allclose(streamed["delta_v"], packed["delta_v"], atol=2e-12, rtol=1e-11)
+
+    def screened(t, data):
+        pairs = e[jnp.array([2, 0])] + .03*t, e[jnp.array([6, 4])] - .02*t
+        return screen_restricted(data, pairs, jnp.array([0., .3, 1.2]))
+
+    expected = jax.jvp(lambda t: screened(t, packed), (0.,), (1.,))
+    actual = jax.jvp(lambda t: screened(t, streamed), (0.,), (1.,))
+    for lhs, rhs in zip(actual, expected):
+        np.testing.assert_allclose(lhs, rhs, atol=2e-12, rtol=1e-10)
