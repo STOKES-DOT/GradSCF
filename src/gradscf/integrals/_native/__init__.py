@@ -6,19 +6,58 @@ from pathlib import Path
 import sys
 
 
-@lru_cache(maxsize=1)
-def register_integrals():
-    """Load only GradSCF's own CPU library and keep its handle alive."""
-    import jax
-
+def _library_path():
     suffix = ".dylib" if sys.platform == "darwin" else ".so"
-    library = Path(__file__).parent / "lib" / ("libgradscf_integrals" + suffix)
+    return Path(__file__).parent / "lib" / ("libgradscf_integrals" + suffix)
+
+
+@lru_cache(maxsize=1)
+def _load_library():
+    library = _library_path()
     if not library.is_file():
         raise RuntimeError(
             "The GradSCF libcint extension is not built. Run "
             "`python -m gradscf.integrals._native.build` (requires CMake and a C/C++ compiler)."
         )
-    handle = ctypes.CDLL(str(library), mode=ctypes.RTLD_LOCAL)
+    return ctypes.CDLL(str(library), mode=ctypes.RTLD_LOCAL)
+
+
+def _register_grid_targets(target: str, symbol: str) -> tuple[str, ...]:
+    import jax
+
+    if not _library_path().is_file():
+        return ()
+    handle = _load_library()
+    available = []
+    for platform, suffix in (("cpu", ""), ("CUDA", "CUDA")):
+        function = getattr(handle, symbol + suffix, None)
+        if function is not None:
+            name = platform.lower()
+            jax.ffi.register_ffi_target(f"gradscf_{target}_{name}_v1",
+                                        jax.ffi.pycapsule(function),
+                                        platform=platform, api_version=1)
+            available.append(name)
+    return tuple(available)
+
+
+@lru_cache(maxsize=1)
+def register_ao_grid() -> tuple[str, ...]:
+    """Register the AO evaluators exported by this build, if available."""
+    return _register_grid_targets("ao_grid", "GradSCFAOGrid")
+
+
+@lru_cache(maxsize=1)
+def register_becke_grid() -> tuple[str, ...]:
+    """Register the Becke partition kernels exported by this build."""
+    return _register_grid_targets("becke_grid", "GradSCFBeckeGrid")
+
+
+@lru_cache(maxsize=1)
+def register_integrals():
+    """Load only GradSCF's own CPU library and keep its handle alive."""
+    import jax
+
+    handle = _load_library()
     targets = {"gradscf_ecp_cpu_v1": "GradSCFECP", "gradscf_integrals_cpu_v1": "GradSCFIntegrals",
                "gradscf_eri_slice_cpu_v1": "GradSCFERISlice",
                "gradscf_eri_slice_geometry_jvp_cpu_v1": "GradSCFERISliceGeometryJVP",

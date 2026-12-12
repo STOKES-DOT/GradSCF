@@ -135,7 +135,7 @@ def complete_restricted_response_inputs(inputs, spec, basis, *, cart=True,
                 ao=ao, ao_deriv1=derivative, ao_laplacian=lap, grid_ao=context.grid_ao,
                 ao_transform=ao_transform)
         else:
-            from .inputs.grid import _streamed_grid
+            from .inputs.grid import _dense_ao_payload, _streamed_grid
 
             previous = inputs.grid_ao if replan_streamed else None
             provider = _streamed_grid(inputs.basis, inputs.coords, inputs.grid_weights,
@@ -146,11 +146,10 @@ def complete_restricted_response_inputs(inputs, spec, basis, *, cart=True,
                 if provider is not None and provider is not previous:
                     inputs = replace(inputs, grid_ao=provider)
             elif provider is None:
-                _, derivatives = assembly.evaluate_cartesian_ao_with_derivatives(
-                    inputs.basis, inputs.coords, deriv=2)
-                laplacian_ao = derivatives[4]
-                if ao_transform is not None:
-                    laplacian_ao = laplacian_ao @ ao_transform
+                _, _, laplacian_ao = _dense_ao_payload(
+                    inputs.basis, inputs.coords, needs_ao_laplacian=True,
+                    evaluate=assembly.evaluate_cartesian_ao_with_derivatives,
+                    ao_transform=ao_transform)
                 inputs = replace(inputs, ao_laplacian=laplacian_ao)
             else:
                 nao = inputs.overlap.shape[0]

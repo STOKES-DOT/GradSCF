@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +9,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from gradscf.data.molecule import MoleculeSpec, atomic_number, parse_molecule_spec
+
+from ._native_becke import becke_weights
 
 RAD_GRIDS = np.asarray(
     [
@@ -182,10 +184,6 @@ TREUTLER_XI = {
 }
 
 
-def _load_lebedev_table(npoints: int) -> jnp.ndarray:
-    return jnp.asarray(_load_lebedev_table_np(npoints), dtype=jnp.float64)
-
-
 @lru_cache(maxsize=None)
 def _load_lebedev_table_np(npoints: int) -> np.ndarray:
     path = Path(__file__).with_name("_lebedev_level0.npz")
@@ -226,45 +224,6 @@ def _validate_grid_level(level: int) -> int:
             f"Bundled strict-JAX molecular grid supports levels {supported}."
         )
     return level
-
-
-def _treutler_radial_grid(n: int, charge: int) -> tuple[jnp.ndarray, jnp.ndarray]:
-    xi = float(TREUTLER_XI.get(int(charge), 1.0))
-    step = jnp.pi / float(n + 1)
-    ln2 = xi / jnp.log(2.0)
-    idx = jnp.arange(1, int(n) + 1, dtype=jnp.float64)
-    x = jnp.cos(idx * step)
-    r = -ln2 * (1.0 + x) ** 0.6 * jnp.log((1.0 - x) / 2.0)
-    dr = (
-        step
-        * jnp.sin(idx * step)
-        * ln2
-        * (1.0 + x) ** 0.6
-        * (-0.6 / (1.0 + x) * jnp.log((1.0 - x) / 2.0) + 1.0 / (1.0 - x))
-    )
-    return r[::-1], dr[::-1]
-
-
-def _original_becke(g: jnp.ndarray) -> jnp.ndarray:
-    for _ in range(3):
-        g = 0.5 * (3.0 - g * g) * g
-    return g
-
-
-def _treutler_atomic_radii_adjust(charges: jnp.ndarray):
-    radii = jnp.asarray(
-        [0.0] + [BRAGG_RADII[z] for z in range(1, max(BRAGG_RADII) + 1)],
-        dtype=jnp.float64,
-    )
-    rad = jnp.sqrt(radii[jnp.asarray(charges, dtype=jnp.int32)]) + 1e-200
-    rr = rad.reshape(-1, 1) / rad.reshape(1, -1)
-    a = 0.25 * (rr.T - rr)
-    a = jnp.clip(a, -0.5, 0.5)
-
-    def adjust(i: int, j: int, g: jnp.ndarray) -> jnp.ndarray:
-        return g - a[i, j] * (g * g - 1.0)
-
-    return adjust
 
 
 def _treutler_radial_grid_np(n: int, charge: int) -> tuple[np.ndarray, np.ndarray]:
@@ -361,6 +320,7 @@ def _build_molecular_grid_from_spec_numpy(
     *,
     level: int = 0,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Independent NumPy reference for the molecular partition."""
     natm = len(spec.symbols)
     atm_coords = np.asarray(spec.coords_bohr, dtype=float)
     charges = np.asarray(spec.charges, dtype=int)
@@ -398,81 +358,58 @@ def _build_molecular_grid_from_spec_numpy(
     )
 
 
+def _grid_templates(symbols, level: int):
+    """Pack one local grid per element and offsets into atom-ordered output."""
+    locations = {}
+    coordinates, volumes, starts = [], [], []
+    bounds = [0]
+    offset = 0
+    for symbol in symbols:
+        if symbol not in locations:
+            r, v = _atomic_local_grid_np(atomic_number(symbol), level=level)
+            locations[symbol] = offset, len(v)
+            coordinates.append(r)
+            volumes.append(v)
+            offset += len(v)
+        start, size = locations[symbol]
+        starts.append(start)
+        bounds.append(bounds[-1] + size)
+    return (np.concatenate(coordinates), np.concatenate(volumes),
+            np.asarray(starts, dtype=np.int32), np.asarray(bounds, dtype=np.int32))
+
+
 def _build_molecular_grid_from_spec_jax(
     spec: MoleculeSpec,
     *,
     level: int = 0,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
-    natm = len(spec.symbols)
-    atm_coords = jnp.asarray(spec.coords_bohr)
-    charges = jnp.asarray(spec.charges)
-    atm_diffs = atm_coords[:, None, :] - atm_coords[None, :, :]
-    atm_dist2 = jnp.einsum("...r,...r->...", atm_diffs, atm_diffs)
-    atom_self_mask = jnp.eye(natm, dtype=bool)
-    atm_dist = jnp.sqrt(jnp.where(atom_self_mask, 1.0, jnp.maximum(atm_dist2, 1e-32)))
-    radii_adjust = _treutler_atomic_radii_adjust(charges)
-
-    unique_atom_grids: dict[str, tuple[jnp.ndarray, jnp.ndarray]] = {}
-    for sym in spec.symbols:
-        if sym not in unique_atom_grids:
-            unique_atom_grids[sym] = _atomic_local_grid(
-                atomic_number(sym),
-                level=int(level),
-            )
-
-    coords_all = []
-    weights_all = []
-    # Preserve the original (i,j) multiplication order without copying every
-    # pair into the geometry-AD program for each atom-centered grid.
-    pairs = jnp.asarray(np.stack(np.tril_indices(natm, k=-1), axis=1), dtype=jnp.int32)
-    for ia, sym in enumerate(spec.symbols):
-        coords_local, vol = unique_atom_grids[sym]
-        coords = coords_local + atm_coords[ia]
-        grid_diffs = coords[None, :, :] - atm_coords[:, None, :]
-        grid_dist2 = jnp.einsum("...r,...r->...", grid_diffs, grid_diffs)
-        grid_dist = jnp.sqrt(jnp.maximum(grid_dist2, 1e-32))
-        pbecke = jnp.ones((natm, coords.shape[0]), dtype=jnp.float64)
-        def partition_pair(current, pair):
-            i, j = pair
-            g = (grid_dist[i]-grid_dist[j])/atm_dist[i, j]
-            g = _original_becke(radii_adjust(i, j, g))
-            current = current.at[i].set(current[i]*(0.5*(1.0-g)))
-            current = current.at[j].set(current[j]*(0.5*(1.0+g)))
-            return current, None
-        pbecke, _ = jax.lax.scan(partition_pair, pbecke, pairs)
-        weights = vol * pbecke[ia] / jnp.sum(pbecke, axis=0)
-        coords_all.append(coords)
-        weights_all.append(weights)
-
-    return jnp.concatenate(coords_all, axis=0), jnp.concatenate(weights_all, axis=0)
+    local, radial, starts, bounds = _grid_templates(spec.symbols, level)
+    return _evaluate_molecular_grid(spec.coords_bohr, spec.charges, local, radial, starts, bounds,
+                                    int(bounds[-1]))
 
 
-def _spec_has_jax_tracer(spec: MoleculeSpec) -> bool:
-    leaves = jax.tree_util.tree_leaves((spec.coords_bohr, spec.charges))
-    return any(isinstance(leaf, jax.core.Tracer) for leaf in leaves)
+@partial(jax.jit, static_argnums=(6,))
+def _evaluate_molecular_grid(centers, charges, local, radial, starts, bounds, npoint):
+    # Expand the compact atomic templates on the selected device.
+    dtype = jnp.float64 if jax.config.x64_enabled else jnp.float32
+    centers, local, radial = (jnp.asarray(x, dtype=dtype) for x in (centers, local, radial))
+    indices = jnp.arange(npoint, dtype=jnp.int32)
+    owners = jnp.searchsorted(bounds[1:], indices, side="right")
+    template_index = starts[owners] + indices - bounds[owners]
+    coords = local[template_index] + centers[owners]
+    volume = radial[template_index]
 
-
-def _atomic_local_grid(charge: int, *, level: int) -> tuple[jnp.ndarray, jnp.ndarray]:
-    n_rad = _default_rad(int(charge), int(level))
-    n_ang = _default_ang(int(charge), int(level))
-    rad, dr = _treutler_radial_grid(n_rad, int(charge))
-    rad_weight = 4.0 * jnp.pi * rad * rad * dr
-    radial_grid_np, _ = _treutler_radial_grid_np(n_rad, int(charge))
-    angs = _nwchem_prune_np(int(charge), radial_grid_np, int(n_ang))
-    coords_parts = []
-    weight_parts = []
-    for n in sorted({int(x) for x in np.asarray(angs)}):
-        grid = _load_lebedev_table(n)
-        idx = np.where(np.asarray(angs) == n)[0]
-        for i0 in range(0, len(idx), 12):
-            radial_idx = idx[i0 : i0 + 12]
-            coords_parts.append(
-                jnp.einsum("i,jk->jik", rad[radial_idx], grid[:, :3]).reshape(-1, 3)
-            )
-            weight_parts.append(
-                jnp.einsum("i,j->ji", rad_weight[radial_idx], grid[:, 3]).reshape(-1)
-            )
-    return jnp.concatenate(coords_parts, axis=0), jnp.concatenate(weight_parts, axis=0)
+    delta = centers[:, None, :] - centers[None, :, :]
+    squared = jnp.sum(delta * delta, axis=-1)
+    self_pair = jnp.eye(centers.shape[0], dtype=bool)
+    pair_inv = jax.lax.rsqrt(jnp.where(self_pair, 1., jnp.maximum(squared, 1.e-32)))
+    radii = jnp.asarray([0.] + [BRAGG_RADII[z] for z in range(1, max(BRAGG_RADII) + 1)],
+                        dtype=dtype)
+    radius = jnp.maximum(jnp.sqrt(radii[charges]), jnp.finfo(dtype).tiny)
+    ratio = radius[:, None] / radius[None, :]
+    adjust = jnp.clip(0.25 * (ratio.T - ratio), -0.5, 0.5)
+    adjust = jnp.where(self_pair, 0., adjust)
+    return coords, becke_weights(coords, centers, pair_inv, adjust, volume, owners)
 
 
 def build_molecular_grid(
@@ -497,9 +434,7 @@ def build_molecular_grid_from_spec(
     """Build a molecular integration grid from explicit MoleculeSpec."""
 
     level = _validate_grid_level(level)
-    if _spec_has_jax_tracer(spec):
-        return _build_molecular_grid_from_spec_jax(spec, level=level)
-    return _build_molecular_grid_from_spec_numpy(spec, level=level)
+    return _build_molecular_grid_from_spec_jax(spec, level=level)
 
 
 __all__ = [

@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .ao import _evaluate_cartesian_ao_kernel, _as_device_array
+from ._native_ao import _ShellLayout, _shell_layout, evaluate_shell_ao
 from .locality import (
     ao_block_bounds, evaluate_local_ao, select_local_aos, spatial_grid_permutation,
 )
@@ -99,19 +100,22 @@ class AOGrid:
     block_size: int
     adaptive: bool = False
     ao_transform: Any | None = None
+    shell_layout: _ShellLayout | None = None
 
     def tree_flatten(self):
         return ((self.coords, self.weights, self.centers, self.exponents, self.coefficients,
                  self.ao_transform),
-                (self.nprims, self.angulars, self.block_size, self.adaptive))
+                (self.nprims, self.angulars, self.block_size, self.adaptive, self.shell_layout))
 
     @classmethod
     def tree_unflatten(cls, metadata, children):
-        return cls(*children[:-1], *metadata, ao_transform=children[-1])
+        return cls(*children[:-1], *metadata[:-1], ao_transform=children[-1],
+                   shell_layout=metadata[-1])
 
     @classmethod
     def from_basis(cls, basis, coords, weights, *, block_size: int = 4096,
-                   adaptive: bool = False, ao_transform=None):
+                   adaptive: bool = False, ao_transform=None, shell_projection=False):
+        """Use shell projection for a canonical contracted basis and transform."""
         if int(block_size) <= 0:
             raise ValueError("block_size must be positive.")
         coords, weights = _as_device_array(coords), _as_device_array(weights)
@@ -121,11 +125,16 @@ class AOGrid:
             ao_transform = _as_device_array(ao_transform)
             if ao_transform.ndim != 2 or ao_transform.shape[0] != basis.nao:
                 raise ValueError("AO transform must have one row per Cartesian AO.")
+        layout = None
+        if shell_projection and getattr(basis, "shells", ()):
+            layout = _shell_layout(basis, spherical=ao_transform is not None)
+            if ao_transform is not None and ao_transform.shape[1] != layout.nao:
+                raise ValueError("AO transform is incompatible with the contracted spherical basis.")
         return cls(coords, weights, _as_device_array(basis.ao_centers),
                    _as_device_array(basis.ao_exponents_padded),
                    _as_device_array(basis.ao_coefficients_padded),
                    tuple(basis.ao_nprims_tuple), tuple(basis.ao_angulars), int(block_size),
-                   bool(adaptive), ao_transform=ao_transform)
+                   bool(adaptive), ao_transform=ao_transform, shell_layout=layout)
 
     @property
     def nao(self) -> int:
@@ -145,14 +154,19 @@ class AOGrid:
             raise ValueError("AO blocks need size>0 and deriv in (0,1,2).")
         coords = grid_slice(self.coords, start, size)
         weights = grid_slice(self.weights, start, size)
-        values = _evaluate_cartesian_ao_kernel(
-            coords, self.centers, self.exponents, self.coefficients,
-            jnp.asarray(self.nprims, dtype=jnp.int32),
-            jnp.asarray(self.angulars, dtype=jnp.int32).reshape(self.centers.shape[0], 3),
-            deriv=deriv,
-        )
-        if self.ao_transform is not None:
-            values = values @ self.ao_transform
+        if self.shell_layout is not None:
+            starts = jnp.asarray(self.shell_layout.cart_starts, dtype=jnp.int32)
+            values = evaluate_shell_ao(coords, self.centers[starts], self.exponents[starts],
+                                       self.coefficients[starts], self.shell_layout, deriv=deriv)
+        else:
+            values = _evaluate_cartesian_ao_kernel(
+                coords, self.centers, self.exponents, self.coefficients,
+                jnp.asarray(self.nprims, dtype=jnp.int32),
+                jnp.asarray(self.angulars, dtype=jnp.int32).reshape(self.centers.shape[0], 3),
+                deriv=deriv,
+            )
+            if self.ao_transform is not None:
+                values = values @ self.ao_transform
         if deriv == 0:
             return values, None, None, coords, weights
         return values[0], values[:4], values[4] if deriv == 2 else None, coords, weights
