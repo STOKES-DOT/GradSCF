@@ -31,6 +31,7 @@ from ..dft.xc import (
     xc_type,
 )
 from ..dft.xc.evaluate import grid_value_and_grad
+from ..dft.xc._restricted import restricted_kernels
 from .core import (
     _build_density_from_occ,
     _diagonalize_fock,
@@ -354,8 +355,12 @@ def _array_xc_value_and_grad_kernel(
     xc_kind: str,
     density_floor: float,
 ) -> Callable[[Array], tuple[Array, Array]]:
+    restricted = restricted_kernels(xc_spec, xc_kind)
+
     def kernel(variables: Array) -> tuple[Array, Array]:
         rho = jnp.maximum(variables[:, :1], density_floor)
+        if restricted is not None:
+            return restricted[0](jnp.concatenate((rho, variables[:, 1:4]), axis=1))
         blocks = [rho/2, rho/2]
         if xc_kind in {"GGA", "MGGA"}:
             blocks.extend([variables[:, 1:4]/2, variables[:, 1:4]/2])
