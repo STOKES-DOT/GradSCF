@@ -65,3 +65,13 @@ def test_native_becke_weights_cover_all_owners_and_differentiate_moving_points()
     step = 1e-5
     np.testing.assert_allclose(dw, (weights(step) - weights(-step)) / (2 * step),
                                atol=3e-9, rtol=3e-8)
+
+
+def test_molecular_grid_accepts_integer_valued_float_nuclear_charges():
+    spec = parse_molecule_spec("O 0 0 0; H 0 0 1", unit="Bohr")
+    expected = build_molecular_grid_from_spec(spec, level=0)
+    actual = build_molecular_grid_from_spec(
+        replace(spec, charges=jnp.asarray(spec.charges, dtype=jnp.float64)), level=0,
+    )
+    for got, want in zip(actual, expected):
+        np.testing.assert_array_equal(got, want)

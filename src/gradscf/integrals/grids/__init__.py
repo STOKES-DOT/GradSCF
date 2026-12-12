@@ -393,6 +393,7 @@ def _evaluate_molecular_grid(centers, charges, local, radial, starts, bounds, np
     # Expand the compact atomic templates on the selected device.
     dtype = jnp.float64 if jax.config.x64_enabled else jnp.float32
     centers, local, radial = (jnp.asarray(x, dtype=dtype) for x in (centers, local, radial))
+    charges = jnp.asarray(charges, dtype=jnp.int32)
     indices = jnp.arange(npoint, dtype=jnp.int32)
     owners = jnp.searchsorted(bounds[1:], indices, side="right")
     template_index = starts[owners] + indices - bounds[owners]
