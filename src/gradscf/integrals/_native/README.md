@@ -89,7 +89,7 @@ point's owner. Set `GRADSCF_NATIVE_THREADS=4` to let up to four XLA CPU
 workers process disjoint tiles. Each worker reuses tile-local distances
 and products. Both native partitions evaluate every atom pair.
 
-## CUDA direct J/K geometry products
+## CUDA direct J/K
 
 On Linux, supply a local [LibintX 098ffa5 source tree](https://github.com/ValeevGroup/libintx/tree/098ffa5e5df425ae78e4ed1302e3b4ec2735fe45)
 including its headers. This optional target uses the upstream Boys function
@@ -103,17 +103,27 @@ PYTHONPATH=src python -m gradscf.integrals._native.build --cuda --cuda-architect
 PYTHONPATH=src JAX_PLATFORMS=cuda,cpu JAX_ENABLE_X64=1 python -m pytest -q tests/integrals/test_libintx_geometry_gpu.py
 ```
 
-Restart Python after rebuilding. For first and second unscreened Coulomb
-geometry products with s–g shells, JAX selects the CUDA FFI on the GPU.
-The same kernel accepts J, K or both. Spherical inputs are transformed
-on device. Atomic reductions can vary in the last few bits. Screened and
-range-separated products, higher angular momenta, primal J/K and basis
-parameter products retain their existing CPU kernels.
+Restart Python after rebuilding. On a CUDA device this enables direct
+Coulomb and exchange values, density response, and first and second
+geometry products for Cartesian and real spherical s–g shells. The existing
+`plan.get_jk` and SCF interfaces select the kernels. Long-range ERIs,
+basis-parameter products and higher angular momenta retain the CPU path.
+GPU atomic sums can differ in the last few bits.
 
-When only output weights vary, the direct VJP shares each unique quartet
-across up to eight cotangents at a time. Larger batches are tiled. The CPU
-path also supports a shared screening reference. Separate densities or
-geometries never share their derivative integrals across different masks.
+Each unordered AO pair appears once in the schedule. Pairs with the same
+Cartesian powers, primitive counts and contraction counts are grouped.
+Positive cutoffs additionally sort each group by decreasing Schwarz bound.
+Only topology is cached. The live bounds are computed in the requested AO
+representation, before transforming densities to Cartesian components.
+
+A positive `screening_threshold` retains a shell quartet when the product
+of its Schwarz bounds reaches the threshold. With `screen_density`, the
+same local contribution test as libcint also applies. An absent reference
+disables this second test. An explicit zero reference screens every quartet.
+JVPs and VJPs use the primal selection away from its discontinuities.
+A batch of up to eight independent cotangents can reuse each selected
+integral block. Larger batches are tiled. The pair schedule and screening
+tables require quadratic storage. There is no four-index ERI buffer.
 
 ## Parameter VJP threading and reuse
 

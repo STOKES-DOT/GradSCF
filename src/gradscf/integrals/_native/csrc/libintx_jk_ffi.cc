@@ -1,0 +1,99 @@
+// JAX owns every device buffer, including the two shell-pair bound tables.
+#include <cmath>
+#include <exception>
+#include <limits>
+
+#include "libintx_jk.h"
+#include "xla/ffi/api/ffi.h"
+
+namespace ffi = xla::ffi;
+
+namespace {
+using Vector = ffi::BufferR1<ffi::F64>;
+using Matrix = ffi::BufferR2<ffi::S32>;
+using Batch = ffi::BufferR3<ffi::F64>;
+constexpr int64_t max_int = std::numeric_limits<int>::max();
+
+bool valid_basis(Matrix ao, Vector env, int max_l) {
+  const int64_t n=ao.dimensions()[0];
+  return max_l>=0 && max_l<=4 && n>0 && n<=65535 && ao.dimensions()[1]==8 &&
+         env.dimensions()[0]>=20 && env.dimensions()[0]<=max_int;
+}
+
+template<class Fn>
+ffi::Error launch(Fn fn) {
+  try {
+    const auto status=fn();
+    if (status!=cudaSuccess) return ffi::Error::Internal(cudaGetErrorString(status));
+    return ffi::Error::Success();
+  } catch (const std::exception& ex) {
+    return ffi::Error::Internal(ex.what());
+  }
+}
+
+ffi::Error Schwarz(cudaStream_t stream, Matrix ao, Vector env,
+    ffi::BufferR1<ffi::S32> offsets, Matrix indices, ffi::BufferR2<ffi::F64> coefficients,
+    Batch reference, ffi::ResultBufferR3<ffi::F64> output, int32_t max_l) {
+  const int64_t shells=offsets.dimensions()[0]-1;
+  const auto idx=indices.dimensions(), out=output->dimensions(), ref=reference.dimensions();
+  if (!valid_basis(ao,env,max_l) || shells<1 || shells>ao.dimensions()[0] ||
+      idx[0]<shells || idx[0]>ao.dimensions()[0] || idx[1]<1 || idx[1]>15 ||
+      coefficients.dimensions()[0]!=idx[0] || coefficients.dimensions()[1]!=idx[1] ||
+      ref[0]>max_int || ref[1]!=idx[0] || ref[2]!=idx[0] ||
+      out[0]!=shells || out[1]!=shells || out[2]!=2)
+    return ffi::Error::InvalidArgument("Invalid CUDA Schwarz table shape");
+  return launch([&] {
+    return gradscf::libintx_ffi::LaunchSchwarz(stream,ao.typed_data(),env.typed_data(),
+        offsets.typed_data(),indices.typed_data(),coefficients.typed_data(),reference.typed_data(),
+        ao.dimensions()[0],env.dimensions()[0],shells,idx[0],idx[1],ref[0],max_l,output->typed_data());
+  });
+}
+
+ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
+    Batch density, Batch bounds, Vector tangent, ffi::Buffer<ffi::F64> vector,
+    ffi::ResultBuffer<ffi::F64> output, int32_t with_j, int32_t with_k,
+    int32_t transpose, int32_t max_l, double cutoff) {
+  if ((with_j!=0 && with_j!=1) || (with_k!=0 && with_k!=1) ||
+      !(with_j || with_k) || (transpose!=0 && transpose!=1) || !std::isfinite(cutoff) || cutoff<0.)
+    return ffi::Error::InvalidArgument("Invalid CUDA J/K flags or cutoff");
+  const int64_t n=ao.dimensions()[0], nb=density.dimensions()[0], ne=env.dimensions()[0];
+  const auto b=bounds.dimensions(), v=vector.dimensions(), out=output->dimensions();
+  if (!valid_basis(ao,env,max_l) || nb<1 || nb>max_int ||
+      density.dimensions()[1]!=n || density.dimensions()[2]!=n ||
+      pairs.dimensions()[0]!=n*(n+1)/2 || pairs.dimensions()[1]!=2 ||
+      (cutoff>0.)!=(b[0]>0) || b[0]>n || b[0]!=b[1] || b[2]!=2 ||
+      (tangent.element_count()!=0 && tangent.element_count()!=env.element_count()))
+    return ffi::Error::InvalidArgument("Invalid CUDA J/K operands");
+  const int nops=with_j+with_k;
+  if (transpose) {
+    if (v.size()!=5 || v[0]<1 || v[0]>8 || v[1]!=nops || v[2]!=nb || v[3]!=n || v[4]!=n ||
+        out.size()!=2 || out[0]!=v[0] || out[1]!=ne)
+      return ffi::Error::InvalidArgument("Invalid CUDA J/K VJP shape");
+  } else if (v.size()!=1 || (v[0]!=ne && (v[0]!=0 || tangent.element_count())) ||
+             out.size()!=4 || out[0]!=nops || out[1]!=nb || out[2]!=n || out[3]!=n) {
+    return ffi::Error::InvalidArgument("Invalid CUDA J/K value or JVP shape");
+  }
+  return launch([&] {
+    return gradscf::libintx_ffi::LaunchJK(stream,ao.typed_data(),pairs.typed_data(),env.typed_data(),
+        density.typed_data(),cutoff>0. ? bounds.typed_data():nullptr,b[0],cutoff,
+        tangent.element_count() ? tangent.typed_data():nullptr,
+        vector.element_count() ? vector.typed_data():nullptr,transpose,n,ne,nb,
+        transpose ? v[0]:1,max_l,with_j,with_k,output->typed_data());
+  });
+}
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXSchwarzCUDA(XLA_FFI_CallFrame*);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXSchwarzCUDA, Schwarz,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+      .Arg<Matrix>().Arg<Vector>().Arg<ffi::BufferR1<ffi::S32>>()
+      .Arg<Matrix>().Arg<ffi::BufferR2<ffi::F64>>().Arg<Batch>()
+      .Ret<Batch>().Attr<int32_t>("max_l"));
+
+extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXJKCUDA(XLA_FFI_CallFrame*);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXJKCUDA, JK,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+      .Arg<Matrix>().Arg<Matrix>().Arg<Vector>().Arg<Batch>().Arg<Batch>()
+      .Arg<Vector>().Arg<ffi::Buffer<ffi::F64>>().Ret<ffi::Buffer<ffi::F64>>()
+      .Attr<int32_t>("with_j").Attr<int32_t>("with_k").Attr<int32_t>("transpose")
+      .Attr<int32_t>("max_l").Attr<double>("cutoff"));

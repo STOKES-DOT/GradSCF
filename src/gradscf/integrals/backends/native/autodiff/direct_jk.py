@@ -12,7 +12,7 @@ from jax.extend import core
 from jax.interpreters import ad, batching
 
 from ...._native import register_integrals
-from .libintx_geometry import cuda_geometry_rule
+from .libintx_jk import cuda_jk_rule
 from .common import batch_product, register_cpu_product, register_target_batch
 
 
@@ -27,7 +27,7 @@ def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, 
     basis = np.asarray(basis_key, dtype=np.int32)
     nops = int(with_j) + int(with_k)
     products, adjoints = {}, {}
-    cuda_rule = cuda_geometry_rule(atoms, basis, cart, cutoff, with_j, with_k)
+    cuda_rule = cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k)
 
     for order in (1, 2):
         push = core.Primitive(f"gradscf_direct_jk_geometry_order{order}_jvp")

@@ -1,4 +1,4 @@
-"""CUDA geometry products against independent CPU libcint ERIs, FP64 and bohr."""
+"""CUDA J/K values and geometry derivatives against CPU libcint, FP64 and bohr."""
 from dataclasses import replace
 
 import jax
@@ -10,7 +10,8 @@ from gradscf import integrals
 from gradscf.integrals._native import register_integrals
 
 
-_TARGET = "gradscf_libintx_jk_geometry_cuda_v1"
+_TARGET = "gradscf_libintx_jk_cuda_v2"
+_SCHWARZ = "gradscf_libintx_schwarz_cuda_v1"
 
 
 @pytest.fixture(scope="module")
@@ -24,13 +25,13 @@ def devices():
         raise
     if not gpus or "rocm" in gpus[0].client.platform_version.lower():
         pytest.skip("No CUDA device visible to JAX")
-    if not hasattr(register_integrals(), "GradSCFLibintXJKGeometryCUDA"):
+    if not hasattr(register_integrals(), "GradSCFLibintXJKCUDA"):
         pytest.skip("Native library was built without LibintX geometry")
     assert jax.config.x64_enabled
     return jax.devices("cpu")[0], gpus[0]
 
 
-def _inputs(cart):
+def _inputs(cart, *, screened=False):
     # Two distinct g centers require Boys orders 17 and 18 for geometry AD.
     # Include multiple contractions and unequal primitive counts on the s shell.
     top, params = integrals.prepare_basis(
@@ -53,19 +54,27 @@ def _inputs(cart):
     density[1, ga, gb] = rng.normal(scale=.15, size=(ng, ng))
     weights[-1] = 0.
     weights[-1, :, 1, ga, gb] = rng.normal(scale=.2, size=(2, ng, ng))
-    return integrals.make_plan(top), (params, jnp.asarray(density), direction, jnp.asarray(weights))
+    screen = None
+    if screened:
+        # A single non-symmetric shell pair. Retention of the gggg term
+        # requires the full L1 sum, not the largest single matrix element.
+        screen = jnp.zeros_like(density).at[1, -1, start:start+2].set(jnp.array([.06, -.07]))
+    return integrals.make_plan(top), (params, jnp.asarray(density), direction, jnp.asarray(weights), screen)
 
 
-def _functions(plan, with_j, with_k, *, dense):
+def _functions(plan, with_j, with_k, *, dense, cutoff=0., screen=None):
     def action(params, density, coords):
         moving = replace(params, nuclear_coords=coords, centers=coords[jnp.array([0, 0, 0, 0, 1, 1])])
         if not dense:
             return jnp.stack(plan.get_jk(moving, density, with_j=with_j, with_k=with_k,
-                                         screening_threshold=0., workers=2))
+                                         screening_threshold=cutoff, screen_density=screen, workers=2))
         eri = plan.evaluate("eri", moving)
         zero = jnp.zeros_like(density)
         return jnp.stack((jnp.einsum("pqrs,brs->bpq", eri, density) if with_j else zero,
                           jnp.einsum("prqs,brs->bpq", eri, density) if with_k else zero))
+
+    def value(params, density):
+        return action(params, density, params.nuclear_coords)
 
     def product(params, density, coords, fixed):
         if fixed is None:
@@ -80,53 +89,137 @@ def _functions(plan, with_j, with_k, *, dense):
         _, pull = jax.vjp(lambda r: product(params, density, r, fixed), params.nuclear_coords)
         return jax.vmap(pull)(weights)[0]
 
-    return jax.jit(jvp), jax.jit(vjp)
+    return jax.jit(value), jax.jit(jvp), jax.jit(vjp)
 
 
 @pytest.mark.parametrize("cart", [True, False], ids=["cartesian", "spherical"])
-@pytest.mark.parametrize("with_j,with_k,order", [
-    (True, False, 1), (False, True, 1), (True, True, 1), (True, True, 2)
-], ids=["J", "K", "JK", "JK-order2"])
-def test_libintx_jk_geometry_jvp_and_target_vjp(devices, cart, with_j, with_k, order):
+@pytest.mark.parametrize("with_j,with_k,order,mask", [
+    (True, False, 1, None), (False, True, 1, None),
+    (True, True, 1, None), (True, True, 2, None),
+    (True, True, 1, "basis"), (True, True, 1, "density"), (True, True, 2, "density"),
+], ids=["J", "K", "JK", "JK-order2", "Schwarz", "fixed", "fixed-order2"])
+def test_libintx_jk_geometry_jvp_and_target_vjp(devices, cart, with_j, with_k, order, mask):
     cpu, gpu = devices
     with jax.default_device(cpu):
-        plan, inputs = _inputs(cart)
-        p, d, u, w = inputs
-        # Compare first derivatives with full CPU ERIs. For second derivatives
-        # contract CPU libcint directly and check by differencing first products.
+        plan, inputs = _inputs(cart, screened=mask == "density")
+        p, d, u, w, screen = inputs
+        # Both cutoffs drop some quartets but retain (g_A g_B | g_A g_B).
+        cutoff = (.2 if cart else .05) if mask else 0.
         fixed = jnp.asarray([[.09, .11, -.04], [.01, -.12, .13]]) if order == 2 else None
-        jvp, vjp = _functions(plan, with_j, with_k, dense=(order == 1))
-        expected = jvp(p, d, u, fixed), vjp(p, d, w, fixed)
+        value, jvp, vjp = _functions(plan, with_j, with_k, dense=(not mask and order == 1),
+                                     cutoff=cutoff, screen=screen)
+        expected = value(p, d), jvp(p, d, u, fixed), vjp(p, d, w, fixed)
         assert all(a.devices() == {cpu} for a in expected)
         expected = tuple(map(np.asarray, expected))
-        assert np.linalg.norm(expected[1][-1]) > 1e-7
+        assert np.linalg.norm(expected[2][-1]) > 1e-7  # isolated gggg term
+        if mask:
+            looser = plan.get_jk(p, d, screening_threshold=cutoff if screen is not None else 0.)
+            assert np.linalg.norm(expected[0] - np.stack(looser)) > 1e-6
         if order == 2:
             h = 1.e-4
             plus = replace(p, nuclear_coords=p.nuclear_coords + h*fixed)
             minus = replace(p, nuclear_coords=p.nuclear_coords - h*fixed)
-            for fn, vec, ref in zip((jvp, vjp), (u, w), expected):
+            for fn, vec, ref in zip((jvp, vjp), (u, w), expected[1:]):
                 fd = (fn(plus, d, vec) - fn(minus, d, vec)) / (2*h)
                 np.testing.assert_allclose(fd, ref, atol=2e-8, rtol=2e-7)
 
     with jax.default_device(gpu):
-        p, d, u, w, fixed = jax.device_put((*inputs, fixed), gpu)
-        jvp, vjp = _functions(plan, with_j, with_k, dense=False)
+        p, d, u, w, screen, fixed = jax.device_put((*inputs, fixed), gpu)
+        value, jvp, vjp = _functions(plan, with_j, with_k, dense=False, cutoff=cutoff, screen=screen)
         observed = []
-        for fn, vec in ((jvp, u), (vjp, w)):
-            lowered = fn.lower(p, d, vec, fixed)
-            # The trailing operands are the fixed geometry direction (empty
-            # for first order) and the JVP direction or stacked cotangents.
-            calls = [line for line in lowered.as_text().splitlines() if _TARGET in line]
-            tangent = f"tensor<{plan.env_size if order == 2 else 0}xf64>"
-            payload = f"tensor<{plan.env_size}xf64>" if fn is jvp else f"tensor<{len(w)}x"
-            assert any(f"{tangent}, {payload}" in line for line in calls), calls
-            value = lowered.compile()(p, d, vec, fixed)
-            assert value.devices() == {gpu} and value.dtype == jnp.float64
-            observed.append(np.asarray(value))
+        for fn, extra, payload in ((value, (), "0xf64>"),
+                                   (jvp, (u, fixed), f"{plan.env_size}xf64>"),
+                                   (vjp, (w, fixed), f"{len(w)}x")):
+            lowered = fn.lower(p, d, *extra)
+            # The final operands identify the derivative order and target count.
+            hlo = lowered.as_text()
+            calls = [line for line in hlo.splitlines() if _TARGET in line]
+            tangent = plan.env_size if fn is not value and order == 2 else 0
+            assert any(f"tensor<{tangent}xf64>, tensor<{payload}" in line for line in calls), calls
+            if cutoff:
+                assert _SCHWARZ in hlo
+            result = lowered.compile()(p, d, *extra)
+            assert result.devices() == {gpu} and result.dtype == jnp.float64
+            observed.append(np.asarray(result))
 
     for actual, reference in zip(observed, expected):
         assert np.isfinite(actual).all()
         np.testing.assert_allclose(actual, reference, atol=3e-9, rtol=3e-9)
-    np.testing.assert_allclose(np.einsum("tobij,obij->t", np.asarray(w), observed[0]),
-                               np.einsum("tac,ac->t", observed[1], np.asarray(u)),
+    np.testing.assert_allclose(np.einsum("tobij,obij->t", np.asarray(w), observed[1]),
+                               np.einsum("tac,ac->t", observed[2], np.asarray(u)),
                                atol=3e-9, rtol=3e-9)
+
+
+@pytest.mark.parametrize("with_j,with_k,omega", [(True, False, 0.), (False, True, 0.),
+                                                  (True, True, 0.), (True, True, .3)])
+def test_complex_reference_is_independent_of_live_density(devices, with_j, with_k, omega):
+    from test_direct_density_screen import CUTOFF, oracle, system
+
+    def bundle(action, d, s):
+        value, tangent = jax.jvp(action, (d, s), (jnp.cos(d), jnp.ones_like(s)))
+        _, pull = jax.vjp(action, d, s)
+        return value, tangent, pull((jnp.sin(d), jnp.cos(d)))
+
+    cpu, gpu = devices
+    with jax.default_device(cpu):
+        case = system.__wrapped__()
+        # Require a partial mask derived from the unsplit complex reference.
+        masked = oracle(case, case.screen, omega, with_j=with_j, with_k=with_k)
+        expected = jax.tree.map(np.asarray, bundle(lambda d, _: masked(d), case.density, case.screen))
+
+    with jax.default_device(gpu):
+        p, d, s = jax.device_put((case.parameters, case.density, case.screen), gpu)
+
+        def action(dm, ref):
+            return case.plan.get_jk(p, dm, with_j=with_j, with_k=with_k, omega=omega,
+                                    screening_threshold=CUTOFF, screen_density=ref, workers=2)
+
+        program = jax.jit(lambda dm, ref: bundle(action, dm, ref)).lower(d, s)
+        if not omega:
+            assert _TARGET in program.as_text() and _SCHWARZ in program.as_text()
+        execute = program.compile()
+        actual = execute(d, s)
+        for got, want in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+            assert got.devices() == {gpu}
+            np.testing.assert_allclose(got, want, atol=3e-9, rtol=3e-9)
+        for zero in jax.tree.leaves(execute(d, jnp.zeros_like(s))):
+            np.testing.assert_array_equal(zero, 0.)
+
+
+def test_zero_screen_cannot_hide_invalid_exponents(devices):
+    from gradscf.integrals.backends.native.jk import direct_jk
+
+    cpu, gpu = devices
+    with jax.default_device(cpu):
+        plan, (p, dm, *_) = _inputs(cart=True)
+        atoms, basis, env = plan.pack(p)
+    with jax.default_device(gpu):
+        env, dm = jax.device_put((env, dm), gpu)
+        bad = env.at[int(basis[0, 5])].set(0.)
+
+        def evaluate(x):
+            return direct_jk(atoms, basis, x, dm, cart=True, cutoff=.05, workers=1,
+                             screen_density=jnp.zeros_like(dm))
+
+        with pytest.raises((ValueError, RuntimeError), match="exponents must be positive"):
+            jax.block_until_ready(jax.jit(evaluate)(bad))
+
+
+@pytest.mark.parametrize("cart", [False, True])
+def test_grouped_pairs_and_physical_projection(cart):
+    from gradscf.integrals.backends.native.autodiff.libintx_jk import _schedule
+
+    plan, _ = _inputs(cart)
+    meta, (pairs, groups), transform, offsets, projection, _ = _schedule(
+        tuple(map(tuple, plan.atm)), tuple(map(tuple, plan.bas)), cart)
+    hi, lo = np.sort(pairs, axis=1).T[::-1]
+    np.testing.assert_array_equal(np.sort(hi*(hi+1)//2 + lo), np.arange(len(meta)*(len(meta)+1)//2))
+    assert np.all(groups[1:] >= groups[:-1])
+    assert offsets[-1] == plan.topology.nao
+
+    # The same coefficients must screen the physical orbitals and contract J/K.
+    indices, coefficients = projection
+    rows, cols = np.nonzero(indices >= 0)
+    dense = np.zeros((len(meta), offsets[-1]))
+    dense[indices[rows, cols], rows] = coefficients[rows, cols]
+    np.testing.assert_array_equal(dense, np.eye(len(meta)) if cart else transform)

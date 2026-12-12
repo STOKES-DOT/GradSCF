@@ -13,20 +13,25 @@ def cartesian_to_spherical(topology):
     xx, xy, xz, yy, yz, zz and real spherical d order is xy, yz, z2, xz, x2-y2.
     The AO density embeds as D_cart = T @ D_sph @ T.T.
     """
-    if any(l > 4 for l in topology.angular_momenta):
+    return jnp.asarray(_spherical_transform(topology.angular_momenta, topology.contraction_counts))
+
+
+def _spherical_transform(angular_momenta, contraction_counts):
+    """Host transform for JAX constants and sparse shell projections."""
+    if any(l > 4 for l in angular_momenta):
         raise NotImplementedError('The angular transform supports s through g shells (l<=4)')
-    ncart = sum((l+1)*(l+2)//2*c for l,c in zip(topology.angular_momenta, topology.contraction_counts))
-    nsph = sum((2*l+1)*c for l,c in zip(topology.angular_momenta, topology.contraction_counts))
+    ncart = sum((l+1)*(l+2)//2*c for l,c in zip(angular_momenta, contraction_counts))
+    nsph = sum((2*l+1)*c for l,c in zip(angular_momenta, contraction_counts))
     result = np.zeros((ncart, nsph))
     blocks = _spherical_shell_blocks()
     row = column = 0
-    for l,count in zip(topology.angular_momenta, topology.contraction_counts):
+    for l,count in zip(angular_momenta, contraction_counts):
         block = blocks[l]
         for _ in range(count):
             result[row:row+block.shape[0], column:column+block.shape[1]] = block
             row += block.shape[0]
             column += block.shape[1]
-    return jnp.asarray(result)
+    return result
 
 
 def _spherical_shell_blocks():

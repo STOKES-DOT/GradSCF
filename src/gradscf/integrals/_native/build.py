@@ -64,7 +64,7 @@ def main():
     parser.add_argument("--cuda-architectures",
                         help="CMake CUDA architectures, e.g. 120 or '70;120'.")
     parser.add_argument("--libintx-source", type=Path,
-                        help="Enable CUDA J/K geometry products using a local LibintX 098ffa5 tree.")
+                        help="Enable CUDA direct J/K and derivatives with a local LibintX 098ffa5 tree.")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")

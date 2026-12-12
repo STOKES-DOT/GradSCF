@@ -3,7 +3,7 @@ project(gradscf_native LANGUAGES C CXX)
 option(GRADSCF_LIBCINT_DIAGNOSTICS "Enable private libcint call counters" OFF)
 option(GRADSCF_CUDA "Build the CUDA molecular grid evaluators" OFF)
 
-set(GRADSCF_LIBINTX_SOURCE "" CACHE PATH "LibintX source tree for optional CUDA J/K geometry products")
+set(GRADSCF_LIBINTX_SOURCE "" CACHE PATH "LibintX source tree for optional CUDA direct J/K and derivatives")
 if(GRADSCF_LIBINTX_SOURCE AND NOT GRADSCF_CUDA)
   message(FATAL_ERROR "GRADSCF_LIBINTX_SOURCE requires GRADSCF_CUDA=ON")
 endif()
@@ -80,18 +80,18 @@ if(GRADSCF_LIBINTX_SOURCE)
   check_libintx_file(interpolate/chebyshev.h b7f3a5fd0f65937eb78dc6c642e94022d840672db452a56cca94045dbb3fb3b0)
 
   find_package(CUDAToolkit REQUIRED)
-  add_library(gradscf_libintx_geometry OBJECT
+  add_library(gradscf_libintx_jk OBJECT
     "${GRADSCF_LIBINTX_SOURCE}/src/libintx/boys/boys.cc"
     "${GRADSCF_LIBINTX_SOURCE}/src/libintx/cuda/boys.cc"
-    csrc/libintx_geometry.cu csrc/libintx_geometry_ffi.cc)
-  set_target_properties(gradscf_libintx_geometry PROPERTIES CUDA_STANDARD 20)
-  target_include_directories(gradscf_libintx_geometry PRIVATE
+    csrc/libintx_jk.cu csrc/libintx_jk_ffi.cc)
+  set_target_properties(gradscf_libintx_jk PROPERTIES CUDA_STANDARD 20)
+  target_include_directories(gradscf_libintx_jk PRIVATE
     "${JAX_INCLUDE_DIR}" "${GRADSCF_LIBINTX_SOURCE}/src"
     "${GRADSCF_LIBINTX_SOURCE}/include" "${GRADSCF_LIBINTX_SOURCE}/include/eigen3")
-  target_compile_options(gradscf_libintx_geometry PRIVATE
+  target_compile_options(gradscf_libintx_jk PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  target_link_libraries(gradscf_libintx_geometry PRIVATE CUDA::cudart)
-  target_link_libraries(gradscf_integrals PRIVATE gradscf_libintx_geometry CUDA::cudart)
+  target_link_libraries(gradscf_libintx_jk PRIVATE CUDA::cudart)
+  target_link_libraries(gradscf_integrals PRIVATE gradscf_libintx_jk CUDA::cudart)
 endif()
 
 if(GRADSCF_LIBCINT_DIAGNOSTICS)

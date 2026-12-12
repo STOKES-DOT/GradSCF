@@ -142,8 +142,10 @@ s1_hv = td.total_hessian_vector([1.], direction)  # direction has shape (natoms,
 across groups of output gradients. Set `batch_size=1` to minimize memory.
 For an existing JAX pullback, `jax.vmap(pull)(cotangents)` uses the same
 fusion when the basis, density and screening reference are shared.
-[Optional CUDA geometry products](src/gradscf/integrals/_native/README.md#cuda-direct-jk-geometry-products)
-support Cartesian and real spherical AOs through g.
+[Optional CUDA direct J/K](src/gradscf/integrals/_native/README.md#cuda-direct-jk)
+supports screened values and first and second geometry products in Cartesian
+and real spherical AOs through g. The dense orbital factor in this particular
+geometry helper still requires a zero screening threshold.
 
 For an isolated molecule with a co-moving basis and grid, pass
 `use_translation=True` to `total_hessians` to reconstruct the final atom's

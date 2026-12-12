@@ -240,8 +240,8 @@ class NativeDirectBasis:
 
         evaluate.defjvp(jvp, symbolic_zeros=True)
         eri = evaluate(self.parameters)
-        # If a prepared CPU action is later moved to CUDA, retain the bounded
-        # CPU shell callback instead of the generic packed GPU row gather.
+        # A prepared CPU action on another device uses the direct engine
+        # there, avoiding a transfer of the packed four-index cache.
         return lambda density: jax.lax.platform_dependent(
             density, cpu=lambda d: packed_jk(eri, d, with_j=with_j, with_k=with_k),
             default=lambda d: bound.get_jk(d, screening_threshold=screening_threshold,
@@ -391,9 +391,10 @@ def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k
             private_output_bytes=np.int64(private_output_bytes),
         )
 
-    # Keep the shell engine on CPU when response arrays live on CUDA. Only
-    # bounded density/J/K batches cross devices, never an AO ERI tensor.
-    register_cpu_product(primitive, apply, lambda env, d, *s: (nops, *d.shape))
+    from .autodiff.libintx_jk import cuda_jk_rule
+    cuda_rule = cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k)
+    register_cpu_product(primitive, apply, lambda env, d, *s: (nops, *d.shape),
+                         cuda_rule=partial(cuda_rule, False))
 
     def jvp(primals, tangents):
         env, d, *reference = primals
