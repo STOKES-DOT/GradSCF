@@ -24,12 +24,27 @@ def register_eager_dispatch(primitive):
     primitive.def_impl(dispatch)
 
 
-def register_cpu_product(primitive, call, shape):
+def register_cpu_product(primitive, call, shape, *, skip_zero_direction=False):
     """Lower a bounded CPU shell product on CPU or through a CUDA host call."""
     # Eager calls must also dispatch through the platform-specific lowering.
     register_eager_dispatch(primitive)
     primitive.def_abstract_eval(lambda *args: jax.core.ShapedArray(shape(*args), jnp.float64))
-    mlir.register_lowering(primitive, mlir.lower_fun(call, multiple_results=False), platform="cpu")
+    def lowering(implementation):
+        # A nested implicit solve can supply a materialized zero direction.
+        # Branch only in the lowering: AD must still see a linear primitive
+        # with its full transpose, even at a zero-valued live direction.
+        if skip_zero_direction:
+            def evaluate(*args):
+                return jax.lax.cond(
+                    jnp.any(args[-1] != 0),
+                    lambda: implementation(*args),
+                    lambda: jnp.zeros(shape(*args), dtype=jnp.float64),
+                )
+        else:
+            evaluate = implementation
+        return mlir.lower_fun(evaluate, multiple_results=False)
+
+    mlir.register_lowering(primitive, lowering(call), platform="cpu")
     host_call = jax.jit(call)
 
     def callback(*args):
@@ -40,4 +55,4 @@ def register_cpu_product(primitive, call, shape):
         return jax.pure_callback(callback, jax.ShapeDtypeStruct(shape(*args), jnp.float64),
                                  *args, vmap_method="sequential")
 
-    mlir.register_lowering(primitive, mlir.lower_fun(cuda, multiple_results=False), platform="cuda")
+    mlir.register_lowering(primitive, lowering(cuda), platform="cuda")

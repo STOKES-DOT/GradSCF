@@ -265,7 +265,8 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
                             workers=np.int32(workers))
 
         register_cpu_product(push, partial(call, False, kind, size),
-                             lambda env, c, a, r, density, reference, vector: (nops, *density.shape))
+                             lambda env, c, a, r, density, reference, vector: (nops, *density.shape),
+                             skip_zero_direction=True)
         register_cpu_product(pull, partial(call, True, kind, size),
                              lambda *args, size=size: (size,))
         for primitive in (push, pull):
