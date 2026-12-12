@@ -115,6 +115,8 @@ def register_integrals():
     # default operator; an explicit reference requires a rebuild at its call.
     if hasattr(handle, "GradSCFDirectJKScreened"):
         targets["gradscf_direct_jk_screened_cpu_v1"] = "GradSCFDirectJKScreened"
+    if hasattr(handle, "GradSCFDirectJKGeometryJVPParallel"):
+        targets["gradscf_direct_jk_geometry_jvp_cpu_v2"] = "GradSCFDirectJKGeometryJVPParallel"
     for suffix in ("JVP", "VJP"):
         symbol = f"GradSCFDirectJKGeometryScreened{suffix}"
         if hasattr(handle, symbol):

@@ -234,3 +234,52 @@ def test_zero_density_retains_nonzero_geometry_density_mixed_response(problem, m
         fd = jax.tree.map(lambda a, b, c, d: (a-b-c+d)/(4*step**2), pp, pm, mp, mm)
         for result, reference in zip(observed, fd):
             np.testing.assert_allclose(result, reference, atol=2e-7, rtol=3e-7)
+
+
+@pytest.mark.parametrize("cutoff", [0., 1e-12])
+def test_parallel_geometry_products_respect_output_quota_and_repeat(cutoff):
+    """Real work at both orders, including repeated p/d shells and asymmetric D."""
+    top, parameters = integrals.prepare_basis(
+        "He 0 0 0; He .25 -.2 1.4",
+        {"He": [[1, [1.3, .7, .2], [.45, 0., .6]], [2, [.9, .6], [.25, .4]]]},
+        unit="Bohr", cart=False)
+    plan = integrals.make_plan(top)
+    rng = np.random.default_rng(9127)
+    r = parameters.centers
+    u, v = jnp.asarray(rng.normal(size=(2, *r.shape))) * .1
+    d = jnp.asarray(rng.normal(size=(3, top.nao, top.nao)))
+    cotangent = jnp.asarray(rng.normal(size=(2, *d.shape)))
+
+    def dense(x):
+        eri = plan.evaluate("eri", replace(parameters, centers=x))
+        return jnp.stack((jnp.einsum("pqrs,brs->bpq", eri, d),
+                          jnp.einsum("prqs,brs->bpq", eri, d)))
+
+    def products(action, x):
+        first = lambda q: jax.jvp(action, (q,), (u,))[1]
+        gradient = jax.grad(lambda q: jnp.vdot(action(q), cotangent))
+        return jax.jvp(first, (x,), (v,)), jax.jvp(gradient, (x,), (v,))
+
+    expected = jax.jit(lambda x: products(dense, x))(r)
+    serial = None
+    # Each worker needs one stack of J and K matrices. Just below the two
+    # worker limit the parallel ABI must execute the same serial summation.
+    for quota in (0, 2*cotangent.nbytes-1, 2*cotangent.nbytes, 4*cotangent.nbytes):
+        def apply(x):
+            provider = NativeDirectBasis(plan, replace(parameters, centers=x), quota)
+            return jnp.stack(provider.get_jk(d, workers=4, screening_threshold=cutoff))
+
+        lowered = jax.jit(lambda x: products(apply, x)).lower(r)
+        if jax.default_backend() == "cpu":
+            assert ("gradscf_direct_jk_geometry_jvp_cpu_v2" in lowered.as_text()) == bool(quota)
+        run = lowered.compile()
+        result = run(r)
+        repeated = run(r)
+        for actual, replay, reference in zip(jax.tree.leaves(result), jax.tree.leaves(repeated),
+                                             jax.tree.leaves(expected)):
+            np.testing.assert_allclose(actual, reference, atol=3e-10, rtol=3e-10)
+            np.testing.assert_array_equal(actual, replay)
+        if quota == 0:
+            serial = result[0]
+        elif quota < 2*cotangent.nbytes:
+            np.testing.assert_array_equal(result[0], serial)

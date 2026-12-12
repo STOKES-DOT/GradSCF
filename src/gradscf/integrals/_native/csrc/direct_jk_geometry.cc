@@ -67,40 +67,92 @@ static void DirectJKGeometryCompute(ffi::BufferR2<ffi::S32> atoms,
     const double* dm=density.typed_data();
     const double* u=direction.typed_data();
     const double* input=vector.typed_data();
-    auto consume=[&](size_t index,int coordinate,double value) {
-      const int d=int(index%n);index/=n;
-      const int c=int(index%n);index/=n;
-      const int b=int(index%n),a=int(index/n);
-      double sum=0.;
-      for (int batch=0;batch<nb;++batch) {
-        const double* density_matrix=dm+size_t(batch)*nn;
-        if constexpr (transpose) {
-          if (with_j) sum+=input[size_t(batch)*nn+size_t(a)*n+b]*density_matrix[size_t(c)*n+d];
-          if (with_k) sum+=input[size_t(with_j*nb+batch)*nn+size_t(a)*n+c]*density_matrix[size_t(b)*n+d];
-        } else {
-          if (with_j) output[size_t(batch)*nn+size_t(a)*n+b]+=value*density_matrix[size_t(c)*n+d];
-          if (with_k) output[size_t(with_j*nb+batch)*nn+size_t(a)*n+c]+=value*density_matrix[size_t(b)*n+d];
-        }
+    // A JVP contracts derivative legs and Cartesian components into one
+    // scalar per canonical AO quartet, then emits J/K once. A VJP uses the
+    // transpose order: collect the density/cotangent product of all distinct
+    // images once and reuse it across every derivative block.
+    std::vector<double> block,cache,weights;
+    for_each_eri_geometry_orbit(t,nullptr,[&](const ERIGeometryOrbit& orbit) {
+      const size_t size=orbit.size;
+      if (size>size_t(std::numeric_limits<int>::max())/(order==1 ? 3:9))
+        throw std::invalid_argument("Derivative shell workspace exceeds int32 indexing");
+      weights.assign(size,0.);
+      auto each_ao=[&](auto consume) {
+        size_t pos=0;
+        for (int s=0;s<orbit.dims[3];++s) for (int r=0;r<orbit.dims[2];++r)
+          for (int q=0;q<orbit.dims[1];++q) for (int p=0;p<orbit.dims[0];++p)
+            consume(pos++,std::array<int,4>{p,q,r,s});
+      };
+      auto contract=[&] {
+        each_ao([&](size_t pos,const auto& ao) {
+          std::array<int,4> g;
+          for (int k=0;k<4;++k) g[k]=orbit.starts[k]+ao[k];
+          for (const auto& perm:orbit.emissions) {
+            const size_t a=g[perm[0]],b=g[perm[1]],c=g[perm[2]],d=g[perm[3]];
+            for (int batch=0;batch<nb;++batch) {
+              const size_t j=size_t(batch)*nn;
+              const size_t k=size_t(with_j*nb+batch)*nn;
+              if constexpr (transpose) {
+                if (with_j) weights[pos]+=input[j+a*n+b]*dm[j+c*n+d];
+                if (with_k) weights[pos]+=input[k+a*n+c]*dm[j+b*n+d];
+              } else {
+                if (with_j) output[j+a*n+b]+=weights[pos]*dm[j+c*n+d];
+                if (with_k) output[k+a*n+c]+=weights[pos]*dm[j+b*n+d];
+              }
+            }
+          }
+        });
+      };
+      if constexpr (transpose) contract();
+
+      // Apply one block's component weights or their transpose. The canonical
+      // shell order can differ from libcint's order for each differentiated leg.
+      auto apply=[&](const auto& mode,auto& components) {
+        each_ao([&](size_t pos,const auto& ao) {
+          const size_t local=orbit.kernel_index(ao,mode);
+          for (size_t k=0;k<components.size();++k) {
+            const double v=block[k*size+local];
+            if constexpr (transpose) components[k]+=v*weights[pos];
+            else weights[pos]+=v*components[k];
+          }
+        });
+      };
+      if (order==1) {
+        eri_geometry_modes(orbit,eri_geometry_legs,[&](int* shells) {
+          t.shell(cart ? int2e_ip1_cart:int2e_ip1_sph,shells,3*size,block,cache);
+        },[&](const auto& mode) {
+          const int a=t.coord_ptr(orbit.shells[mode[0]]);
+          std::array<double,3> components{};
+          if constexpr (!transpose)
+            for (int x=0;x<3;++x) components[x]=-u[a+x];
+          apply(mode,components);
+          if constexpr (transpose)
+            for (int x=0;x<3;++x) output[a+x]-=components[x];
+        });
+      } else {
+        eri_geometry_hessian_modes(orbit,cart,[&](Intor kernel,int* shells) {
+          t.shell(kernel,shells,9*size,block,cache);
+        },[&](int kind,const auto& mode) {
+          const int a=t.coord_ptr(orbit.shells[mode[0]]);
+          const int b=t.coord_ptr(orbit.shells[mode[kind]]);
+          std::array<double,9> components{};
+          // Distinct leg pairs contribute both ordered coordinate slots,
+          // including when the differentiated legs share the same atom.
+          if constexpr (!transpose) {
+            for (int x=0;x<3;++x) for (int y=0;y<3;++y)
+              components[3*x+y]=u[a+x]*input[b+y]+(kind ? u[b+y]*input[a+x]:0.);
+          }
+          apply(mode,components);
+          if constexpr (transpose) {
+            for (int x=0;x<3;++x) for (int y=0;y<3;++y) {
+              output[a+x]+=components[3*x+y]*u[b+y];
+              if (kind) output[b+y]+=components[3*x+y]*u[a+x];
+            }
+          }
+        });
       }
-      if constexpr (transpose) output[coordinate]+=value*sum;
-    };
-    if (order==1) {
-      auto add=[&](size_t index,int coordinate,double value) {
-        consume(index,coordinate,transpose ? value:value*u[coordinate]);
-      };
-      for_each_eri_geometry_entry(t,cart,add,nullptr,first_shell,last_shell,first_task,task_stride,
-                                  screen,prepared_schedule);
-    } else {
-      auto evaluate=[&](Intor kernel,int* shells,size_t size,
-                        std::vector<double>& block,std::vector<double>& cache,int) {
-        t.shell(kernel,shells,size,block,cache);
-      };
-      auto add=[&](size_t index,int a,int b,double value) {
-        consume(index,a,transpose ? value*u[b]:value*u[a]*input[b]);
-      };
-      for_each_geometry_hessian_entry(t,4,cart,evaluate,add,nullptr,
-                                      first_shell,last_shell,first_task,task_stride,screen,prepared_schedule);
-    }
+      if constexpr (!transpose) contract();
+    },first_shell,last_shell,first_task,task_stride,screen,prepared_schedule);
 }
 
 // Retain the original v1 ABI and serial behavior for existing binaries/callers.
@@ -121,18 +173,22 @@ static ffi::Error DirectJKGeometry(ffi::BufferR2<ffi::S32> atoms,
   }
 }
 
-// A coordinate VJP returns only ENV, so worker-private reductions stay linear
-// in the basis metadata. No worker owns a full J/K matrix or an AO ERI tensor.
-static ffi::Future ParallelDirectJKGeometryVJPImpl(ffi::ThreadPool pool,
+// Workers share a canonical quartet schedule. VJPs reduce ENV vectors;
+// JVP matrix replicas must fit the same quota as direct J/K values.
+template<bool transpose>
+static ffi::Future ParallelDirectJKGeometryImpl(ffi::ThreadPool pool,
     ffi::BufferR2<ffi::S32> atoms,ffi::BufferR2<ffi::S32> basis,
     ffi::BufferR1<ffi::F64> environment,ffi::BufferR3<ffi::F64> density,
     ffi::BufferR1<ffi::F64> direction,ffi::Buffer<ffi::F64> vector,
     ffi::ResultBuffer<ffi::F64> result,int32_t order,int32_t cart,
     int32_t with_j,int32_t with_k,int32_t requested_workers,
-    double cutoff=0.,const ffi::BufferR3<ffi::F64>* reference=nullptr) {
+    double cutoff=0.,const ffi::BufferR3<ffi::F64>* reference=nullptr,
+    int64_t private_output_bytes=0) {
   ffi::Promise promise;
   ffi::Future future(promise);
   try {
+    if ((with_j!=0 && with_j!=1) || (with_k!=0 && with_k!=1) || !(with_j || with_k))
+      throw std::invalid_argument("Direct J/K geometry needs at least one operator");
     if (requested_workers<1)
       throw std::invalid_argument("Direct J/K geometry workers must be positive");
     std::shared_ptr<ERIQuartetScreen> screen;
@@ -149,11 +205,26 @@ static ffi::Future ParallelDirectJKGeometryVJPImpl(ffi::ThreadPool pool,
       schedule=std::make_shared<const ERICanonicalQuartets>(ERIWindow(t));
     }
     const int shells=basis.dimensions()[0];
-    const int workers=int(std::max<int64_t>(1,std::min<int64_t>(
+    int workers=int(std::max<int64_t>(1,std::min<int64_t>(
         requested_workers,std::min<int64_t>(pool.num_threads(),shells))));
     const size_t size=result->element_count();
-    auto partials=std::make_shared<std::vector<std::vector<double>>>(
-        workers,std::vector<double>(size));
+    if constexpr (!transpose) {
+      if (private_output_bytes<0)
+        throw std::invalid_argument("Direct J/K private workspace must be nonnegative");
+      // Divide before multiplying. The workspace estimator reserves at most
+      // two operators x eight real matrices per requested worker.
+      const size_t batch=density.dimensions()[0];
+      const size_t limit=size ? size_t(private_output_bytes)/sizeof(double)/size : 0;
+      const size_t max_workers=batch ? size_t(workers)*16/batch/(with_j+with_k):0;
+      workers=int(std::max<size_t>(1,std::min({size_t(workers),limit,max_workers})));
+    }
+    if (workers==1) {
+      DirectJKGeometryCompute<transpose>(atoms,basis,environment,density,direction,
+          vector,result,order,cart,with_j,with_k,0,-1,0,1,screen.get(),schedule.get());
+      promise.SetAvailable();
+      return future;
+    }
+    auto partials=std::make_shared<std::vector<double>>(size_t(workers)*size);
     struct Failure {bool invalid=false;std::string message;};
     auto errors=std::make_shared<std::vector<Failure>>(workers);
     auto remaining=std::make_shared<std::atomic<int>>(workers);
@@ -166,8 +237,8 @@ static ffi::Future ParallelDirectJKGeometryVJPImpl(ffi::ThreadPool pool,
             auto dimensions() const {return layout.dimensions();}
             auto element_count() const {return layout.element_count();}
             double* typed_data() const {return data;}
-          } local{*result,(*partials)[worker].data()};
-          DirectJKGeometryCompute<true>(atoms,basis,environment,density,direction,
+          } local{*result,partials->data()+size_t(worker)*size};
+          DirectJKGeometryCompute<transpose>(atoms,basis,environment,density,direction,
               vector,&local,order,cart,with_j,with_k,
               0,-1,worker,workers,screen.get(),schedule.get());
         } catch(const std::invalid_argument& error) {
@@ -184,12 +255,12 @@ static ffi::Future ParallelDirectJKGeometryVJPImpl(ffi::ThreadPool pool,
           double* output=result->typed_data();
           std::fill(output,output+size,0.);
           // Fixed partition/reduction order makes each worker count repeatable.
-          for (const auto& part:*partials)
-            for (size_t i=0;i<size;++i) output[i]+=part[i];
+          for (int w=0;w<workers;++w)
+            for (size_t i=0;i<size;++i) output[i]+=(*partials)[size_t(w)*size+i];
           promise.SetAvailable();
         }
       };
-      if (workers==1) task(); else pool.Schedule(std::move(task));
+      pool.Schedule(std::move(task));
     }
   } catch(const std::invalid_argument& error) {
     promise.SetError(ffi::Error::InvalidArgument(error.what()));
@@ -205,7 +276,7 @@ static ffi::Future ParallelDirectJKGeometryVJP(ffi::ThreadPool pool,
     ffi::BufferR1<ffi::F64> direction,ffi::Buffer<ffi::F64> vector,
     ffi::ResultBuffer<ffi::F64> result,int32_t order,int32_t cart,
     int32_t with_j,int32_t with_k,int32_t workers) {
-  return ParallelDirectJKGeometryVJPImpl(pool,atoms,basis,environment,density,
+  return ParallelDirectJKGeometryImpl<true>(pool,atoms,basis,environment,density,
       direction,vector,result,order,cart,with_j,with_k,workers);
 }
 
@@ -237,8 +308,20 @@ static ffi::Future DirectJKGeometryScreenedVJP(ffi::ThreadPool pool,
     ffi::BufferR3<ffi::F64> reference,ffi::BufferR1<ffi::F64> direction,
     ffi::Buffer<ffi::F64> vector,ffi::ResultBuffer<ffi::F64> result,
     int32_t order,int32_t cart,int32_t with_j,int32_t with_k,double cutoff,int32_t workers) {
-  return ParallelDirectJKGeometryVJPImpl(pool,atoms,basis,environment,density,
+  return ParallelDirectJKGeometryImpl<true>(pool,atoms,basis,environment,density,
       direction,vector,result,order,cart,with_j,with_k,workers,cutoff,&reference);
+}
+
+static ffi::Future ParallelDirectJKGeometryJVP(ffi::ThreadPool pool,
+    ffi::BufferR2<ffi::S32> atoms,ffi::BufferR2<ffi::S32> basis,
+    ffi::BufferR1<ffi::F64> environment,ffi::BufferR3<ffi::F64> density,
+    ffi::BufferR3<ffi::F64> reference,ffi::BufferR1<ffi::F64> direction,
+    ffi::Buffer<ffi::F64> vector,ffi::ResultBuffer<ffi::F64> result,
+    int32_t order,int32_t cart,int32_t with_j,int32_t with_k,double cutoff,
+    int32_t workers,int64_t private_output_bytes) {
+  return ParallelDirectJKGeometryImpl<false>(pool,atoms,basis,environment,density,
+      direction,vector,result,order,cart,with_j,with_k,workers,cutoff,
+      cutoff==0. ? nullptr:&reference,private_output_bytes);
 }
 
 extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFDirectJKGeometryJVP(XLA_FFI_CallFrame*);
@@ -273,3 +356,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFDirectJKGeometryScreenedJVP,DirectJKGeometr
     ffi::Ffi::Bind() SCREENED_DIRECT_GEOMETRY_BIND);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFDirectJKGeometryScreenedVJP,DirectJKGeometryScreenedVJP,
     ffi::Ffi::Bind().Ctx<ffi::ThreadPool>() SCREENED_DIRECT_GEOMETRY_BIND .Attr<int32_t>("workers"));
+extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFDirectJKGeometryJVPParallel(XLA_FFI_CallFrame*);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFDirectJKGeometryJVPParallel,ParallelDirectJKGeometryJVP,
+    ffi::Ffi::Bind().Ctx<ffi::ThreadPool>() SCREENED_DIRECT_GEOMETRY_BIND
+      .Attr<int32_t>("workers").Attr<int64_t>("private_output_bytes"));

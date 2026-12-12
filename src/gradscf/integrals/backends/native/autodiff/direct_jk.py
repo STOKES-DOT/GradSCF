@@ -16,8 +16,11 @@ from .common import batch_product, register_cpu_product
 
 
 @lru_cache(maxsize=32)
-def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, cutoff=0.):
-    from ..jk import _density_transpose, _zero_basis_tangent
+def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, cutoff=0.,
+                      private_output_bytes=None):
+    from ..jk import _density_transpose, _private_output_limit, _zero_basis_tangent
+
+    quota = _private_output_limit(private_output_bytes)
 
     atoms = np.asarray(atoms_key, dtype=np.int32)
     basis = np.asarray(basis_key, dtype=np.int32)
@@ -38,7 +41,12 @@ def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, 
             target = "gradscf_direct_jk_geometry_vjp_cpu_v2" if transpose else "gradscf_direct_jk_geometry_jvp_cpu_v1"
             options = dict(workers=np.int32(workers)) if transpose else {}
             operands = (direction, vector)
-            if cutoff > 0:
+            if not transpose and workers > 1 and quota and hasattr(handle, "GradSCFDirectJKGeometryJVPParallel"):
+                target = "gradscf_direct_jk_geometry_jvp_cpu_v2"
+                options = dict(workers=np.int32(workers), cutoff=np.float64(cutoff),
+                               private_output_bytes=np.int64(quota))
+                operands = (reference, *operands)
+            elif cutoff > 0:
                 suffix = "VJP" if transpose else "JVP"
                 if not hasattr(handle, f"GradSCFDirectJKGeometryScreened{suffix}"):
                     raise RuntimeError("Screened direct geometry requires rebuilding with "

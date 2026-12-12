@@ -61,7 +61,8 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     # Retained vector capacities can exceed the current shell's logical size.
     shapes = len(set(zip(angular, primitive, contractions)))
     scratch = 16*(max_output**4 + cache) + 128*shapes**4
-    # The shared geometry family has up to nine output components. Derivative
+    # The geometry family has nine components and one shell-sized array of
+    # contracted directions or adjoint weights per worker. Derivative
     # angular increments total two: either +2 on one leg or +1 on two legs.
     # Include that shell/cache envelope as well as the ordinary value kernel.
     cart0 = max(cart_dims)
@@ -70,7 +71,7 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     derivative_g = (2*max_l+3)**3*(max_l+2)**2
     derivative_cache = max(6*derivative_g+9*derivative_nf+3*nc+pair_scratch,
                            nc+4*derivative_nf)
-    scratch = max(scratch, 16*(9*max_output**4+derivative_cache)+128*shapes**4)
+    scratch = max(scratch, 16*(10*max_output**4+derivative_cache)+128*shapes**4)
     # A coefficient pull uncontracts one leg to nprim functions; exponent
     # raising retains one l+2 Cartesian leg plus reduced/transform buffers.
     basis_block = max(max_p*cart0, max(contractions)*cart2)*max_cart**3
@@ -436,7 +437,8 @@ def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, 
     atoms = np.asarray(atoms_key, dtype=np.int32)
     offsets = atoms[:, 1, None] + np.arange(3)[None, :]
     operator = _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k, private_output_bytes, screened)
-    geometry = geometry_products(atoms_key, basis_key, cart, with_j, with_k, workers=workers, cutoff=cutoff)
+    geometry = geometry_products(atoms_key, basis_key, cart, with_j, with_k, workers=workers,
+                                 cutoff=cutoff, private_output_bytes=private_output_bytes)
 
     def pack(env, coordinates):
         return env.at[offsets].set(coordinates, unique_indices=True)

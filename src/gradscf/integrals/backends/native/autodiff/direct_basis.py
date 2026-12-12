@@ -35,7 +35,7 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
     operator = _direct_operator(atoms_key, basis_key, cart, cutoff, workers,
                                 with_j, with_k, private_output_bytes, screened)
     geometry = geometry_products(atoms_key, basis_key, cart, with_j, with_k,
-                                 workers=workers, cutoff=cutoff)
+                                 workers=workers, cutoff=cutoff, private_output_bytes=private_output_bytes)
 
     def pack(env, c, a, r):
         return (env.at[coefficients].set(c, unique_indices=True)
@@ -133,7 +133,10 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
         for mode, primitive in enumerate(products):
             def shape(env, c, a, r, density, reference, left, right, mode=mode, size=size):
                 return (nops, *density.shape) if mode == 0 else ((size,) if mode == 1 else r.shape)
-            register_cpu_product(primitive, partial(mixed_call, kind, size, mode), shape)
+            # Nested geometry JVPs can materialize a zero basis tangent
+            # inside custom_root. Only the mixed push has that last slot.
+            register_cpu_product(primitive, partial(mixed_call, kind, size, mode), shape,
+                                 skip_zero_direction=(mode == 0))
             batching.primitive_batchers[primitive] = partial(batch_product, primitive)
             ad.primitive_jvps[primitive] = partial(mixed_derivative, primitive)
             ad.primitive_transposes[primitive] = partial(mixed_transpose, products, mode)

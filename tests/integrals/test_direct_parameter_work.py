@@ -101,3 +101,26 @@ def test_direct_basis_zero_direction_preserves_transpose_and_live_updates():
     assert jnp.linalg.norm(expected) > 1e-6
     assert jnp.allclose(jax.grad(push)(zero), expected, atol=2e-10, rtol=2e-10)
     assert jnp.allclose(push(expected), jnp.vdot(expected, expected), atol=2e-10, rtol=2e-10)
+
+
+@pytest.mark.parametrize("field", ["coefficients", "log_exponents"])
+def test_mixed_zero_basis_direction_retains_its_live_transpose(problem, field):
+    plan, parameters, density = problem
+    point, direction = point_and_direction(parameters, field)
+    coords, displacement = point_and_direction(parameters, "centers")
+
+    def energy(x, r):
+        bound = changed(changed(parameters, field, x), "centers", r)
+        j, k = plan.get_jk(bound, density, workers=2)
+        return jnp.vdot(density, j - .5*k)
+
+    def slope(x):
+        return jax.jvp(lambda r: energy(x, r), (coords,), (displacement,))[1]
+
+    push = jax.jit(lambda v: jax.jvp(slope, (point,), (v,))[1])
+    zero = jnp.zeros_like(point)
+    assert push(zero) == 0.
+    expected = jax.grad(slope)(point)
+    assert jnp.linalg.norm(expected) > 1.e-8
+    assert jnp.allclose(jax.grad(push)(zero), expected, atol=2.e-10, rtol=2.e-10)
+    assert jnp.allclose(push(direction), jnp.vdot(direction, expected), atol=2.e-10, rtol=2.e-10)
