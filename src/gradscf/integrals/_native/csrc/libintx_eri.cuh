@@ -134,6 +134,26 @@ __device__ void hermite(int a, int b, const Pair<Scalar>& p, Scalar separation,
   }
 }
 
+// A pair of Cartesian functions needs sum(power_a + power_b) + 3
+// Hermite coefficients across x, y and z. Keep the three axes contiguous.
+template<int MaxL, class Scalar, bool Deriv>
+struct Expansion {
+  using E=std::conditional_t<Deriv,Hermite<Scalar>,Value<Scalar>>;
+  Pair<Scalar> pair;
+  E coeff[2*MaxL+3];
+
+  __device__ void build(const AO& a, const AO& b, int i, int j,
+                        const double* env, const double* tangent) {
+    pair=make_pair<Scalar>(a,b,i,j,env,tangent);
+    int offset=0;
+#pragma unroll
+    for (int l=0; l<3; ++l) {
+      hermite(a.power[l],b.power[l],pair,pair.separation[l],coeff+offset);
+      offset+=a.power[l]+b.power[l]+1;
+    }
+  }
+};
+
 // Treat u as the radial shift operator, u^m F0 = (-2 rho)^m F_m.
 // The nth derivative along r=P-Q has polynomial coefficients
 //   n! r^(n-2l) u^(n-l) / (2^l l! (n-2l)!).
@@ -142,18 +162,18 @@ __device__ void hermite(int a, int b, const Pair<Scalar>& p, Scalar separation,
 template<class Scalar>
 struct Term { Scalar value, bra, ket, radial; };
 
-template<int MaxL, class Scalar, class T>
-__device__ void axis_terms(int a, int b, int c, int d, const Pair<Scalar>& p, const Pair<Scalar>& q,
-                           Scalar ab, Scalar cd, Scalar r, T* t) {
+template<class Scalar, class T, class E>
+__device__ void axis_terms(int bra, int ket, const E* f, const E* g, Scalar r, T* t) {
   constexpr bool deriv=std::is_same_v<T,Term<Scalar>>;
-  using E=std::conditional_t<deriv,Hermite<Scalar>,Value<Scalar>>;
-  E f[2*MaxL+1], g[2*MaxL+1];
-  hermite(a,b,p,ab,f);
-  hermite(c,d,q,cd,g);
-  const int n=a+b+c+d;
+  const int n=bra+ket;
+  if (!n) {
+    t[0]={};
+    t[0].value=1.;
+    return;
+  }
   for (int k=0; k<=n; ++k) {
     T s={};
-    for (int j=max(0,k-a-b); j<=min(k,c+d); ++j) {
+    for (int j=max(0,k-bra); j<=min(k,ket); ++j) {
       const double sign=(j&1) ? -1.:1.;
       s.value+=sign*f[k-j].value*g[j].value;
       if constexpr (deriv) {
@@ -220,11 +240,14 @@ __device__ void radial_terms(const ::libintx::cuda::Boys& boys, double rho,
   }
 }
 
-template<int MaxL, class Scalar, class Result>
+template<int MaxL, class Scalar, bool deriv, class Result>
 __device__ void add_primitive(const ::libintx::cuda::Boys& boys,
     const AO& a, const AO& b, const AO& c, const AO& d,
-    const Pair<Scalar>& p, const Pair<Scalar>& q, double norm, Result& out) {
-  constexpr bool deriv=std::is_same_v<Result,Gradient>;
+    const Expansion<MaxL,Scalar,deriv>& left, const Expansion<MaxL,Scalar,deriv>& right,
+    double norm, Result& out) {
+  const auto& p=left.pair;
+  const auto& q=right.pair;
+  const auto *f=left.coeff, *g=right.coeff;
   using T=std::conditional_t<deriv,Term<Scalar>,Value<Scalar>>;
   Scalar r[3], rr=0.;
   int dims[3], count=0;
@@ -235,9 +258,11 @@ __device__ void add_primitive(const ::libintx::cuda::Boys& boys,
   for (int l=0; l<3; ++l) {
     r[l]=p.center[l]-q.center[l];
     rr+=r[l]*r[l];
-    dims[l]=a.power[l]+b.power[l]+c.power[l]+d.power[l]+1;
-    axis_terms<MaxL>(a.power[l],b.power[l],c.power[l],d.power[l],p,q,
-               p.separation[l],q.separation[l],r[l],terms+count);
+    const int bra=a.power[l]+b.power[l], ket=c.power[l]+d.power[l];
+    dims[l]=bra+ket+1;
+    axis_terms(bra,ket,f,g,r[l],terms+count);
+    f+=bra+1;
+    g+=ket+1;
     count+=dims[l];
   }
   const double sum=p.p+q.p;
@@ -305,18 +330,29 @@ __device__ void add_primitive(const ::libintx::cuda::Boys& boys,
   }
 }
 
-template<int MaxL, class Scalar, class Result=Gradient>
+template<int MaxL, class Scalar, class Result, bool Cached=false>
 __device__ Result quartet(const ::libintx::cuda::Boys& boys, const AO& a,
                            const AO& b, const AO& c, const AO& d, const double* env,
-                           const double* tangent) {
+                           const double* tangent, const void* cache=nullptr,
+                           int bra=0, int ket=0) {
+  using Product=Expansion<MaxL,Scalar,std::is_same_v<Result,Gradient>>;
+  auto product=[&](const AO& x, const AO& y, int i, int j, int start) -> decltype(auto) {
+    if constexpr (Cached) {
+      return static_cast<const Product*>(cache)[start+i*y.count+j];
+    } else {
+      Product record;
+      record.build(x,y,i,j,env,tangent);
+      return record;
+    }
+  };
   Result out={};
   const double norm=2.*kPi*kPi*a.scale()*b.scale()*c.scale()*d.scale();
   for (int i=0; i<a.count; ++i) for (int j=0; j<b.count; ++j) {
-    const auto p=make_pair<Scalar>(a,b,i,j,env,tangent);
-    if (primal(p.weight)==0.) continue;
+    const auto& p=product(a,b,i,j,bra);
+    if (primal(p.pair.weight)==0.) continue;
     for (int k=0; k<c.count; ++k) for (int l=0; l<d.count; ++l) {
-      const auto q=make_pair<Scalar>(c,d,k,l,env,tangent);
-      if (primal(q.weight)!=0.) add_primitive<MaxL>(boys,a,b,c,d,p,q,norm,out);
+      const auto& q=product(c,d,k,l,ket);
+      if (primal(q.pair.weight)!=0.) add_primitive(boys,a,b,c,d,p,q,norm,out);
     }
   }
   return out;

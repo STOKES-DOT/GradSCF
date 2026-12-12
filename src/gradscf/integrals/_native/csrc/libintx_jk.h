@@ -17,6 +17,6 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
     const double* env, const double* density, const double* bounds, int nshell,
     double cutoff, const double* tangent, const double* vector, bool transpose,
     int nao, int nenv, int nb, int ntarget, int max_l, bool with_j, bool with_k,
-    double* output);
+    double* output, double* cache, size_t bytes);
 
 }  // namespace gradscf::libintx_ffi

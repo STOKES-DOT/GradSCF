@@ -8,9 +8,10 @@ import pytest
 
 from gradscf import integrals
 from gradscf.integrals._native import register_integrals
+from gradscf.integrals.backends.native.autodiff import libintx_jk
 
 
-_TARGET = "gradscf_libintx_jk_cuda_v2"
+_TARGET = "gradscf_libintx_jk_cuda_v3"
 _SCHWARZ = "gradscf_libintx_schwarz_cuda_v1"
 
 
@@ -25,7 +26,10 @@ def devices():
         raise
     if not gpus or "rocm" in gpus[0].client.platform_version.lower():
         pytest.skip("No CUDA device visible to JAX")
-    if not hasattr(register_integrals(), "GradSCFLibintXJKCUDA"):
+    handle = register_integrals()
+    if not hasattr(handle, "GradSCFLibintXJKCUDAV3"):
+        if hasattr(handle, "GradSCFLibintXSchwarzCUDA") or hasattr(handle, "GradSCFLibintXJKGeometryCUDA"):
+            pytest.fail("Rebuild the CUDA extension for the v3 J/K interface")
         pytest.skip("Native library was built without LibintX geometry")
     assert jax.config.x64_enabled
     return jax.devices("cpu")[0], gpus[0]
@@ -207,14 +211,20 @@ def test_zero_screen_cannot_hide_invalid_exponents(devices):
 
 @pytest.mark.parametrize("cart", [False, True])
 def test_grouped_pairs_and_physical_projection(cart):
-    from gradscf.integrals.backends.native.autodiff.libintx_jk import _schedule
-
     plan, _ = _inputs(cart)
-    meta, (pairs, groups), transform, offsets, projection, _ = _schedule(
+    meta, (pairs, groups, ends), transform, offsets, projection, _ = libintx_jk._schedule(
         tuple(map(tuple, plan.atm)), tuple(map(tuple, plan.bas)), cart)
     hi, lo = np.sort(pairs, axis=1).T[::-1]
     np.testing.assert_array_equal(np.sort(hi*(hi+1)//2 + lo), np.arange(len(meta)*(len(meta)+1)//2))
     assert np.all(groups[1:] >= groups[:-1])
+    counts = meta[pairs, 3]
+    np.testing.assert_array_equal(np.diff(ends, prepend=0), counts.prod(axis=1))
+    # Reordering inside a class must preserve every primitive span.
+    same = groups[1:] == groups[:-1]
+    np.testing.assert_array_equal(counts[1:][same], counts[:-1][same])
+    bounds = np.random.default_rng(935).lognormal(size=len(groups))
+    order = libintx_jk._screened_order(groups, jnp.asarray(bounds))
+    np.testing.assert_array_equal(order, np.lexsort((-bounds, groups)))
     assert offsets[-1] == plan.topology.nao
 
     # The same coefficients must screen the physical orbitals and contract J/K.
@@ -223,3 +233,31 @@ def test_grouped_pairs_and_physical_projection(cart):
     dense = np.zeros((len(meta), offsets[-1]))
     dense[indices[rows, cols], rows] = coefficients[rows, cols]
     np.testing.assert_array_equal(dense, np.eye(len(meta)) if cart else transform)
+
+
+def test_pair_cache_budget(monkeypatch):
+    monkeypatch.setattr(libintx_jk, "_PAIR_CACHE_BYTES", 2 * 45 * 8)
+    assert libintx_jk._cache_size(2, 2, True, True) == 90
+    assert libintx_jk._cache_size(2, 4, True, True) == 0
+    assert libintx_jk._cache_size(2, 4, True, False) == 64
+    assert libintx_jk._cache_size(2, 4, False, False) == 42
+
+
+def test_pair_cache_tracks_geometry_and_tangent(devices, monkeypatch):
+    """Compare precomputed and on-demand g-shell products with one compiled shape."""
+    _, gpu = devices
+    with jax.default_device(gpu):
+        plan, (p, d, u, w, _) = _inputs(cart=False)
+        moved = replace(p, nuclear_coords=p.nuclear_coords + u)
+        samples = [(p, u), (moved, jnp.roll(u, 1, axis=1))]
+        outputs = []
+        for budget in (libintx_jk._PAIR_CACHE_BYTES, 0):
+            monkeypatch.setattr(libintx_jk, "_PAIR_CACHE_BYTES", budget)
+            _, _, vjp = _functions(plan, True, True, dense=False, cutoff=.05)
+            lowered = vjp.lower(p, d, w, u)
+            calls = [line for line in lowered.as_text().splitlines() if _TARGET in line]
+            assert calls and all(("tensor<0xf64>" in line) == (budget == 0) for line in calls)
+            execute = lowered.compile()
+            outputs.append(np.stack([execute(x, d, w, t) for x, t in samples]))
+        assert np.linalg.norm(outputs[0][0] - outputs[0][1]) > 1e-5
+        np.testing.assert_allclose(*outputs, atol=3e-9, rtol=3e-9)

@@ -51,7 +51,8 @@ ffi::Error Schwarz(cudaStream_t stream, Matrix ao, Vector env,
 
 ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
     Batch density, Batch bounds, Vector tangent, ffi::Buffer<ffi::F64> vector,
-    ffi::ResultBuffer<ffi::F64> output, int32_t with_j, int32_t with_k,
+    ffi::ResultBuffer<ffi::F64> output, ffi::ResultBufferR1<ffi::F64> cache,
+    int32_t with_j, int32_t with_k,
     int32_t transpose, int32_t max_l, double cutoff) {
   if ((with_j!=0 && with_j!=1) || (with_k!=0 && with_k!=1) ||
       !(with_j || with_k) || (transpose!=0 && transpose!=1) || !std::isfinite(cutoff) || cutoff<0.)
@@ -60,7 +61,7 @@ ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
   const auto b=bounds.dimensions(), v=vector.dimensions(), out=output->dimensions();
   if (!valid_basis(ao,env,max_l) || nb<1 || nb>max_int ||
       density.dimensions()[1]!=n || density.dimensions()[2]!=n ||
-      pairs.dimensions()[0]!=n*(n+1)/2 || pairs.dimensions()[1]!=2 ||
+      pairs.dimensions()[0]!=n*(n+1)/2 || pairs.dimensions()[1]!=3 ||
       (cutoff>0.)!=(b[0]>0) || b[0]>n || b[0]!=b[1] || b[2]!=2 ||
       (tangent.element_count()!=0 && tangent.element_count()!=env.element_count()))
     return ffi::Error::InvalidArgument("Invalid CUDA J/K operands");
@@ -78,7 +79,8 @@ ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
         density.typed_data(),cutoff>0. ? bounds.typed_data():nullptr,b[0],cutoff,
         tangent.element_count() ? tangent.typed_data():nullptr,
         vector.element_count() ? vector.typed_data():nullptr,transpose,n,ne,nb,
-        transpose ? v[0]:1,max_l,with_j,with_k,output->typed_data());
+        transpose ? v[0]:1,max_l,with_j,with_k,output->typed_data(),
+        cache->typed_data(),cache->size_bytes());
   });
 }
 }  // namespace
@@ -90,10 +92,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXSchwarzCUDA, Schwarz,
       .Arg<Matrix>().Arg<ffi::BufferR2<ffi::F64>>().Arg<Batch>()
       .Ret<Batch>().Attr<int32_t>("max_l"));
 
-extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXJKCUDA(XLA_FFI_CallFrame*);
-XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXJKCUDA, JK,
+extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXJKCUDAV3(XLA_FFI_CallFrame*);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXJKCUDAV3, JK,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
       .Arg<Matrix>().Arg<Matrix>().Arg<Vector>().Arg<Batch>().Arg<Batch>()
-      .Arg<Vector>().Arg<ffi::Buffer<ffi::F64>>().Ret<ffi::Buffer<ffi::F64>>()
+      .Arg<Vector>().Arg<ffi::Buffer<ffi::F64>>().Ret<ffi::Buffer<ffi::F64>>().Ret<Vector>()
       .Attr<int32_t>("with_j").Attr<int32_t>("with_k").Attr<int32_t>("transpose")
       .Attr<int32_t>("max_l").Attr<double>("cutoff"));

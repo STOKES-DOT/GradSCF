@@ -112,9 +112,17 @@ GPU atomic sums can differ in the last few bits.
 
 Each unordered AO pair appears once in the schedule. Pairs with the same
 Cartesian powers, primitive counts and contraction counts are grouped.
-Positive cutoffs additionally sort each group by decreasing Schwarz bound.
-Only topology is cached. The live bounds are computed in the requested AO
-representation, before transforming densities to Cartesian components.
+With a positive cutoff, a single radix key groups similar Schwarz bounds
+within each class. The key drops low bits only for ordering. Screening uses
+the original FP64 bounds in the requested AO representation, before
+transforming densities to Cartesian components.
+
+Only topology persists across calls. Each call can reuse the Gaussian
+product centers, exponent sums, weights and Hermite coefficients of its
+primitive pairs across quartets. Geometry products also store the required
+derivatives for the current direction. XLA owns the temporary table, capped
+at 256 MiB per call. Larger tables use the same recurrence on demand on
+the GPU. Rebuild older CUDA extensions for the v3 J/K interface.
 
 A positive `screening_threshold` retains a shell quartet when the product
 of its Schwarz bounds reaches the threshold. With `screen_density`, the

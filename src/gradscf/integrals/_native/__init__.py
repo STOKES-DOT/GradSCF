@@ -123,8 +123,8 @@ def register_integrals():
         symbol = f"GradSCFDirectJKGeometryScreened{suffix}"
         if hasattr(handle, symbol):
             targets[f"gradscf_direct_jk_geometry_screened_{suffix.lower()}_cpu_v1"] = symbol
-    if hasattr(handle, "GradSCFLibintXJKCUDA"):
-        for target, symbol in (("gradscf_libintx_jk_cuda_v2", handle.GradSCFLibintXJKCUDA),
+    if hasattr(handle, "GradSCFLibintXJKCUDAV3"):
+        for target, symbol in (("gradscf_libintx_jk_cuda_v3", handle.GradSCFLibintXJKCUDAV3),
                                ("gradscf_libintx_schwarz_cuda_v1", handle.GradSCFLibintXSchwarzCUDA)):
             jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(symbol), platform="CUDA", api_version=1)
     for target, symbol in targets.items():

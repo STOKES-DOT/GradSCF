@@ -10,7 +10,8 @@ namespace {
 struct Work {
   const int32_t *ao, *pairs;
   const double *env, *density, *cotangent, *direction, *tangent, *bounds;
-  double* output;
+  double *output, *cache;
+  int capacity;
   double cutoff;
   int n, nenv, nb, targets, max_l, nshell;
   bool j, k;
@@ -39,10 +40,29 @@ struct Work {
   }
 };
 
-struct Indices { int hi, lo; };
+struct Indices {
+  int hi, lo, offset;
+  __device__ bool fits(const AO& a, const AO& b, int capacity) const {
+    return offset>=0 && int64_t(offset)+int64_t(a.count)*b.count<=capacity;
+  }
+};
 
 __device__ Indices pair_at(const int32_t* pairs, int index) {
-  return {pairs[2*size_t(index)],pairs[2*size_t(index)+1]};
+  const int32_t* p=pairs+3*size_t(index);
+  return {p[0],p[1],p[2]};
+}
+
+template<class Product>
+__global__ void prepare_pairs(Work w, int pairs) {
+  const int id=blockIdx.x*blockDim.x+threadIdx.x;
+  if (id>=pairs) return;
+  const Indices ij=pair_at(w.pairs,id);
+  if (unsigned(ij.hi)>=w.n || unsigned(ij.lo)>=w.n) return;
+  const AO a=load_ao(w.ao,ij.hi), b=load_ao(w.ao,ij.lo);
+  if (!a.valid(w.nenv,w.max_l) || !b.valid(w.nenv,w.max_l) || !ij.fits(a,b,w.capacity)) return;
+  auto* products=reinterpret_cast<Product*>(w.cache)+ij.offset;
+  for (int i=0; i<a.count; ++i) for (int j=0; j<b.count; ++j)
+    products[i*b.count+j].build(a,b,i,j,w.env,w.tangent);
 }
 
 // Enumerate *distinct* ordered images. In particular neither D nor the
@@ -85,7 +105,7 @@ __device__ void add_bra(double* destination, double v) {
   if ((threadIdx.x&31)==0) atomicAdd(destination,v);
 }
 
-template<bool transpose, int MaxL, class Scalar>
+template<bool transpose, int MaxL, class Scalar, bool Cached>
 __global__ void jk_kernel(::libintx::cuda::Boys boys, Work w, int pairs, int64_t tiles) {
   // One tile spans consecutive lower-triangle ket pairs for a fixed bra.
   // Grid strides handle large counts without narrowing a quartet index.
@@ -103,21 +123,25 @@ __global__ void jk_kernel(::libintx::cuda::Boys boys, Work w, int pairs, int64_t
     }
     const AO a=load_ao(w.ao,bra.hi), b=load_ao(w.ao,bra.lo);
     const AO c=load_ao(w.ao,ket.hi), d=load_ao(w.ao,ket.lo);
-    if (!a.valid(w.nenv,w.max_l) || !b.valid(w.nenv,w.max_l)) {
+    if (!a.valid(w.nenv,w.max_l) || !b.valid(w.nenv,w.max_l) ||
+        (Cached && !bra.fits(a,b,w.capacity))) {
       if (threadIdx.x==0) atomicAdd(w.output,CUDART_NAN);
       continue;
     }
-    if (live && (!c.valid(w.nenv,w.max_l) || !d.valid(w.nenv,w.max_l))) {
+    if (live && (!c.valid(w.nenv,w.max_l) || !d.valid(w.nenv,w.max_l) ||
+                 (Cached && !ket.fits(c,d,w.capacity)))) {
       atomicAdd(w.output,CUDART_NAN);
       live=false;
     }
     live=live && w.keep(a.shell,b.shell,c.shell,d.shell);
     if (!__any_sync(0xffffffffu, live)) continue;
     if constexpr (std::is_void_v<Scalar>) {
-      if (live) contract<false>(w,0,bra,ket,quartet_value<MaxL>(boys,a,b,c,d,w.env));
+      if (live) contract<false>(w,0,bra,ket,quartet<MaxL,double,double,Cached>(
+          boys,a,b,c,d,w.env,nullptr,w.cache,bra.offset,ket.offset));
     } else {
       Gradient g={};
-      if (live) g=quartet<MaxL,Scalar>(boys,a,b,c,d,w.env,w.tangent);
+      if (live) g=quartet<MaxL,Scalar,Gradient,Cached>(
+          boys,a,b,c,d,w.env,w.tangent,w.cache,bra.offset,ket.offset);
       if constexpr (transpose) {
         for (int v=0; v<w.targets; ++v) {
           const double weight=live ? contract<true>(w,v,bra,ket,0.) : 0.;
@@ -145,20 +169,33 @@ __global__ void jk_kernel(::libintx::cuda::Boys boys, Work w, int pairs, int64_t
   }
 }
 
-template<int MaxL>
-void launch(cudaStream_t stream, Work w, int pairs) {
+template<int MaxL, class Scalar, bool transpose>
+void launch(cudaStream_t stream, Work w, int pairs, size_t bytes) {
   constexpr int threads=64;
   const int64_t tiles=int64_t(pairs)*((int64_t(pairs)+threads-1)/threads);
   const int blocks=int(std::min<int64_t>(tiles,262144));
   const auto& boys=::libintx::cuda::boys();
-  if (w.cotangent) {
-    if (w.tangent) jk_kernel<true,MaxL,Dual><<<blocks,threads,0,stream>>>(boys,w,pairs,tiles);
-    else jk_kernel<true,MaxL,double><<<blocks,threads,0,stream>>>(boys,w,pairs,tiles);
-  } else if (w.direction) {
-    if (w.tangent) jk_kernel<false,MaxL,Dual><<<blocks,threads,0,stream>>>(boys,w,pairs,tiles);
-    else jk_kernel<false,MaxL,double><<<blocks,threads,0,stream>>>(boys,w,pairs,tiles);
+  if (bytes) {
+    constexpr bool deriv=!std::is_void_v<Scalar>;
+    using Product=Expansion<MaxL,std::conditional_t<deriv,Scalar,double>,deriv>;
+    w.capacity=int(bytes/sizeof(Product));
+    prepare_pairs<Product><<<(pairs+127u)/128,128,0,stream>>>(w,pairs);
+    jk_kernel<transpose,MaxL,Scalar,true><<<blocks,threads,0,stream>>>(boys,w,pairs,tiles);
   } else {
-    jk_kernel<false,MaxL,void><<<blocks,threads,0,stream>>>(boys,w,pairs,tiles);
+    jk_kernel<transpose,MaxL,Scalar,false><<<blocks,threads,0,stream>>>(boys,w,pairs,tiles);
+  }
+}
+
+template<int MaxL>
+void dispatch(cudaStream_t stream, Work w, int pairs, size_t bytes) {
+  if (w.cotangent) {
+    if (w.tangent) launch<MaxL,Dual,true>(stream,w,pairs,bytes);
+    else launch<MaxL,double,true>(stream,w,pairs,bytes);
+  } else if (w.direction) {
+    if (w.tangent) launch<MaxL,Dual,false>(stream,w,pairs,bytes);
+    else launch<MaxL,double,false>(stream,w,pairs,bytes);
+  } else {
+    launch<MaxL,void,false>(stream,w,pairs,bytes);
   }
 }
 
@@ -177,16 +214,16 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
     const double* env, const double* density, const double* bounds, int nshell,
     double cutoff, const double* tangent, const double* vector, bool transpose,
     int nao, int nenv, int nb, int ntarget, int max_l, bool with_j, bool with_k,
-    double* output) {
+    double* output, double* cache, size_t bytes) {
   const int64_t count=int64_t(nao)*(int64_t(nao)+1)/2;
   if (count>std::numeric_limits<int>::max()) return cudaErrorInvalidValue;
   const size_t size=transpose ? size_t(ntarget)*nenv : size_t(nao)*nao*nb*(with_j+with_k);
   const auto status=cudaMemsetAsync(output,0,size*sizeof(double),stream);
   if (status!=cudaSuccess) return status;
   const Work w{ao,pairs,env,density,transpose ? vector:nullptr,transpose ? nullptr:vector,
-               tangent,bounds,output,cutoff,nao,nenv,nb,ntarget,max_l,nshell,with_j,with_k};
-  if (max_l<=2) launch<2>(stream,w,int(count));
-  else launch<kMaxL>(stream,w,int(count));
+               tangent,bounds,output,cache,0,cutoff,nao,nenv,nb,ntarget,max_l,nshell,with_j,with_k};
+  if (max_l<=2) dispatch<2>(stream,w,int(count),bytes);
+  else dispatch<kMaxL>(stream,w,int(count),bytes);
   return cudaGetLastError();
 }
 

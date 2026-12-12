@@ -10,6 +10,9 @@ from ....basis.cartesian import cartesian_angular_tuples
 from ....basis.representation import _spherical_transform
 
 
+_PAIR_CACHE_BYTES = 256 << 20
+
+
 def _grouped_pairs(ao, basis):
     """Give neighboring lanes the same primitive loops and Cartesian powers."""
     signatures = np.column_stack((basis[ao[:, 7], 1:4], ao[:, 4:7]))
@@ -20,7 +23,29 @@ def _grouped_pairs(ao, basis):
     groups = tags[i] * (tags.max() + 1) + tags[j]
     order = np.argsort(groups, kind="stable")
     pairs = np.stack((i[order], j[order]), axis=1).astype(np.int32)
-    return pairs, groups[order].astype(np.int32)
+    counts = ao[pairs, 3].astype(np.int64)
+    ends = np.cumsum(counts[:, 0] * counts[:, 1])
+    return pairs, groups[order].astype(np.uint32), ends
+
+
+def _cache_size(nproducts, max_l, derivative, second):
+    """Number of FP64 words in the per-call CUDA Expansion table."""
+    # p, fraction, mu + weight, center[3], separation[3] + coefficients.
+    coefficients = 7 if max_l <= 2 else 11
+    width = 3 + (1 + second) * (7 + (1 + derivative) * coefficients)
+    words = int(nproducts) * width
+    return words if words <= _PAIR_CACHE_BYTES // 8 else 0
+
+
+def _screened_order(groups, bounds):
+    """Sort nonnegative Schwarz bounds within classes using one radix key."""
+    # Only the ordering key discards low bits. The kernel still compares
+    # the original FP64 bounds to the cutoff.
+    bits = jax.lax.bitcast_convert_type(bounds, jnp.uint64)
+    shift = max(1, int(groups[-1]).bit_length())
+    key = (jnp.asarray(groups, jnp.uint64) << (64-shift)) | (~bits >> shift)
+    _, order = jax.lax.sort_key_val(key, jnp.arange(len(groups), dtype=jnp.int32))
+    return order
 
 
 def _projection(transform, n):
@@ -73,11 +98,11 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
         if max_l > 4 or ncart > 65535 or not density.size:
             return host()
         handle = register_integrals()
-        if not hasattr(handle, "GradSCFLibintXJKCUDA"):
-            if hasattr(handle, "GradSCFLibintXJKGeometryCUDA"):
+        if not hasattr(handle, "GradSCFLibintXJKCUDAV3"):
+            if hasattr(handle, "GradSCFLibintXJKCUDA") or hasattr(handle, "GradSCFLibintXJKGeometryCUDA"):
                 raise RuntimeError("Rebuild the LibintX CUDA extension for the direct J/K ABI.")
             return host()
-        ao, (pairs, groups), transform, offsets, projection, exponents = _schedule(
+        ao, (pairs, groups, ends), transform, offsets, projection, exponents = _schedule(
             atoms_key, basis_key, cart)
         if density.shape[-1] != offsets[-1]:
             raise ValueError("Direct J/K density shape does not match the AO basis.")
@@ -86,6 +111,8 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
         empty = jnp.empty(0, dtype=env.dtype)
         tangent = vectors[0] if len(vectors) == 2 else empty
         vector = vectors[-1] if vectors else empty
+
+        words = _cache_size(ends[-1], max_l, bool(vector.size), bool(tangent.size))
 
         def device():
             meta, schedule = jnp.asarray(ao), jnp.asarray(pairs)
@@ -97,13 +124,15 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
                                 reference, max_l=np.int32(max_l))
                 # Adjacent pairs with similar Schwarz bounds tend to take
                 # the same screening branch. Keep angular classes intact.
-                a, b = meta[schedule, 7].T
-                _, _, order = jax.lax.sort(
-                    (jnp.asarray(groups), -bounds[a, b, 0], jnp.arange(len(pairs), dtype=jnp.int32)),
-                    num_keys=2)
-                schedule = schedule[order]
+                a, b = ao[pairs, 7].T
+                schedule = schedule[_screened_order(groups, bounds[a, b, 0])]
             else:
                 bounds = jnp.empty((0, 0, 2), dtype=env.dtype)
+            # Sorting inside a class preserves primitive counts at each slot.
+            starts = np.zeros(len(pairs), dtype=np.int32)
+            if words:
+                starts[1:] = ends[:-1]
+            schedule = jnp.column_stack((schedule, starts))
             # Screen in the physical basis before Cartesian embedding.
             t = None if transform is None else jnp.asarray(transform)
             dm = density if t is None else t @ density @ t.T
@@ -114,12 +143,13 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
             else:
                 payload = vector
                 shape = (nops, *dm.shape)
-            op = jax.ffi.ffi_call("gradscf_libintx_jk_cuda_v2",
-                jax.ShapeDtypeStruct(shape, env.dtype), vmap_method="sequential")
-            output = op(meta, schedule, env, dm, bounds, tangent, payload,
-                        with_j=np.int32(with_j), with_k=np.int32(with_k),
-                        transpose=np.int32(transpose), max_l=np.int32(max_l),
-                        cutoff=np.float64(cutoff))
+            op = jax.ffi.ffi_call("gradscf_libintx_jk_cuda_v3",
+                (jax.ShapeDtypeStruct(shape, env.dtype), jax.ShapeDtypeStruct((words,), env.dtype)),
+                vmap_method="sequential")
+            output, _ = op(meta, schedule, env, dm, bounds, tangent, payload,
+                           with_j=np.int32(with_j), with_k=np.int32(with_k),
+                           transpose=np.int32(transpose), max_l=np.int32(max_l),
+                           cutoff=np.float64(cutoff))
             if transpose:
                 return output if vector.ndim == 5 else output[0]
             return output if t is None else t.T @ output @ t
