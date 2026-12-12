@@ -12,10 +12,11 @@ def test_pyscf_basis_snapshot_is_included_as_package_data():
     assert "pyscf_basis_snapshot/**/*" in data_patterns
 
 
-def test_integral_cuda_sources_are_not_included_as_package_data():
+def test_cuda_sources_are_packaged_by_the_native_backend():
     pyproject = tomllib.loads(Path("pyproject.toml").read_text())
     package_data = pyproject["tool"]["setuptools"]["package-data"]
 
+    assert "csrc/*.cu" in package_data["gradscf.integrals._native"]
     assert "gradscf.integrals.backends.jax_reference" not in package_data
 
 

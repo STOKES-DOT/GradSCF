@@ -12,6 +12,9 @@ from ..basis.representation import _spherical_shell_blocks
 from .ao import _coordinate_power, _primitive_cartesian_norm_array
 
 
+_MAX_NATIVE_L = 4
+
+
 @dataclass(frozen=True)
 class _ShellLayout:
     shells: tuple
@@ -25,6 +28,11 @@ class _ShellLayout:
     @property
     def nao(self):
         return len(self.output_shells)
+
+
+def _supports_shell_layout(basis):
+    shells = getattr(basis, "shells", ())
+    return bool(shells) and all(sum(shell.angulars[0]) <= _MAX_NATIVE_L for shell in shells)
 
 
 def _shell_layout(basis, *, spherical):
@@ -51,7 +59,7 @@ def _pack_shell_layout(specs, spherical):
     cart_start = 0
     for index, (angulars, nprims) in enumerate(specs):
         l = sum(angulars[0])
-        if l > 4:
+        if l > _MAX_NATIVE_L:
             raise NotImplementedError("Native grid collocation supports s through g shells.")
         block = blocks[l] if spherical else np.eye(len(angulars))
         if spherical and angulars != tuple(cartesian_angular_tuples(l)):

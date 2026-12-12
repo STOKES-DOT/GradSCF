@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .ao import _evaluate_cartesian_ao_kernel, _as_device_array
-from ._native_ao import _ShellLayout, _shell_layout, evaluate_shell_ao
+from ._native_ao import _ShellLayout, _shell_layout, _supports_shell_layout, evaluate_shell_ao
 from .locality import (
     ao_block_bounds, evaluate_local_ao, select_local_aos, spatial_grid_permutation,
 )
@@ -126,7 +126,7 @@ class AOGrid:
             if ao_transform.ndim != 2 or ao_transform.shape[0] != basis.nao:
                 raise ValueError("AO transform must have one row per Cartesian AO.")
         layout = None
-        if shell_projection and getattr(basis, "shells", ()):
+        if shell_projection and _supports_shell_layout(basis):
             layout = _shell_layout(basis, spherical=ao_transform is not None)
             if ao_transform is not None and ao_transform.shape[1] != layout.nao:
                 raise ValueError("AO transform is incompatible with the contracted spherical basis.")

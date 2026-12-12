@@ -325,13 +325,14 @@ def evaluate_cartesian_ao_with_derivatives(
     if deriv not in (1, 2):
         raise NotImplementedError("evaluate_cartesian_ao_with_derivatives supports deriv=1 or 2.")
     if spherical is not None and getattr(basis, "shells", ()):
-        from ._native_ao import _shell_layout, evaluate_shell_ao
+        from ._native_ao import _shell_layout, _supports_shell_layout, evaluate_shell_ao
 
-        layout = _shell_layout(basis, spherical=spherical)
-        values = evaluate_shell_ao(_as_device_array(coords), _as_device_array(basis.shell_centers),
-            _as_device_array(basis.shell_exponents_padded),
-            _as_device_array(basis.shell_coefficients_padded), layout, deriv=deriv)
-        return values[0], values
+        if spherical or _supports_shell_layout(basis):
+            layout = _shell_layout(basis, spherical=spherical)
+            values = evaluate_shell_ao(_as_device_array(coords), _as_device_array(basis.shell_centers),
+                _as_device_array(basis.shell_exponents_padded),
+                _as_device_array(basis.shell_coefficients_padded), layout, deriv=deriv)
+            return values[0], values
     if spherical:
         raise ValueError("Spherical AO derivatives require a contracted shell basis.")
     coords_arr, centers, exponents, coefficients, nprims, angulars = _basis_kernel_arrays(

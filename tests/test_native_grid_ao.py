@@ -53,6 +53,28 @@ def test_contracted_shell_grid_matches_pyscf_through_g(cart):
                                atol=2e-10, rtol=2e-10)
 
 
+def test_explicit_cartesian_h_shell_uses_general_grid_evaluator():
+    from gradscf.integrals.grids.ao import evaluate_cartesian_ao_with_derivatives
+
+    spec = parse_molecule_spec("H 0 0 0", unit="Bohr", spin=1)
+    basis = basis_from_molecule_spec(spec, basis={"H": [[5, [0.8, 1.0]]]}, max_l=5)
+    points = jnp.asarray(_POINTS)
+    expected = _evaluate_cartesian_ao_kernel(
+        points, jnp.asarray(basis.ao_centers),
+        jnp.asarray(basis.ao_exponents_padded), jnp.asarray(basis.ao_coefficients_padded),
+        jnp.asarray(basis.ao_nprims), jnp.asarray(basis.ao_angulars), deriv=2,
+    )
+    _, dense = evaluate_cartesian_ao_with_derivatives(basis, points, deriv=2, spherical=False)
+    grid = AOGrid.from_basis(basis, points, jnp.ones(len(points)), shell_projection=True)
+    _, first, laplacian, _, _ = grid.block(0, len(points), deriv=2)
+    blocked = jnp.concatenate((first, laplacian[None]), axis=0)
+
+    assert expected.shape == (5, len(points), 21)
+    assert np.isfinite(np.asarray(expected)).all()
+    np.testing.assert_allclose(dense, expected, atol=1e-14, rtol=1e-14)
+    np.testing.assert_allclose(blocked, expected, atol=1e-14, rtol=1e-14)
+
+
 def _shell_fixture(*, dtype):
     spec = parse_molecule_spec("He 0 0 0", unit="Bohr")
     # A segmented d contraction and an s shell with two contractions sharing
