@@ -1,4 +1,6 @@
 """Relaxed nuclear gradients and Hessian products of molecular singlet energies."""
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -103,10 +105,17 @@ class TDDFTGeometry:
         return self._prepare(self.coordinates, self.model.coefficients, self._factor,
                              self._targets(weights))
 
-    def derivatives(self, weights):
-        """Evaluate ground and gap gradients (Ha/bohr) from one linearization."""
+    def derivatives(self, weights, *, batch_size=4):
+        """Evaluate ground and gap gradients (Ha/bohr) from one linearization.
+
+        Batch independent adjoints to reuse direct shell integrals. Use
+        batch_size=1 to minimize peak memory for large response spaces.
+        """
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer.")
         values, pull = self.linearize(weights)
-        gradients = _all_gradients(pull, jnp.eye(values.size, dtype=values.dtype))
+        gradients = _all_gradients(pull, jnp.eye(values.size, dtype=values.dtype),
+                                   min(batch_size, values.size))
         _check(values, gradients)
         return values, gradients
 
@@ -176,9 +185,9 @@ class TDDFTGeometry:
         return jnp.asarray(out)
 
 
-@jax.jit
-def _all_gradients(pull, rows):
-    return jax.lax.map(lambda w: pull(w)[0], rows)
+@partial(jax.jit, static_argnums=(2,))
+def _all_gradients(pull, rows, batch_size):
+    return jax.lax.map(lambda w: pull(w)[0], rows, batch_size=batch_size)
 
 
 def _check(*values):

@@ -1,4 +1,4 @@
-"""Zero materialized tangents remain valid; exponent/coefficient AD is rejected."""
+"""Zero directions, active basis response and limits of direct J/K derivatives."""
 from dataclasses import replace
 import jax
 import jax.numpy as jnp
@@ -48,22 +48,36 @@ def test_materialized_zero_basis_tangent_with_jit_vmap_and_density_hvp(system):
     np.testing.assert_allclose(jax.jit(hvp, static_argnums=0)(loss), hvp(oracle), atol=2e-10)
 
 
-def test_jit_nonzero_basis_tangent_is_explicitly_rejected(system):
+def test_jit_exponent_tangent_matches_displaced_direct_integrals(system):
     plan, parameters, _, density = system
     direction = replace(jax.tree.map(jnp.zeros_like, parameters),
                         exponents=jax.tree.map(jnp.ones_like, parameters.exponents))
     operation = jax.jit(lambda p, dp: jax.jvp(
         lambda p: plan.get_jk(p, density), (p,), (dp,))[1])
-    with pytest.raises((NotImplementedError, RuntimeError), match="(?i)(basis|exponent|coefficient)"):
-        jax.block_until_ready(operation(parameters, direction))
+    observed = operation(parameters, direction)
+    step = 1.e-5
+    def displaced(t):
+        return jnp.stack(plan.get_jk(replace(parameters,
+            exponents=tuple(a+t for a in parameters.exponents)), density))
+
+    expected = (displaced(step)-displaced(-step))/(2*step)
+    assert np.linalg.norm(expected) > 1.e-6
+    np.testing.assert_allclose(jnp.stack(observed), expected, rtol=3.e-7, atol=2.e-8)
 
 
-def test_active_basis_vjp_is_explicitly_rejected(system):
+def test_coefficient_transpose_matches_directional_difference(system):
     plan, parameters, _, density = system
     loss = lambda coefficients: sum(jnp.sum(x*x) for x in plan.get_jk(
         replace(parameters, coefficients=coefficients), density))
-    with pytest.raises((NotImplementedError, RuntimeError), match="(?i)(basis|exponent|coefficient)"):
-        jax.block_until_ready(jax.jit(jax.grad(loss))(parameters.coefficients))
+    coefficients = parameters.coefficients
+    gradient = jax.jit(jax.grad(loss))(coefficients)
+    delta = jax.tree.map(jnp.cos, coefficients)
+    step = 1.e-5
+    displaced = lambda t: loss(jax.tree.map(lambda x, u: x + t*u, coefficients, delta))
+    expected = (displaced(step)-displaced(-step))/(2*step)
+    actual = sum(jnp.vdot(g, u) for g, u in zip(gradient, delta))
+    assert abs(expected) > 1.e-6
+    np.testing.assert_allclose(actual, expected, rtol=3.e-7, atol=2.e-8)
 
 
 def test_second_order_basis_variation_is_not_hidden_by_zero_first_tangent(system):
@@ -74,5 +88,12 @@ def test_second_order_basis_variation_is_not_hidden_by_zero_first_tangent(system
             value+t*t*jnp.ones_like(value) for value in parameters.exponents))
         return sum(jnp.sum(x*x) for x in plan.get_jk(changed, density))
 
-    with pytest.raises((NotImplementedError, RuntimeError), match="(?i)(basis|exponent|coefficient)"):
-        jax.block_until_ready(jax.jit(jax.jacfwd(jax.jacfwd(value)))(0.))
+    # At t=0 the chain rule only needs the first basis derivative.
+    curvature = jax.jit(jax.jacfwd(jax.jacfwd(value)))
+    step = 1.e-3
+    expected = 2*(value(step)-value(0.))/step**2
+    assert abs(expected) > 1.e-6
+    np.testing.assert_allclose(curvature(0.), expected, rtol=2.e-5, atol=2.e-7)
+    # A nonzero first tangent would require a genuine basis Hessian.
+    with pytest.raises((NotImplementedError, RuntimeError, ValueError), match="basis second derivatives"):
+        jax.block_until_ready(curvature(.1))

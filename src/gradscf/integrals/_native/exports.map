@@ -1,7 +1,7 @@
 {
   global: GradSCFECP; GradSCFIntegrals; GradSCFGeometryJVP; GradSCFGeometryVJP; GradSCFGeometryHessianJVP; GradSCFGeometryHessianVJP; GradSCFGeometryHigherJVP; GradSCFGeometryHigherVJP; GradSCFCoefficientJVP; GradSCFCoefficientVJP; GradSCFCoefficientHessianJVP; GradSCFCoefficientHessianVJP; GradSCFExponentJVP; GradSCFExponentVJP; GradSCFCompact; GradSCFDirectJKBudget; GradSCFDirectJKScreened; GradSCFPackedJK; GradSCFDirectJKGeometryJVP; GradSCFDirectJKGeometryVJP;
           GradSCFDirectJKGeometryJVPParallel;
-          GradSCFDirectJKGeometryVJPParallel;
+          GradSCFDirectJKGeometryVJPParallel; GradSCFDirectJKGeometryVJPBatch;
           GradSCFDirectJKCoefficientJVP; GradSCFDirectJKCoefficientVJP;
           GradSCFDirectJKExponentJVP; GradSCFDirectJKExponentVJP;
           GradSCFDirectJKCoefficientGeometry; GradSCFDirectJKExponentGeometry;
@@ -15,6 +15,6 @@
           GradSCFERISliceCoefficientJVP; GradSCFERISliceCoefficientVJP; GradSCFERISliceCoefficientHessianJVP; GradSCFERISliceCoefficientHessianVJP;
           GradSCFERISliceExponentJVP; GradSCFERISliceExponentVJP;
           GradSCFLibcintDiagnosticsEnabled; GradSCFLibcintDiagnosticsReset; GradSCFLibcintDiagnosticsRead;
-          GradSCFAOGrid*; GradSCFBeckeGrid*;
+          GradSCFAOGrid*; GradSCFBeckeGrid*; GradSCFLibintXJKGeometryCUDA;
   local: *;
 };

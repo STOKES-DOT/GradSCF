@@ -22,6 +22,10 @@ def test_tdhf_relaxed_multistate_gradient_and_hessian():
     model = TDDFTGeometry(_hf(distance))
     v = jnp.array([[0., 0., 0.], [0., 0., 1.]])
     values, grads = model.derivatives(np.eye(2))
+    serial = model.derivatives(np.eye(2), batch_size=1)
+    np.testing.assert_allclose(grads, serial[1], atol=2.e-10, rtol=0.)
+    with pytest.raises(ValueError, match="batch_size"):
+        model.derivatives(np.eye(2), batch_size=0)
     weights = np.array([.7, -.2])
     product = model.total_hessian_vector(weights, v)
     matrices = model.total_hessians(np.eye(2))

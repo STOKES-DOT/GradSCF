@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ...._native import register_integrals
-from .common import batch_product, register_cpu_product
+from .common import batch_density, batch_product, register_cpu_product, register_eager_dispatch, register_target_batch
 from .direct_jk import geometry_products
 
 
@@ -34,7 +34,7 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
     nops = int(with_j)+int(with_k)
     operator = _direct_operator(atoms_key, basis_key, cart, cutoff, workers,
                                 with_j, with_k, private_output_bytes, screened)
-    geometry = geometry_products(atoms_key, basis_key, cart, with_j, with_k,
+    push_env, pull_env = geometry_products(atoms_key, basis_key, cart, with_j, with_k,
                                  workers=workers, cutoff=cutoff, private_output_bytes=private_output_bytes)
 
     def pack(env, c, a, r):
@@ -148,23 +148,24 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
         geometry_push[order], geometry_pull[order] = push, pull
 
         def geometry_call(is_pull, order, env, c, a, r, density, reference, *vectors):
-            # Reuse existing CPU/screened geometry kernels. AD of this wrapper
-            # is registered below and never exposes packed ENV as its state.
-            def push(*directions):
-                if order == 1:
-                    return geometry.bind(pack(env, c, a, r), density, reference,
-                                         geometry_direction(env, directions[0]))
-                return jax.jvp(lambda q: geometry.bind(pack(env, c, a, q), density, reference,
-                    geometry_direction(env, directions[1])), (r,), (directions[0],))[1]
+            # Pack on the selected device. The same inner primitives serve
+            # both physical basis AD and coordinate-only differentiation.
+            base = pack(env, c, a, r), density, reference
             if is_pull:
-                return jax.vjp(lambda v: push(*vectors[:-1], v), jnp.zeros_like(r))[1](vectors[-1])[0]
-            return push(*vectors)
+                directions = [geometry_direction(env, v) for v in vectors[:-1]]
+                result = pull_env[order].bind(*base, *directions, vectors[-1])
+                return result[..., coordinates]
+            directions = [geometry_direction(env, v) for v in vectors]
+            return push_env[order].bind(*base, *directions)
 
-        register_cpu_product(push, partial(geometry_call, False, order),
-                             lambda env, c, a, r, density, reference, *vectors: (nops, *density.shape))
-        register_cpu_product(pull, partial(geometry_call, True, order),
-                             lambda env, c, a, r, *args: r.shape)
-        for primitive in (push, pull):
+        push.def_abstract_eval(lambda env, c, a, r, density, *args:
+            jax.core.ShapedArray((nops, *density.shape), density.dtype))
+        pull.def_abstract_eval(lambda env, c, a, r, *args:
+            jax.core.ShapedArray((*args[-1].shape[:-4], *r.shape), r.dtype))
+        for primitive, is_pull in ((push, False), (pull, True)):
+            register_eager_dispatch(primitive)
+            mlir.register_lowering(primitive, mlir.lower_fun(
+                partial(geometry_call, is_pull, order), multiple_results=False))
             batching.primitive_batchers[primitive] = partial(batch_product, primitive)
 
     def geometry_derivative(order, is_pull, primals, tangents):
@@ -182,7 +183,12 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
                     terms.append(jnp.zeros_like(primal)+guard((tangent,),
                         "Direct J/K third mixed geometry/basis derivatives are not implemented"))
                 elif is_pull:
-                    terms.append(mixed[kind][2].bind(*base, tangent, vectors[-1]))
+                    contract = partial(mixed[kind][2].bind, *base, tangent)
+                    weights = vectors[-1]
+                    # The basis tangent is shared. Keep its transpose out
+                    # of a nested scan (at most eight cotangents per call).
+                    terms.append(jnp.stack([contract(w) for w in weights])
+                                 if weights.ndim == 5 else contract(weights))
                 else:
                     terms.append(mixed[kind][0].bind(*base, vectors[0], tangent))
         if not isinstance(dr, ad.Zero):
@@ -235,6 +241,8 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
         for primitive, is_pull in ((geometry_push[order], False), (geometry_pull[order], True)):
             ad.primitive_jvps[primitive] = partial(geometry_derivative, order, is_pull)
             ad.primitive_transposes[primitive] = partial(geometry_transpose, order, is_pull)
+
+        register_target_batch(geometry_pull[order])
 
     families = {}
     for kind, size in (("coefficient", len(coefficients)), ("exponent", len(exponents))):
@@ -356,5 +364,5 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
 
     ad.primitive_jvps[value] = value_jvp
     ad.primitive_transposes[value] = value_transpose
-    batching.primitive_batchers[value] = partial(batch_product, value)
+    batching.primitive_batchers[value] = partial(batch_density, value, 4)
     return value.bind

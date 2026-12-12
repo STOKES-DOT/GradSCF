@@ -12,7 +12,8 @@ from jax.extend import core
 from jax.interpreters import ad, batching
 
 from ...._native import register_integrals
-from .common import batch_product, register_cpu_product
+from .libintx_geometry import cuda_geometry_rule
+from .common import batch_product, register_cpu_product, register_target_batch
 
 
 @lru_cache(maxsize=32)
@@ -26,6 +27,7 @@ def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, 
     basis = np.asarray(basis_key, dtype=np.int32)
     nops = int(with_j) + int(with_k)
     products, adjoints = {}, {}
+    cuda_rule = cuda_geometry_rule(atoms, basis, cart, cutoff, with_j, with_k)
 
     for order in (1, 2):
         push = core.Primitive(f"gradscf_direct_jk_geometry_order{order}_jvp")
@@ -41,7 +43,14 @@ def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, 
             target = "gradscf_direct_jk_geometry_vjp_cpu_v2" if transpose else "gradscf_direct_jk_geometry_jvp_cpu_v1"
             options = dict(workers=np.int32(workers)) if transpose else {}
             operands = (direction, vector)
-            if not transpose and workers > 1 and quota and hasattr(handle, "GradSCFDirectJKGeometryJVPParallel"):
+            if transpose and vector.ndim == 5:
+                if not hasattr(handle, "GradSCFDirectJKGeometryVJPBatch"):
+                    raise RuntimeError("Rebuild native integrals for batched direct J/K geometry VJPs.")
+                target = "gradscf_direct_jk_geometry_vjp_batch_cpu_v1"
+                shape = (vector.shape[0], *env.shape)
+                options["cutoff"] = np.float64(cutoff)
+                operands = (reference, *operands)
+            elif not transpose and workers > 1 and quota and hasattr(handle, "GradSCFDirectJKGeometryJVPParallel"):
                 target = "gradscf_direct_jk_geometry_jvp_cpu_v2"
                 options = dict(workers=np.int32(workers), cutoff=np.float64(cutoff),
                                private_output_bytes=np.int64(quota))
@@ -61,9 +70,11 @@ def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, 
                             with_j=np.int32(with_j), with_k=np.int32(with_k), **options)
 
         register_cpu_product(push, partial(call, False, order),
-                             lambda env, density, *vectors: (nops, *density.shape))
+                             lambda env, density, *vectors: (nops, *density.shape),
+                             cuda_rule=partial(cuda_rule, False))
         register_cpu_product(pull, partial(call, True, order),
-                             lambda env, density, *vectors: env.shape)
+                             lambda env, density, *vectors: (*vectors[-1].shape[:-4], *env.shape),
+                             cuda_rule=partial(cuda_rule, True))
         for primitive in (push, pull):
             batching.primitive_batchers[primitive] = partial(batch_product, primitive)
 
@@ -132,4 +143,5 @@ def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, 
         for primitive, is_adjoint in ((products[order], False), (adjoints[order], True)):
             ad.primitive_jvps[primitive] = partial(derivative, order, is_adjoint)
             ad.primitive_transposes[primitive] = partial(transpose_rule, order, is_adjoint)
-    return products[1]
+        register_target_batch(adjoints[order])
+    return products, adjoints

@@ -1,6 +1,6 @@
 """Native direct and packed J/K operators and bound direct-SCF providers."""
 
-from functools import lru_cache
+from functools import lru_cache, partial
 from dataclasses import dataclass, field, replace
 from numbers import Integral
 import jax
@@ -9,6 +9,7 @@ import numpy as np
 from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 from ..._native import register_integrals
+from .autodiff.common import MAX_GEOMETRY_TARGETS, batch_density
 
 
 _DIRECT_JK_PRIVATE_MAX_BYTES = 64 * 1024**2
@@ -61,7 +62,8 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     # Retained vector capacities can exceed the current shell's logical size.
     shapes = len(set(zip(angular, primitive, contractions)))
     scratch = 16*(max_output**4 + cache) + 128*shapes**4
-    # The geometry family has nine components and one shell-sized array of
+    targets = MAX_GEOMETRY_TARGETS
+    # The geometry family has nine components and up to eight arrays of
     # contracted directions or adjoint weights per worker. Derivative
     # angular increments total two: either +2 on one leg or +1 on two legs.
     # Include that shell/cache envelope as well as the ordinary value kernel.
@@ -71,7 +73,7 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     derivative_g = (2*max_l+3)**3*(max_l+2)**2
     derivative_cache = max(6*derivative_g+9*derivative_nf+3*nc+pair_scratch,
                            nc+4*derivative_nf)
-    scratch = max(scratch, 16*(10*max_output**4+derivative_cache)+128*shapes**4)
+    scratch = max(scratch, 16*((9+targets)*max_output**4+derivative_cache)+128*shapes**4+8*9*targets)
     # A coefficient pull uncontracts one leg to nprim functions; exponent
     # raising retains one l+2 Cartesian leg plus reduced/transform buffers.
     basis_block = max(max_p*cart0, max(contractions)*cart2)*max_cart**3
@@ -102,8 +104,9 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     # and coordinate VJP workers share this immutable schedule once per call.
     shell_pairs = shells*(shells+1)//2
     schedule = 32*shell_pairs + 256
-    # Coordinate VJPs reduce one ENV-sized vector per worker. Private value
-    # outputs have a separate native cap and are absent for one worker.
+    # Each additional VJP target reduces one more ENV vector per worker.
+    scratch += (targets-1)*8*(20+3*atoms+total_primitive+total_coefficients)
+    # Private value outputs have a separate native cap and are absent for one worker.
     nao = sum(c*(f if topology.cart else 2*l+1)
               for l, f, c in zip(angular, cart_dims, contractions))
     limit = _private_output_limit(getattr(provider, 'private_output_bytes', None)
@@ -417,27 +420,20 @@ def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k
                   _density_transpose(lambda d: primitive.bind(env, d, *reference), cot))
         return (None, result, *([None] * len(reference)))
 
-    def batch(args, axes):
-        size = next(x.shape[a] for x, a in zip(args, axes) if a is not None)
-        arrays = tuple(batching.bdim_at_front(x, a, size) for x, a in zip(args, axes))
-        return jax.lax.map(lambda xs: primitive.bind(*xs), arrays), 0
-
     ad.primitive_jvps[primitive] = jvp
     ad.primitive_transposes[primitive] = transpose
-    batching.primitive_batchers[primitive] = batch
+    batching.primitive_batchers[primitive] = partial(batch_density, primitive, 1)
     return primitive
 
 
 @lru_cache(maxsize=32)
 def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k, private_output_bytes, screened=False):
-    from functools import partial
-    from .autodiff.common import batch_product
     from .autodiff.direct_jk import geometry_products
 
     atoms = np.asarray(atoms_key, dtype=np.int32)
     offsets = atoms[:, 1, None] + np.arange(3)[None, :]
     operator = _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k, private_output_bytes, screened)
-    geometry = geometry_products(atoms_key, basis_key, cart, with_j, with_k, workers=workers,
+    geometry, _ = geometry_products(atoms_key, basis_key, cart, with_j, with_k, workers=workers,
                                  cutoff=cutoff, private_output_bytes=private_output_bytes)
 
     def pack(env, coordinates):
@@ -471,7 +467,7 @@ def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, 
             # The absent-reference sentinel requests basis-only screening. Keep
             # the primal reference even when payloads become tangents/cotangents.
             screen = reference[0] if reference else jnp.zeros((0, *density.shape[-2:]), dtype=env.dtype)
-            terms.append(geometry.bind(pack(env, coordinates), density, screen, direction))
+            terms.append(geometry[1].bind(pack(env, coordinates), density, screen, direction))
         return primal, sum(terms) if terms else ad.Zero.from_primal_value(primal)
 
     def transpose(cotangent, env, coordinates, density, *reference):
@@ -487,7 +483,7 @@ def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, 
 
     ad.primitive_jvps[value] = value_jvp
     ad.primitive_transposes[value] = transpose
-    batching.primitive_batchers[value] = partial(batch_product, value)
+    batching.primitive_batchers[value] = partial(batch_density, value, 2)
     return value.bind
 
 

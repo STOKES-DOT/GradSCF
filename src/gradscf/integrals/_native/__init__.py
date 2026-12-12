@@ -117,10 +117,16 @@ def register_integrals():
         targets["gradscf_direct_jk_screened_cpu_v1"] = "GradSCFDirectJKScreened"
     if hasattr(handle, "GradSCFDirectJKGeometryJVPParallel"):
         targets["gradscf_direct_jk_geometry_jvp_cpu_v2"] = "GradSCFDirectJKGeometryJVPParallel"
+    if hasattr(handle, "GradSCFDirectJKGeometryVJPBatch"):
+        targets["gradscf_direct_jk_geometry_vjp_batch_cpu_v1"] = "GradSCFDirectJKGeometryVJPBatch"
     for suffix in ("JVP", "VJP"):
         symbol = f"GradSCFDirectJKGeometryScreened{suffix}"
         if hasattr(handle, symbol):
             targets[f"gradscf_direct_jk_geometry_screened_{suffix.lower()}_cpu_v1"] = symbol
+    if hasattr(handle, "GradSCFLibintXJKGeometryCUDA"):
+        jax.ffi.register_ffi_target("gradscf_libintx_jk_geometry_cuda_v1",
+                                    jax.ffi.pycapsule(handle.GradSCFLibintXJKGeometryCUDA),
+                                    platform="CUDA", api_version=1)
     for target, symbol in targets.items():
         if not hasattr(handle, symbol):
             raise RuntimeError(f"The libcint library is stale (missing {symbol}); rebuild with "

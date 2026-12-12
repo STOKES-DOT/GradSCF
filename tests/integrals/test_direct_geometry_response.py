@@ -283,3 +283,66 @@ def test_parallel_geometry_products_respect_output_quota_and_repeat(cutoff):
             serial = result[0]
         elif quota < 2*cotangent.nbytes:
             np.testing.assert_array_equal(result[0], serial)
+
+
+@pytest.mark.parametrize("count,cutoff", [(4, 0.), (9, 1.e-9)])
+def test_many_output_geometry_pullback(problem, count, cutoff):
+    """One physical density and screen, independent (including zero) weights."""
+    plan, _, coords, density, direction, at, _, _ = problem
+    weights = jnp.asarray(np.random.default_rng(812).normal(size=(count, 2, *density.shape)))
+    weights = weights.at[-1].set(0.)
+
+    def action(r, dm):
+        return jnp.stack(plan.get_jk(at(r), dm, screening_threshold=cutoff,
+            screen_density=density, workers=2))
+
+    def many(r, dm, w):
+        _, pull = jax.vjp(action, r, dm)
+        return jax.vmap(pull)(w)
+
+    def serial(r, dm, w):
+        _, pull = jax.vjp(action, r, dm)
+        return jax.lax.map(pull, w)
+
+    def response(fn, r, dm, w):
+        return jax.jvp(lambda q: fn(q, dm, w), (r,), (direction,))
+
+    args = coords, density, weights
+    expected = jax.jit(lambda *a: response(serial, *a))(*args)
+    compiled = jax.jit(lambda *a: response(many, *a)).lower(*args)
+    if coords.devices().pop().platform == "cpu":
+        assert "gradscf_direct_jk_geometry_vjp_batch_cpu_v1" in compiled.as_text()
+    actual = compiled.compile()(*args)
+    for observed, reference in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        np.testing.assert_allclose(observed, reference, atol=2.e-10, rtol=2.e-10)
+
+    # A second transpose must keep output weights separate and add all
+    # contributions to the shared density.
+    def loss(fn, dm, w):
+        return jnp.vdot(fn(coords, dm, w)[0], jnp.sin(w[:, 0, 0, 0, 0])[:, None, None]*direction)
+    cot = jax.jit(jax.grad(lambda dm, w: loss(many, dm, w), (0, 1)))(density, weights)
+    ref = jax.jit(jax.grad(lambda dm, w: loss(serial, dm, w), (0, 1)))(density, weights)
+    for observed, reference in zip(cot, ref):
+        np.testing.assert_allclose(observed, reference, atol=2.e-10, rtol=2.e-10)
+
+
+def test_four_cotangents_share_one_quartet_traversal(problem):
+    from gradscf.integrals._native.diagnostics import get_counts, reset_counts
+    if not get_counts()["enabled"]:
+        pytest.skip("Requires the instrumented native library")
+
+    _, _, coords, density, _, _, action, _ = problem
+
+    @jax.jit
+    def gradients(w):
+        _, pull = jax.vjp(lambda x: jnp.stack(action(x, density)), coords)
+        return jax.vmap(pull)(w)[0]
+
+    def count(targets):
+        weights = jnp.asarray(np.random.default_rng(217).normal(size=(targets, 2, *density.shape)))
+        jax.block_until_ready(gradients(weights))
+        reset_counts()
+        jax.block_until_ready(gradients(weights))
+        return get_counts()["families"]["eri4c"]["scheduled_quartets"]
+
+    assert count(4) == count(1) > 0

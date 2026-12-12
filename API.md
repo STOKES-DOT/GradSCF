@@ -26,7 +26,7 @@ Molecular `gto.M` defaults to real spherical AOs (`cart=False`). Set
 `cart=True` to use the Cartesian basis convention, including when supplying
 Cartesian AO tensors or using legacy local HFX grid features. Local AO
 screening on a basis with d or higher shells currently requires `cart=True`.
-The molecular spherical XC grid supports s, p, d and f shells.
+The molecular spherical XC grid supports s, p, d, f and g shells.
 
 ## Ownership and naming
 
@@ -137,6 +137,13 @@ s1_gradient = gradients[0] + gradients[1]
 hessians = td.total_hessians(weights)         # (3, 3*natoms, 3*natoms)
 s1_hv = td.total_hessian_vector([1.], direction)  # direction has shape (natoms, 3)
 ```
+
+`derivatives(weights, batch_size=4)` shares direct J/K integral blocks
+across groups of output gradients. Set `batch_size=1` to minimize memory.
+For an existing JAX pullback, `jax.vmap(pull)(cotangents)` uses the same
+fusion when the basis, density and screening reference are shared.
+[Optional CUDA geometry products](src/gradscf/integrals/_native/README.md#cuda-direct-jk-geometry-products)
+support Cartesian and real spherical AOs through g.
 
 For an isolated molecule with a co-moving basis and grid, pass
 `use_translation=True` to `total_hessians` to reconstruct the final atom's

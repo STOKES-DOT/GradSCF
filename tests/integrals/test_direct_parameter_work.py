@@ -124,3 +124,25 @@ def test_mixed_zero_basis_direction_retains_its_live_transpose(problem, field):
     assert jnp.linalg.norm(expected) > 1.e-8
     assert jnp.allclose(jax.grad(push)(zero), expected, atol=2.e-10, rtol=2.e-10)
     assert jnp.allclose(push(direction), jnp.vdot(direction, expected), atol=2.e-10, rtol=2.e-10)
+
+
+@pytest.mark.parametrize("field", ["coefficients", "log_exponents"])
+def test_basis_gradient_of_grouped_geometry_pullback(problem, field):
+    plan, parameters, density = problem
+    point, direction = point_and_direction(parameters, field)
+    centers, motion = point_and_direction(parameters, "centers")
+    weights = jnp.stack((jnp.cos(density), jnp.sin(density)))
+    targets = jnp.stack((weights, -.4*weights, jnp.sin(weights)))
+
+    def loss(x):
+        p = changed(parameters, field, x)
+        def action(r):
+            return jnp.stack(plan.get_jk(changed(p, "centers", r), density))
+        _, pull = jax.vjp(action, centers)
+        return jnp.sum(jax.vmap(pull)(targets)[0] * motion)
+
+    step = 1.e-5
+    expected = (loss(point+step*direction) - loss(point-step*direction))/(2*step)
+    actual = jnp.vdot(jax.jit(jax.grad(loss))(point), direction)
+    assert abs(expected) > 1.e-7
+    assert jnp.allclose(actual, expected, atol=2.e-8, rtol=1.e-7)

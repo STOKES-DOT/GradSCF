@@ -3,6 +3,11 @@ project(gradscf_native LANGUAGES C CXX)
 option(GRADSCF_LIBCINT_DIAGNOSTICS "Enable private libcint call counters" OFF)
 option(GRADSCF_CUDA "Build the CUDA molecular grid evaluators" OFF)
 
+set(GRADSCF_LIBINTX_SOURCE "" CACHE PATH "LibintX source tree for optional CUDA J/K geometry products")
+if(GRADSCF_LIBINTX_SOURCE AND NOT GRADSCF_CUDA)
+  message(FATAL_ERROR "GRADSCF_LIBINTX_SOURCE requires GRADSCF_CUDA=ON")
+endif()
+
 if(GRADSCF_CUDA)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "The CUDA molecular grid evaluators require Linux")
@@ -52,6 +57,43 @@ target_include_directories(gradscf_integrals PRIVATE
 if(GRADSCF_CUDA)
   target_sources(gradscf_integrals PRIVATE csrc/ao_grid_cuda.cu csrc/becke_grid_cuda.cu)
 endif()
+if(GRADSCF_LIBINTX_SOURCE)
+  # Use the upstream Boys tables without building unrelated engines or tests.
+  # Check the consumed source files even for a tarball without Git metadata.
+  function(check_libintx_file relative expected)
+    set(source "${GRADSCF_LIBINTX_SOURCE}/src/libintx/${relative}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
+    file(SHA256 "${source}" digest)
+    if(NOT digest STREQUAL expected)
+      message(FATAL_ERROR "LibintX ${relative} does not match 098ffa5e5df425ae78e4ed1302e3b4ec2735fe45")
+    endif()
+  endfunction()
+  check_libintx_file(boys/boys.cc 4d51c180eeba5d4f4d27685a7c8b42b6a57541389fd3353aa1464629997413c2)
+  check_libintx_file(cuda/boys.cc 18b3838537b7b06daca705a8dc812c66c078dc9e390ebc859886ac2a88e6b9ae)
+  check_libintx_file(boys/boys.h cc65f79c994a7c60d9e92a504810d18c53d0f9e282200dd021171d04476a042b)
+  check_libintx_file(boys/reference.h 984bd19f7804d04b89d61a1e41ae265325843bfcfce900f91d8e8c5dc71a5437)
+  check_libintx_file(boys/chebyshev.h 9a6c1caea913dfbef7eb5e3b5631707f3fbfc4895d1f7b8f9b129826e2af6de6)
+  check_libintx_file(boys/asymptotic.h 23a25dfa86d86dafc097215f2fa002f409088c5f9068afe1d1d781a3f0e24960)
+  check_libintx_file(boys/cuda/chebyshev.h 00c2f2f15eab3aad3d5ad1cbfff00955249587528e070362933bc938142a7e3b)
+  check_libintx_file(forward.h 5fec0430e0624cdc0bf95e3e67da313d18176faf8b447d1ace0290f54fcc4633)
+  check_libintx_file(cuda/forward.h c50eed12987298bcd8b907d323458b138e6b355a4c6d5d81a18853384deab030)
+  check_libintx_file(interpolate/chebyshev.h b7f3a5fd0f65937eb78dc6c642e94022d840672db452a56cca94045dbb3fb3b0)
+
+  find_package(CUDAToolkit REQUIRED)
+  add_library(gradscf_libintx_geometry OBJECT
+    "${GRADSCF_LIBINTX_SOURCE}/src/libintx/boys/boys.cc"
+    "${GRADSCF_LIBINTX_SOURCE}/src/libintx/cuda/boys.cc"
+    csrc/libintx_geometry.cu csrc/libintx_geometry_ffi.cc)
+  set_target_properties(gradscf_libintx_geometry PROPERTIES CUDA_STANDARD 20)
+  target_include_directories(gradscf_libintx_geometry PRIVATE
+    "${JAX_INCLUDE_DIR}" "${GRADSCF_LIBINTX_SOURCE}/src"
+    "${GRADSCF_LIBINTX_SOURCE}/include" "${GRADSCF_LIBINTX_SOURCE}/include/eigen3")
+  target_compile_options(gradscf_libintx_geometry PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+  target_link_libraries(gradscf_libintx_geometry PRIVATE CUDA::cudart)
+  target_link_libraries(gradscf_integrals PRIVATE gradscf_libintx_geometry CUDA::cudart)
+endif()
+
 if(GRADSCF_LIBCINT_DIAGNOSTICS)
   target_compile_definitions(gradscf_integrals PRIVATE GRADSCF_LIBCINT_DIAGNOSTICS=1)
 endif()

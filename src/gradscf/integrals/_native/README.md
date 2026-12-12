@@ -89,6 +89,32 @@ point's owner. Set `GRADSCF_NATIVE_THREADS=4` to let up to four XLA CPU
 workers process disjoint tiles. Each worker reuses tile-local distances
 and products. Both native partitions evaluate every atom pair.
 
+## CUDA direct J/K geometry products
+
+On Linux, supply a local [LibintX 098ffa5 source tree](https://github.com/ValeevGroup/libintx/tree/098ffa5e5df425ae78e4ed1302e3b4ec2735fe45)
+including its headers. This optional target uses the upstream Boys function
+and interpolation tables (LGPL-3.0-or-later). GradSCF implements the Cartesian
+Hermite recurrence, its directional derivatives and the direct contractions.
+The CPU build has no LibintX dependency. The V100 tests used CUDA 12.9, a
+C++20-capable CUDA host compiler and JAX FP64.
+
+```sh
+PYTHONPATH=src python -m gradscf.integrals._native.build --cuda --cuda-architectures 70 --libintx-source "$LIBINTX_SOURCE"
+PYTHONPATH=src JAX_PLATFORMS=cuda,cpu JAX_ENABLE_X64=1 python -m pytest -q tests/integrals/test_libintx_geometry_gpu.py
+```
+
+Restart Python after rebuilding. For first and second unscreened Coulomb
+geometry products with s–g shells, JAX selects the CUDA FFI on the GPU.
+The same kernel accepts J, K or both. Spherical inputs are transformed
+on device. Atomic reductions can vary in the last few bits. Screened and
+range-separated products, higher angular momenta, primal J/K and basis
+parameter products retain their existing CPU kernels.
+
+When only output weights vary, the direct VJP shares each unique quartet
+across up to eight cotangents at a time. Larger batches are tiled. The CPU
+path also supports a shared screening reference. Separate densities or
+geometries never share their derivative integrals across different masks.
+
 ## Parameter VJP threading and reuse
 
 The optimized implementation is the sole maintained libcint path. A thread count

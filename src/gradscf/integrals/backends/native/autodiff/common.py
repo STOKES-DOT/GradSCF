@@ -2,7 +2,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.interpreters import batching, mlir
+from jax.interpreters import ad, batching, mlir
 
 
 def batch_product(primitive, args, axes, **params):
@@ -24,8 +24,8 @@ def register_eager_dispatch(primitive):
     primitive.def_impl(dispatch)
 
 
-def register_cpu_product(primitive, call, shape, *, skip_zero_direction=False):
-    """Lower a bounded CPU shell product on CPU or through a CUDA host call."""
+def register_cpu_product(primitive, call, shape, *, skip_zero_direction=False, cuda_rule=None):
+    """Use the CPU shell kernel unless a specialized CUDA rule applies."""
     # Eager calls must also dispatch through the platform-specific lowering.
     register_eager_dispatch(primitive)
     primitive.def_abstract_eval(lambda *args: jax.core.ShapedArray(shape(*args), jnp.float64))
@@ -51,8 +51,76 @@ def register_cpu_product(primitive, call, shape, *, skip_zero_direction=False):
         cpu = jax.local_devices(backend="cpu")[0]
         return np.asarray(host_call(*(jax.device_put(arg, cpu) for arg in args)))
 
-    def cuda(*args):
+    def via_host(*args):
         return jax.pure_callback(callback, jax.ShapeDtypeStruct(shape(*args), jnp.float64),
                                  *args, vmap_method="sequential")
 
+    def cuda(*args):
+        if cuda_rule is not None:
+            return cuda_rule(via_host, *args)
+        return via_host(*args)
+
     mlir.register_lowering(primitive, lowering(cuda), platform="cuda")
+
+
+# Keep in sync with the bounded private shell scratch in direct_jk_geometry.cc.
+MAX_GEOMETRY_TARGETS = 8
+
+
+def batch_density(primitive, index, args, axes):
+    """Fold a mapped set of densities into the existing real J/K batch."""
+    if axes[index] is None or any(a is not None for i, a in enumerate(axes) if i != index):
+        return batch_product(primitive, args, axes)
+    density = jnp.moveaxis(args[index], axes[index], 0)
+    if not density.shape[0]:
+        return batch_product(primitive, args, axes)
+    flat = density.reshape(-1, *density.shape[-2:])
+    out = primitive.bind(*args[:index], flat, *args[index+1:])
+    return out.reshape(out.shape[0], *density.shape), 1
+
+
+def register_target_batch(pull):
+    """Fuse only cotangents of the same primal, mask and Hessian direction.
+
+    A single row has shape (nops, batch, n, n). The native ABI also accepts
+    a leading target dimension. JVPs keep that axis, while transposing
+    a shared input requires summing all of the targets' contributions.
+    """
+    transpose = ad.primitive_transposes[pull]
+
+    def batch(args, axes):
+        if any(a is not None for a in axes[:-1]) or args[-1].ndim != 5:
+            return batch_product(pull, args, axes)
+        weights = jnp.moveaxis(args[-1], axes[-1], 0)
+        size = len(weights)
+        if size < 2:
+            return batch_product(pull, args, axes)
+        apply = lambda block: pull.bind(*args[:-1], block)
+        if size <= MAX_GEOMETRY_TARGETS:
+            return apply(weights), 0
+        blocks, tail = divmod(size, MAX_GEOMETRY_TARGETS)
+        main = size - tail
+        chunks = weights[:main].reshape(blocks, MAX_GEOMETRY_TARGETS, *weights.shape[1:])
+        result = jax.lax.map(apply, chunks)
+        result = result.reshape(main, *result.shape[2:])
+        if tail:
+            result = jnp.concatenate((result, apply(weights[main:])))
+        return result, 0
+
+    def grouped_transpose(cot, *args):
+        weights = args[-1]
+        unknown = ad.is_undefined_primal(weights)
+        shape = weights.aval.shape if unknown else weights.shape
+        if len(shape) == 4 or isinstance(cot, ad.Zero):
+            return transpose(cot, *args)
+        rows = []
+        for i in range(shape[0]):
+            w = (ad.UndefinedPrimal(weights.aval.update(shape=shape[1:]))
+                 if unknown else weights[i])
+            rows.append(transpose(cot[i], *args[:-1], w))
+        # A shared primal collects contributions from every target.
+        return tuple(None if x[0] is None else (jnp.stack(x) if k == len(args)-1 else sum(x))
+                     for k, x in enumerate(zip(*rows)))
+
+    batching.primitive_batchers[pull] = batch
+    ad.primitive_transposes[pull] = grouped_transpose
