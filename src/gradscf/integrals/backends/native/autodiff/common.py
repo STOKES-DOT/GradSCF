@@ -5,10 +5,10 @@ import numpy as np
 from jax.interpreters import batching, mlir
 
 
-def batch_product(primitive, args, axes):
+def batch_product(primitive, args, axes, **params):
     size = next(a.shape[axis] for a, axis in zip(args, axes) if axis is not None)
     arrays = tuple(batching.bdim_at_front(a, axis, size) for a, axis in zip(args, axes))
-    return jax.lax.map(lambda xs: primitive.bind(*xs), arrays), 0
+    return jax.lax.map(lambda xs: primitive.bind(*xs, **params), arrays), 0
 
 
 def register_eager_dispatch(primitive):

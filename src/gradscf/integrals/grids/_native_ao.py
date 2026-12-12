@@ -5,8 +5,11 @@ from functools import lru_cache, partial
 
 import jax
 import jax.numpy as jnp
+from jax.extend import core
+from jax.interpreters import ad, batching, mlir
 import numpy as np
 
+from ..backends.native.autodiff.common import batch_product
 from ..basis.cartesian import cartesian_angular_tuples
 from ..basis.representation import _spherical_shell_blocks
 from .ao import _coordinate_power, _primitive_cartesian_norm_array
@@ -124,8 +127,7 @@ def _shell_ao_reference(coords, centers, exponents, prefactors, layout, deriv):
     return jnp.concatenate((result, lap[None]))
 
 
-@partial(jax.custom_jvp, nondiff_argnums=(4, 5))
-def _collocate(coords, centers, exponents, prefactors, layout, deriv):
+def _collocate_impl(coords, centers, exponents, prefactors, layout, deriv):
     from .._native import register_ao_grid
 
     platforms = register_ao_grid() if coords.dtype == jnp.float64 else ()
@@ -152,12 +154,29 @@ def _collocate(coords, centers, exponents, prefactors, layout, deriv):
     return values.transpose(0, 2, 1)
 
 
-@_collocate.defjvp
-def _collocate_jvp(layout, deriv, primals, tangents):
-    value = _collocate(*primals, layout, deriv)
-    reference = partial(_shell_ao_reference, layout=layout, deriv=deriv)
-    _, tangent = jax.jvp(reference, primals, tangents)
-    return value, tangent
+# A scan can partially evaluate a checkpointed custom_jvp, exposing its
+# raw FFI call in the linearized body. Keep the operation opaque until MLIR
+# lowering so a second differentiation still sees the shell JVP. Static
+# layouts share a single primitive rather than growing the global AD tables.
+_collocate = core.Primitive("gradscf_grid_collocate")
+_collocate.def_impl(_collocate_impl)
+
+
+@_collocate.def_abstract_eval
+def _collocate_shape(coords, centers, exponents, prefactors, *, layout, deriv):
+    return jax.core.ShapedArray(((1, 4, 5)[deriv], coords.shape[0], layout.nao), coords.dtype)
+
+
+def _collocate_jvp(primals, tangents, *, layout, deriv):
+    value = _collocate.bind(*primals, layout=layout, deriv=deriv)
+    reference = jax.checkpoint(partial(_shell_ao_reference, layout=layout, deriv=deriv))
+    directions = tuple(ad.instantiate_zeros(t) for t in tangents)
+    return value, jax.jvp(reference, primals, directions)[1]
+
+
+mlir.register_lowering(_collocate, mlir.lower_fun(_collocate_impl, multiple_results=False))
+batching.primitive_batchers[_collocate] = partial(batch_product, _collocate)
+ad.primitive_jvps[_collocate] = _collocate_jvp
 
 
 @partial(jax.jit, static_argnames=("layout", "deriv"))
@@ -186,5 +205,5 @@ def evaluate_shell_ao(coords, centers, exponents, coefficients, layout, *, deriv
                           jnp.zeros(nshell, dtype=jnp.int32)), axis=1)
     norms = _primitive_cartesian_norm_array(exponents, angulars)
     prefactors = jnp.where(active, coefficients, 0.) * norms
-    values = _collocate(coords, centers, exponents, prefactors, layout, deriv)
+    values = _collocate.bind(coords, centers, exponents, prefactors, layout=layout, deriv=deriv)
     return values if deriv else values[0]
