@@ -1,7 +1,8 @@
 # Private libcint build and FFI
 
-This directory builds the private CPU library for the sole public Gaussian
-interface, `libcint`, with JAX typed FFI entry points. Runtime evaluation does
+This directory builds the private CPU library for the public Gaussian
+interface, `libcint`, and the CPU/CUDA molecular grid evaluators with JAX
+typed FFI entry points. Runtime evaluation does
 not import PySCF/gpu4pyscf Python or load their `libcgto` libraries.
 
 The Gaussian kernels are pinned to libcint v6.1.3. An ERI filling-driver
@@ -16,6 +17,8 @@ remain unmodified; adaptations belong in `patches/`.
 
 - `__init__.py`, `build.py`: private library loading and offline build CLI.
 - `csrc/ffi.cc`: GradSCF C++ value FFI adapter.
+- `csrc/ao_grid.cc`, `csrc/ao_grid_cuda.cu`, `csrc/ao_grid.h`: molecular AO grid collocation.
+- `csrc/becke_grid.cc`, `csrc/becke_grid_cuda.cu`: Becke quadrature weight partitioning.
 - `csrc/geometry.cc`: streaming analytic coordinate JVP/VJP drivers.
 - `csrc/geometry_hessian.cc`: analytic bilinear coordinate Hessian products and adjoints.
 - `csrc/geometry_contraction.h`: shared second-coordinate contraction and nuclear-center terms.
@@ -60,6 +63,31 @@ Rebuild against the installed JAX headers after changing JAX versions.
 Linux and macOS are supported build targets. `--jobs` defaults to 2 for
 compilation only. Integral
 evaluation is serial by default and does not modify process-wide threading settings.
+
+## CUDA molecular grids
+
+With a CUDA-enabled JAX environment and the NVIDIA toolkit installed on Linux,
+build for the GPU's compute capability. This example targets V100 with CUDA 12:
+
+```sh
+PYTHONPATH=src python -m gradscf.integrals._native.build --cuda --cuda-architectures 70
+PYTHONPATH=src JAX_PLATFORMS=cuda JAX_ENABLE_X64=1 python -m pytest -q tests/test_native_grid_ao.py
+```
+
+Standard molecular SCF grids select the AO evaluator at JAX lowering time.
+The CPU and CUDA implementations share contracted radial moments and sparse
+angular polynomials for Cartesian or real spherical s–g shells. The CUDA
+evaluator reads and writes JAX device buffers on the XLA stream. JAX evaluates
+the same shell formulas on platforms without a matching native evaluator or
+for non-FP64 inputs. The custom JVP differentiates the shell formulas with
+respect to grid points, shell centers, primitive exponents, and coefficients.
+JAX supplies the transposed and higher-order derivatives.
+
+The same build includes the CUDA Becke weight partition. The CPU
+partition processes point tiles and writes the normalized weight for each
+point's owner. Set `GRADSCF_NATIVE_THREADS=4` to let up to four XLA CPU
+workers process disjoint tiles. Each worker reuses tile-local distances
+and products. Both native partitions evaluate every atom pair.
 
 ## Parameter VJP threading and reuse
 

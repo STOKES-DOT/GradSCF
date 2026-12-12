@@ -158,7 +158,8 @@ def _streamed_grid(basis, coords, weights, *, needs_ao_laplacian,
     adaptive = grid_block_size == 0 and grid_max_memory is None
     if _existing_provider is None:
         return AOGrid.from_basis(basis, coords, weights, block_size=block, adaptive=adaptive,
-                                 ao_transform=ao_transform)
+                                 ao_transform=ao_transform,
+                                 shell_projection=True)
     # The caller supplies a provider for this same physical quadrature.
     if _existing_provider.block_size == block and _existing_provider.adaptive == adaptive:
         return _existing_provider
@@ -281,8 +282,9 @@ def _empty_ao_payload(nao, dtype):
 
 
 def _dense_ao_payload(basis, coords, *, needs_ao_laplacian, evaluate, ao_transform=None):
-    ao, derivatives = evaluate(basis, coords, deriv=2 if needs_ao_laplacian else 1)
-    if ao_transform is not None:
+    options = {"spherical": ao_transform is not None} if getattr(basis, "shells", ()) else {}
+    ao, derivatives = evaluate(basis, coords, deriv=2 if needs_ao_laplacian else 1, **options)
+    if ao_transform is not None and not options:
         derivatives = derivatives @ ao_transform
         ao = derivatives[0]
     if needs_ao_laplacian:

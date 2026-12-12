@@ -17,7 +17,8 @@ def verify_vendor(native):
                 raise RuntimeError(f"Vendored source checksum mismatch: {path}")
 
 
-def build_native(*, build_dir, output_dir, jobs=2, blas_library=None, diagnostics=False):
+def build_native(*, build_dir, output_dir, jobs=2, blas_library=None, diagnostics=False,
+                 cuda=False, cuda_architectures=None):
     """Build the bundled integral sources against the available XLA FFI headers."""
     import jaxlib
 
@@ -31,11 +32,16 @@ def build_native(*, build_dir, output_dir, jobs=2, blas_library=None, diagnostic
         if not blas_library.is_file():
             raise ValueError("blas_library must point to an existing LP64 BLAS library")
         blas_args = [f"-DGRADSCF_BLAS_LIBRARY={blas_library.resolve()}"]
+    if cuda_architectures is not None and not cuda:
+        raise ValueError("cuda_architectures requires a CUDA build")
+    cuda_args = ([f"-DCMAKE_CUDA_ARCHITECTURES={cuda_architectures}"]
+                 if cuda_architectures is not None else [])
     subprocess.run([
         "cmake", "-S", str(native), "-B", str(build_dir.resolve()),
         "-DCMAKE_BUILD_TYPE=Release", f"-DJAX_INCLUDE_DIR={include}",
         f"-DGRADSCF_OUTPUT_DIR={output_dir.resolve()}", *blas_args,
         f"-DGRADSCF_LIBCINT_DIAGNOSTICS={'ON' if diagnostics else 'OFF'}",
+        f"-DGRADSCF_CUDA={'ON' if cuda else 'OFF'}", *cuda_args,
     ], check=True)
     subprocess.run(["cmake", "--build", str(build_dir.resolve()), "--parallel", str(jobs)], check=True)
 
@@ -47,14 +53,20 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--diagnostics", action="store_true",
                         help="Opt into call counters for a separate diagnostic build, not clean timing.")
+    parser.add_argument("--cuda", action="store_true", help="Build the CUDA AO and Becke grid evaluators.")
+    parser.add_argument("--cuda-architectures",
+                        help="CMake CUDA architectures, e.g. 120 or '70;120'.")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.cuda_architectures is not None and not args.cuda:
+        parser.error("--cuda-architectures requires --cuda")
     native = Path(__file__).resolve().parent
     if args.blas_library is not None and not args.blas_library.is_file():
         parser.error("--blas-library must point to an existing LP64 BLAS library")
     build_native(build_dir=args.build_dir or native / "build", output_dir=native / "lib",
-                 jobs=args.jobs, blas_library=args.blas_library, diagnostics=args.diagnostics)
+                 jobs=args.jobs, blas_library=args.blas_library, diagnostics=args.diagnostics,
+                 cuda=args.cuda, cuda_architectures=args.cuda_architectures)
 
 
 if __name__ == "__main__":
