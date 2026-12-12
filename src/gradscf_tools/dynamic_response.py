@@ -9,14 +9,13 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
-from gradscf.scf.molecules import QuadratureGrid, RestrictedMolecule
 from gradscf.solvers import LinearOperator, LinearSolverConfig
 from gradscf.solvers.diagnostics import require_converged_derivative
 from gradscf.solvers.linear import solve_complex
 from gradscf.tddft import gen_tdhf_vind
 from gradscf.tddft._semilocal_response import SemilocalResponseFunctional
 
-from .molecular_response import MolecularEnergy
+from .molecular_response import MolecularEnergy, _restricted_reference
 
 
 class DynamicPolarizabilityResult(NamedTuple):
@@ -109,26 +108,10 @@ class MolecularPolarizability:
     def reference(self, coordinates):
         """Return a fresh array reference and its stationary flag, inside AD."""
         state, inputs = self.energy.solve_with_inputs(coordinates)
-        c = state.mo_coeff
-        fock = state.fock_matrix[0]
         moving = replace(self.energy.parameters, centers=coordinates[self.energy.owners],
                          nuclear_coords=coordinates)
         position = self.energy.plan.evaluate('dipole', moving, origin=jnp.zeros(3))
-        eri = inputs['eri']
-        extra = {}
-        if self.energy.rsh is not None:
-            extra = dict(eri_lr=inputs['eri_lr'], dispersion_energy=inputs['dispersion_energy'],
-                         range_separated_coefficients=self.energy.rsh.to_range_separated_hybrid_coefficients())
-        reference = RestrictedMolecule(
-            ao=inputs['ao'], ao_deriv1=inputs['ao_deriv1'],
-            grid=QuadratureGrid(inputs['grid_weights']), dipole_integrals=position,
-            rep_tensor=eri if eri.ndim == 4 else jnp.zeros(0, dtype=eri.dtype),
-            eri_pair_matrix=eri if eri.ndim == 2 else None,
-            mo_coeff=c, mo_occ=state.mo_occ[0]*2, mo_energy=jnp.diag(c.T@fock@c),
-            rdm1=state.density_matrix, h1e=inputs['hcore'],
-            nuclear_repulsion=inputs['nuclear_repulsion'], overlap_matrix=inputs['overlap'],
-            nocc=self.nocc, fock_matrix=fock, **extra)
-        return reference, state.stationary
+        return _restricted_reference(self.energy, state, inputs, self.nocc, position), state.stationary
 
     def __call__(self, coordinates, frequency=0., *, damping=0.):
         reference, stationary = self.reference(jnp.asarray(coordinates))

@@ -118,6 +118,45 @@ real per-cell energy for `D + Z_q + Z_q†`. `dfpt.DFPT(mf, q=q)` then derives t
 finite-q kernel by AD and retains model/reference derivatives. A diagonal-k
 energy alone is insufficient. See [the finite-q contract](src/gradscf/dfpt/FINITE_Q.md#external-energy-functionals).
 
+## Local full TDDFT energy derivatives
+
+For a converged, real, closed-shell RHF or RKS calculation, use the bounded
+dense response helper for nuclear gradients and second derivatives. It
+requires an unscreened direct J/K response (`direct_scf_tol=0.`), FP64,
+and a stable reference. The current geometry adapter accepts HF, LDA and
+GGA including global hybrids. Rebuild it after changing the reference.
+
+```python
+import numpy as np
+from gradscf_tools.tddft_response import TDDFTGeometry
+
+td = TDDFTGeometry(mf)
+weights = np.eye(3)  # Three isolated singlet roots in energy order
+values, gradients = td.derivatives(weights)   # E0 followed by three gaps
+s1_gradient = gradients[0] + gradients[1]
+hessians = td.total_hessians(weights)         # (3, 3*natoms, 3*natoms)
+s1_hv = td.total_hessian_vector([1.], direction)  # direction has shape (natoms, 3)
+```
+
+For an isolated molecule with a co-moving basis and grid, pass
+`use_translation=True` to `total_hessians` to reconstruct the final atom's
+rows and columns by translational invariance. The default evaluates every
+upper triangular element independently.
+
+Energies use Hartree and distances use bohr. Each row of the weight matrix
+defines a fixed linear combination of excitation gaps. Total-energy products
+apply the same weights to the corresponding excited-state total energies.
+For a single downstream loss, `values, pull = td.linearize(weights)` allows
+`pull(cotangent)[0]` to contract all outputs in one reverse pass.
+
+An unresolved cluster must receive equal weights within each row. For an
+isolated S1/S2 cluster, use `[[0.5, 0.5]]` for the centroid. An omitted
+column has zero weight, so a truncated cluster is rejected. The lower-level
+`gradscf.tddft.RPAEnergyResponse` also accepts a complete stable RPA spectrum
+and a differentiable TDHF row action. Its local expansion is valid through
+second order at the supplied reference only. The usual matrix-free energy
+solver retains its existing interface and derivative semantics.
+
 ## Migration scope
 
 This is an intentional import-path break. Repository examples, workflows and

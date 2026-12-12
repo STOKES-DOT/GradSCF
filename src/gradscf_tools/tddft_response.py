@@ -1,0 +1,186 @@
+"""Relaxed nuclear gradients and Hessian products of molecular singlet energies."""
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from gradscf._memory import workspace_bytes
+from gradscf.solvers import EigenSolverConfig, solve_stable_rpa
+from gradscf.tddft import RPAEnergyResponse, gen_tdhf_vind
+from gradscf.tddft._semilocal_response import SemilocalResponseFunctional
+
+from .molecular_response import MolecularEnergy, _restricted_reference
+
+
+class TDDFTGeometry:
+    """Local full TDHF/TDDFT derivatives at one converged closed-shell geometry.
+
+    Use a fresh instance after changing the geometry or the SCF inputs. The
+    dense occupied/virtual space is bounded by max_dense. The unscreened
+    direct AO engine never needs a four-index AO tensor. Coordinates are in
+    bohr and energies in Hartree. Weights act on the lowest positive roots
+    in energy order and must be equal within each unresolved cluster.
+
+    For a converged direct RKS reference, for example::
+
+        model = TDDFTGeometry(mf)
+        energies, gradients = model.derivatives(np.eye(3))
+        hv = model.total_hessian_vector([1., 0., 0.], direction)
+
+    The first entry of energies and gradients is the ground state, followed
+    by the requested excitation gaps. The second call uses the total energy
+    of S1, which must be isolated. Use [.5, .5] for an S1/S2 centroid.
+    """
+
+    def __init__(self, mf, *, gradient_tolerance=1e-7, gap_tol=1e-8,
+                 residual_tol=1e-8, max_dense=2048, max_memory=None):
+        self.model = model = MolecularEnergy(mf, forward="reference", jk_backend="direct",
+            gradient_tolerance=gradient_tolerance, max_memory=max_memory)
+        if model.unrestricted or model.rsh is not None or model.direct_scf_tol != 0:
+            raise NotImplementedError("Supply closed-shell HF or global-hybrid/semilocal RKS "
+                                      "with zero direct screening threshold.")
+        self.nocc = int(np.sum(model.occupations[0]))
+        n = self.nocc * (model.coefficients.shape[1] - self.nocc)
+        if not 0 < n <= max_dense:
+            raise ValueError("The occupied/virtual dimension must be positive and within max_dense.")
+        if not np.all(model.occupations[0, :self.nocc] == 1):
+            raise ValueError("Occupied orbitals must precede virtual orbitals.")
+        if model.max_memory is not None:
+            # A/B, their actions, the full X/Y frame and dense factorizations.
+            workspace_bytes(model.max_memory, resident_bytes=16 * n * n * model.coefficients.dtype.itemsize)
+        self.gap_tol = gap_tol
+        self.residual_tol = residual_tol
+        self.functional = SemilocalResponseFunctional(model.xc)
+        self.options = dict(two_electron_mode="direct", direct_tol=0.,
+                            direct_workers=model.direct_scf_workers, integral_cache="none",
+                            grid_block_size=4096)
+        if model.max_memory is not None:
+            self.options["max_memory"] = model.max_memory
+        self.coordinates = model.coordinates
+        a, b, stationary = jax.jit(self._blocks)(self.coordinates, model.coefficients)
+        if not bool(stationary):
+            raise ValueError("The SCF reference is not stationary.")
+        config = EigenSolverConfig(method="dense", nroots=n, atol=residual_tol, max_dense=max_dense)
+        self.spectrum = solve_stable_rpa(a, b, config=config)
+        if not bool(self.spectrum.stable & jnp.all(self.spectrum.converged)):
+            raise ValueError("A stable and converged full RPA spectrum is required.")
+        # For real closed-shell rotations in (i,a) order, the orbital
+        # energy Hessian is 4(A+B). Its factor serves every adjoint RHS.
+        self._factor = jnp.linalg.cholesky(4 * (a + b))
+        self._prepare = jax.jit(self._linearization)
+        self._product = jax.jit(self._hvp)
+        self._mixed_product = jax.jit(self._mixed)
+
+    def _action(self, coords, coeff, factor=None):
+        state, inputs = self.model.solve_with_inputs(coords, solution=coeff, orbital_cholesky=factor)
+        reference = _restricted_reference(self.model, state, inputs, self.nocc)
+        return state, gen_tdhf_vind(reference, self.functional, response_kernel_options=self.options)
+
+    def _blocks(self, coords, coeff):
+        state, op = self._action(coords, coeff)
+        n = op.delta_eps.size
+        rows = op(jnp.eye(n, 2 * n, dtype=coords.dtype))
+        return rows[:, :n].T, -rows[:, n:].T, state.stationary
+
+    def _targets(self, weights):
+        return RPAEnergyResponse.from_result(self.spectrum, weights,
+            gap_tol=self.gap_tol, residual_tol=self.residual_tol)
+
+    def _local(self, coords, coeff, factor, targets, order):
+        state, op = self._action(coords, coeff, factor)
+        gaps = targets.local_energies(op(targets.rows), order=order)
+        values = jnp.concatenate((state.total_energy[None], gaps))
+        return jnp.where(state.stationary, values, jnp.nan)
+
+    def _linearization(self, coords, coeff, factor, targets):
+        return jax.vjp(lambda r: self._local(r, coeff, factor, targets, 1), coords)
+
+    def linearize(self, weights):
+        """Return [E0, weighted gaps] and a reusable nuclear-coordinate VJP.
+
+        A scalar loss can supply its cotangent directly to this pullback.
+        The pullback returns a one-element tuple as in jax.vjp.
+        """
+        return self._prepare(self.coordinates, self.model.coefficients, self._factor,
+                             self._targets(weights))
+
+    def derivatives(self, weights):
+        """Evaluate ground and gap gradients (Ha/bohr) from one linearization."""
+        values, pull = self.linearize(weights)
+        gradients = _all_gradients(pull, jnp.eye(values.size, dtype=values.dtype))
+        _check(values, gradients)
+        return values, gradients
+
+    def _hvp(self, coords, coeff, factor, targets, direction):
+        def total(r):
+            values = self._local(r, coeff, factor, targets, 2)
+            return values[0] * targets.weights.sum() + values[1]
+
+        return jax.jvp(jax.value_and_grad(total), (coords,), (direction,))
+
+    def total_hessian_vector(self, weights, direction):
+        """Return H v for a fixed weighted sum of total excited-state energies."""
+        direction = jnp.asarray(direction)
+        if (direction.shape != self.coordinates.shape or jnp.iscomplexobj(direction)
+                or not np.isfinite(direction).all()):
+            raise ValueError("A finite real nuclear direction of shape (natom, 3) is required.")
+        if np.ndim(weights) != 1:
+            raise ValueError("Supply one weight vector for a Hessian-vector product.")
+        targets = self._targets(np.asarray(weights)[None, :])
+        (value, gradient), (_, product) = self._product(
+            self.coordinates, self.model.coefficients, self._factor, targets,
+            direction.astype(self.coordinates.dtype))
+        _check(value, gradient, product)
+        return product
+
+    def _mixed(self, coords, coeff, factor, targets, u, v):
+        def totals(r):
+            values = self._local(r, coeff, factor, targets, 2)
+            return values[0] * targets.weights.sum(axis=1) + values[1:]
+
+        def first(r):
+            return jax.jvp(totals, (r,), (u,))[1]
+
+        return jax.jvp(first, (coords,), (v,))[1]
+
+    def total_hessians(self, weights, *, use_translation=False):
+        """Compute all requested Cartesian Hessians in Ha/bohr² at this anchor.
+
+        Each pair of coordinate directions is shared across the full set of
+        target energies. Two forward derivatives avoid a separate transpose
+        for each output. Only the upper triangle is evaluated. This mode
+        targets many states of small molecules. For a single state or just
+        a few directions, prefer total_hessian_vector.
+
+        For an isolated molecule with co-moving AOs and grid, use_translation
+        reconstructs the last atom's three rows and columns from the zero
+        translation sums. Leave it off to test the sums independently.
+        """
+        targets = self._targets(weights)
+        size = self.coordinates.size
+        n = size - 3 if use_translation and size > 3 else size
+        axes = jnp.eye(n, size, dtype=self.coordinates.dtype).reshape(n, *self.coordinates.shape)
+        out = np.empty((targets.weights.shape[0], n, n))
+        # Stream pairs so the number of live integral and grid workspaces
+        # does not grow with the number of direction pairs.
+        for i, j in zip(*np.triu_indices(n)):
+            values = self._mixed_product(self.coordinates, self.model.coefficients,
+                                         self._factor, targets, axes[i], axes[j])
+            _check(values)
+            out[:, i, j] = out[:, j, i] = np.asarray(values)
+        if n != size:
+            # For each Cartesian axis d/dR_last = -sum_{a != last} d/dR_a.
+            last_columns = -out.reshape(len(out), n, -1, 3).sum(axis=2)
+            top = np.concatenate((out, last_columns), axis=2)
+            last_rows = -top.reshape(len(out), -1, 3, size).sum(axis=1)
+            out = np.concatenate((top, last_rows), axis=1)
+        return jnp.asarray(out)
+
+
+@jax.jit
+def _all_gradients(pull, rows):
+    return jax.lax.map(lambda w: pull(w)[0], rows)
+
+
+def _check(*values):
+    if not all(np.isfinite(v).all() for v in values):
+        raise RuntimeError("TD energy or relaxed response failed. Check the SCF and linear residuals.")
