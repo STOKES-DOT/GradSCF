@@ -146,8 +146,35 @@ def cuda_ri_rule(atm, bas, cart, split, layout, shape, *, derivative=0, suffix="
     return lower
 
 
+def _apply_packed(packed, left):
+    """Rematerialize only a symmetric gather during the coefficient pullback."""
+    from ...molecular.density_fitting import unpack_factors
+
+    m, (n, width) = len(packed), left.shape
+    rows = min(m, max(1, (4 << 20)//(n*n*packed.dtype.itemsize)))
+
+    def contract(data):
+        return jnp.einsum("Pij,ia->Paj", unpack_factors(data, n), left, precision="highest")
+
+    if rows == m:
+        return jax.checkpoint(contract)(packed)
+
+    @jax.checkpoint
+    def step(i, out):
+        start = i*rows
+        tile = jax.lax.dynamic_slice_in_dim(packed, start, rows, axis=0)
+        return jax.lax.dynamic_update_slice_in_dim(out, contract(tile), start, axis=0)
+
+    full, tail = divmod(m, rows)
+    initial = jnp.zeros((m, width, n), dtype=left.dtype)
+    result = jax.lax.fori_loop(0, full, step, initial)
+    if tail:
+        result = result.at[full*rows:].set(jax.checkpoint(contract)(packed[full*rows:]))
+    return result
+
+
 @lru_cache(maxsize=32)
-def _project(atoms, basis, cart, split, m, n, width):
+def _project(atoms, basis, cart, split, m, n, width, retain):
     """Apply a symmetric three-center block or its transpose at fixed basis."""
     from .autodiff.common import batch_product, register_cpu_product
     from ...molecular.density_fitting import unpack_factors
@@ -164,6 +191,12 @@ def _project(atoms, basis, cart, split, m, n, width):
         def jvp(primals, tangents):
             if not isinstance(tangents[0], ad.Zero):
                 raise NotImplementedError("Three-center MO projection requires fixed basis and geometry")
+            if retain and op is forward and not isinstance(tangents[1], ad.Zero):
+                # Linearize the actual tiled map so JAX transposes it as a
+                # scan with only the packed factors retained between calls.
+                packed = evaluate(atm, bas, primals[0], (m, n*(n+1)//2),
+                                  layout=3, cart=cart, split=split)
+                return jax.jvp(partial(_apply_packed, packed), primals[1:], tangents[1:])
             value = op.bind(*primals)
             if isinstance(tangents[1], ad.Zero):
                 return value, ad.Zero.from_primal_value(value)
@@ -187,8 +220,13 @@ def _project(atoms, basis, cart, split, m, n, width):
     return forward.bind
 
 
-def project(atm, bas, env, left, *, naux, cart, split):
-    return _project(_key(atm), _key(bas), cart, split, naux, *left.shape)(env, left)
+def project(atm, bas, env, left, *, naux, cart, split, ad_cache_bytes=64 << 20):
+    from gradscf._memory import validate_reserved_bytes
+
+    n = left.shape[0]
+    limit = validate_reserved_bytes(ad_cache_bytes, name="ad_cache_bytes")
+    retain = naux * (n*(n+1)//2) * env.dtype.itemsize <= limit
+    return _project(_key(atm), _key(bas), cart, split, naux, *left.shape, retain)(env, left)
 
 
 @lru_cache(maxsize=32)

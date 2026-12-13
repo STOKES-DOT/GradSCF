@@ -60,7 +60,8 @@ def _small():
     return integrals.make_auxiliary_plan(top, aux), p, a
 
 
-def test_ri_projection_coefficient_jvp_vjp_hvp(device):
+@pytest.mark.parametrize("cache_bytes", [0, 64 << 20])
+def test_ri_projection_coefficient_jvp_vjp_hvp(device, cache_bytes):
     with jax.default_device(jax.devices("cpu")[0]):
         plan, p, a = _small()
         dense = _dense(plan, p, a)
@@ -72,7 +73,7 @@ def test_ri_projection_coefficient_jvp_vjp_hvp(device):
 
     def response(q, b, c, u):
         def loss(x):
-            z = plan.project_three_center(q, b, x)
+            z = plan.project_three_center(q, b, x, ad_cache_bytes=cache_bytes)
             return jnp.sin(z).sum(), z
         op = jax.value_and_grad(loss, has_aux=True)
         ((_, value), g), ((_, tangent), h) = jax.jvp(op, (c,), (u,))
@@ -81,7 +82,11 @@ def test_ri_projection_coefficient_jvp_vjp_hvp(device):
     with jax.default_device(device):
         args = jax.device_put((p, a, left, direction), device)
         lowered = jax.jit(response).lower(*args)
-        if device.platform == "gpu":
+        if device.platform == "gpu" and cache_bytes:
+            hlo = lowered.as_text()
+            assert hlo.count("gradscf_libintx_ri_cuda_v1") == 1
+            assert "gradscf_libintx_ri_project_cuda_v1" not in hlo
+        elif device.platform == "gpu":
             calls = [s for s in lowered.as_text().splitlines() if "gradscf_libintx_ri_project_cuda_v1" in s]
             for mode in (0, 1):
                 assert any(f"transpose = {mode}" in s for s in calls)
@@ -94,6 +99,8 @@ def test_ri_projection_invalid_inputs_and_fixed_basis():
     with jax.default_device(jax.devices("cpu")[0]):
         plan, p, a = _small()
         left = jnp.ones((plan.orbital.nao, 1))
+        with pytest.raises(ValueError, match="ad_cache_bytes"):
+            plan.project_three_center(p, a, left, ad_cache_bytes=-1)
         for invalid in (left[:, 0], left.T, left[:, :0]):
             with pytest.raises(ValueError, match="shape"):
                 plan.project_three_center(p, a, invalid)
@@ -101,3 +108,36 @@ def test_ri_projection_invalid_inputs_and_fixed_basis():
             plan.project_three_center(p, a, left + 1j)
         with pytest.raises(NotImplementedError, match="fixed basis"):
             jax.grad(lambda r: plan.project_three_center(replace(p, centers=r), a, left).sum())(p.centers)
+
+
+def test_projection_cache_threshold_and_row_tail():
+    from gradscf.integrals.backends.native.density_fitting import _apply_packed
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        plan, p, a = _small()
+        n = plan.orbital.nao
+        left = jnp.ones((n, 1))
+        limit = plan.auxiliary.nao * (n*(n+1)//2) * 8
+        for budget in (limit-1, limit):
+            fn = lambda x: plan.project_three_center(p, a, x, ad_cache_bytes=budget).sum()
+            program = str(jax.make_jaxpr(jax.grad(fn))(left))
+            assert ("gradscf_ri_project_transpose" in program) == (budget < limit)
+            assert ("gradscf_ri_3c" in program) == (budget == limit)
+
+        # 64 rows of 96x96 doubles cross the expansion tile and leave a tail.
+        rng = np.random.default_rng(838)
+        n = 96
+        b = jnp.asarray(.01*rng.normal(size=(64, n*(n+1)//2)))
+        c, u = (jnp.asarray(rng.normal(size=(n, 3))) for _ in range(2))
+        dense = np.zeros((len(b), n, n))
+        i, j = np.tril_indices(n)
+        dense[:, i, j] = dense[:, j, i] = np.asarray(b)
+
+        def response(model):
+            def loss(x):
+                return jnp.sum(jnp.sin(model(x)))
+            return jax.jit(lambda x: jax.jvp(jax.value_and_grad(loss), (x,), (u,)))(c)
+        got = response(lambda x: _apply_packed(b, x))
+        expected = response(lambda x: jnp.einsum("Lij,ia->Laj", dense, x))
+        for x, y in zip(jax.tree.leaves(got), jax.tree.leaves(expected)):
+            np.testing.assert_allclose(x, y, atol=3e-11, rtol=3e-10)

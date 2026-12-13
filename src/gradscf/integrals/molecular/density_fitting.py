@@ -175,16 +175,18 @@ class AuxiliaryPlan:
             raise ValueError("Expected a nonempty coefficient matrix of shape (nao, nleft).")
         return left.astype(jnp.float64)
 
-    def project_three_center(self, parameters, auxiliary_parameters, left):
+    def project_three_center(self, parameters, auxiliary_parameters, left, *, ad_cache_bytes=64 << 20):
         """Return raw (P, a, j) integrals, contracting the first AO with left[:, a].
 
         The fixed-basis map is linear in real MO coefficients. CUDA accumulates
-        both images of each AO pair without storing the packed 3c tensor.
+        both images of each AO pair without storing the packed 3c tensor
+        for value-only calls. During MO AD, retain packed values up to
+        ad_cache_bytes (64 MiB by default). Zero forces recomputation.
         """
         from ..backends.native.density_fitting import project
 
         return project(*self._pack(parameters, auxiliary_parameters), self._projector(left),
-                       naux=self.auxiliary.nao, cart=self.orbital.cart,
+                       naux=self.auxiliary.nao, cart=self.orbital.cart, ad_cache_bytes=ad_cache_bytes,
                        split=len(self.orbital.angular_momenta))
 
     def _auxiliary_shell_widths(self):
@@ -261,7 +263,8 @@ class AuxiliaryPlan:
             if left is None:
                 yield evaluate(atm, block_basis, env, (rows, npair), layout=3, cart=cart, split=split)
             else:
-                yield project(atm, block_basis, env, left, naux=rows, cart=cart, split=split)
+                yield project(atm, block_basis, env, left, naux=rows, cart=cart, split=split,
+                              ad_cache_bytes=0)
             first = last
 
     def metric_factor(self, parameters, auxiliary_parameters, *, lindep=1e-12):
@@ -354,10 +357,12 @@ def unpack_factors(packed, nao):
     packed = jnp.asarray(packed)
     if packed.ndim != 2 or packed.shape[1] != nao * (nao + 1) // 2:
         raise ValueError("Packed RI factor shape mismatch.")
-    i, j = np.tril_indices(nao)
-    out = jnp.zeros((packed.shape[0], nao, nao), dtype=packed.dtype)
-    out = out.at[:, i, j].set(packed)
-    return out.at[:, j, i].set(packed)
+    # One gather touches the diagonal once. Its transpose accumulates
+    # both off-diagonal cotangents into their shared packed element.
+    ids = jnp.arange(nao, dtype=jnp.int32 if nao <= 46340 else jnp.int64)
+    hi = jnp.maximum(ids[:, None], ids)
+    index = hi*(hi+1)//2 + jnp.minimum(ids[:, None], ids)
+    return packed[:, index]
 
 
 def project_factors(packed_primitive, transform, *, block_size=64):
