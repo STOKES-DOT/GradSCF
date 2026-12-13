@@ -318,6 +318,60 @@ def test_external_consumers_select_required_jk_operators(
                                atol=1e-14, rtol=0)
 
 
+@pytest.mark.parametrize("source", ["direct", "df", "full", "packed"])
+def test_dm21_joint_jk_value_and_gradient(external_reference, monkeypatch, source):
+    from gradscf.model.neural_xc.training import targets
+
+    state, eri = external_reference
+    # Alternative integral providers must not require a placeholder ERI.
+    state = replace(state, rep_tensor=None)
+    calls = []
+    native_jk = NativeDirectBasis.get_jk
+
+    def counted(provider, dm, *, with_j=True, with_k=True, **kwargs):
+        calls.append((with_j, with_k))
+        return native_jk(provider, dm, with_j=with_j, with_k=with_k, **kwargs)
+
+    monkeypatch.setattr(NativeDirectBasis, "get_jk", counted)
+    if source == "df":
+        # Supplying both sources exercises DF precedence over direct J/K.
+        factors = jnp.array([[[.8, .2], [.2, .3]], [[.3, -.1], [-.1, .6]]])
+        state = replace(state, df_factors=factors)
+        eri = jnp.einsum("Qpq,Qrs->pqrs", factors, factors)
+    elif source == "full":
+        state = replace(state, direct_basis=None, rep_tensor=eri)
+    elif source == "packed":
+        i, j = np.tril_indices(2)
+        state = replace(state, direct_basis=None, eri_pair_matrix=eri[i, j][:, i, j])
+
+    bindings = []
+
+    def bind(alpha, molecule):
+        bindings.append(True)
+        return SimpleNamespace(exact_exchange_fraction=alpha,
+                               grid_potential=lambda m: jnp.zeros_like(m.grid.weights))
+
+    functional = SimpleNamespace(bind_to_molecule_for_scf=bind)
+
+    def actual(dm, alpha):
+        return targets.dm21_scf_regularization_delta_energy(alpha, functional, replace(state, rdm1=dm))
+
+    def oracle(dm, alpha):
+        coulomb = jnp.einsum("pqrs,rs->pq", eri, dm)
+        exchange = jnp.einsum("prqs,rs->pq", eri, dm)
+        fock = state.h1e + coulomb - .5 * alpha * exchange
+        # The reference has identity orbitals, occupations (1, 0) and a 6 Ha gap.
+        return -(fock[0, 1]**2 + fock[1, 0]**2) / 12.
+
+    inputs = jnp.array([[1.2, .17], [.17, .8]]), jnp.asarray(.35)
+    expected = jax.value_and_grad(oracle, (0, 1))(*inputs)
+    observed = jax.jit(jax.value_and_grad(actual, (0, 1)))(*inputs)
+    assert calls == ([(True, True)] if source == "direct" else [])
+    assert len(bindings) == 1
+    for got, want in zip(jax.tree.leaves(observed), jax.tree.leaves(expected)):
+        np.testing.assert_allclose(got, want, atol=2e-12, rtol=2e-12)
+
+
 @pytest.mark.parametrize("beta_occupied", [False, True])
 @pytest.mark.parametrize("mode,backward", [
     ("fixed_density", "implicit"), ("self_consistent", "explicit"),

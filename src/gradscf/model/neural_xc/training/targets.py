@@ -17,11 +17,15 @@ from gradscf.scf import (
     UKSConfig,
     run_uks_from_integrals,
 )
-from gradscf.integrals import build_j_from_eri_pair_matrix, build_jk_from_eri_pair_matrix
 from gradscf.integrals.backends.native.jk import _selected_jk
 from gradscf.integrals.molecular.jk import build_j_from_df, build_jk_from_df
+from gradscf.scf.autodiff import (
+    _coulomb_matrix,
+    _df_factors_from_molecule,
+    _repulsion_integrals_from_molecule,
+)
 from gradscf.scf.molecules import UnrestrictedMolecule, _evaluate_grid_density
-from gradscf.scf.rks import _vxc_matrix_from_grid_potential
+from gradscf.scf.rks import _build_jk, _vxc_matrix_from_grid_potential
 from gradscf.tools.spectra import HARTREE_TO_EV, lorentzian_spectrum, oscillator_strengths
 from gradscf.tddft.response_options import (
     ResponseKernelOptions,
@@ -438,74 +442,40 @@ def _one_body_energy(density_matrix: Array, h1e: Array) -> Array:
     return jnp.einsum("ij,ij->", density_matrix, jnp.asarray(h1e))
 
 
-def _coulomb_potential(density_matrix: Array, rep_tensor: Array) -> Array:
-    rep = jnp.asarray(rep_tensor)
-    if rep.ndim == 2:
-        return build_j_from_eri_pair_matrix(rep, density_matrix)
-    if int(rep.size) == 0:
-        raise ValueError("Coulomb potential requires full AO ERI or packed AO-pair ERI data.")
-    return jnp.einsum("pqrt,rt->pq", rep, density_matrix)
-
-
-def _exchange_potential(density_matrix: Array, rep_tensor: Array) -> Array:
-    rep = jnp.asarray(rep_tensor)
-    if rep.ndim == 2:
-        _, k_matrix = build_jk_from_eri_pair_matrix(rep, density_matrix)
-        return k_matrix
-    if int(rep.size) == 0:
-        raise ValueError("Exchange potential requires full AO ERI or packed AO-pair ERI data.")
-    return jnp.einsum("prqs,rs->pq", rep, density_matrix)
-
-
 def _coulomb_energy(density_matrix: Array, rep_tensor: Array) -> Array:
-    potential = _coulomb_potential(density_matrix, rep_tensor)
+    potential = _coulomb_matrix(rep_tensor, density_matrix)
     return 0.5 * jnp.einsum("ij,ij->", density_matrix, potential)
 
 
-def _coulomb_potential_from_molecule(molecule: Any, density_matrix: Array) -> Array:
-    df_factors = getattr(molecule, "df_factors", None)
-    if df_factors is not None:
-        factors = jnp.asarray(df_factors)
-        if int(factors.size) > 0:
-            return build_j_from_df(factors, density_matrix)
+def _jk_from_molecule(
+    molecule: Any, density_matrix: Array, *, with_j: bool = True, with_k: bool = True,
+) -> tuple[Array, Array]:
+    """Use one joint contraction when both potentials share a density."""
+    factors = _df_factors_from_molecule(molecule)
+    if factors is not None:
+        if with_k:
+            j_mat, k_mat = build_jk_from_df(factors, density_matrix)
+            return (j_mat if with_j else jnp.zeros_like(j_mat)), k_mat
+        j_mat = build_j_from_df(factors, density_matrix) if with_j else jnp.zeros_like(density_matrix)
+        return j_mat, jnp.zeros_like(j_mat)
     direct_basis = getattr(molecule, "direct_basis", None)
     if callable(getattr(direct_basis, "get_jk", None)):
-        return _selected_jk(direct_basis, density_matrix, with_k=False)[0]
-    return _coulomb_potential(density_matrix, _repulsion_integrals_from_molecule(molecule))
+        return _selected_jk(direct_basis, density_matrix, with_j=with_j, with_k=with_k)
+    rep = _repulsion_integrals_from_molecule(molecule)
+    return _build_jk(rep, density_matrix, with_j=with_j, with_k=with_k)
+
+
+def _coulomb_potential_from_molecule(molecule: Any, density_matrix: Array) -> Array:
+    return _jk_from_molecule(molecule, density_matrix, with_k=False)[0]
 
 
 def _exchange_potential_from_molecule(molecule: Any, density_matrix: Array) -> Array:
-    df_factors = getattr(molecule, "df_factors", None)
-    if df_factors is not None:
-        factors = jnp.asarray(df_factors)
-        if int(factors.size) > 0:
-            _, k_matrix = build_jk_from_df(factors, density_matrix)
-            return k_matrix
-    direct_basis = getattr(molecule, "direct_basis", None)
-    if callable(getattr(direct_basis, "get_jk", None)):
-        return _selected_jk(direct_basis, density_matrix, with_j=False)[1]
-    return _exchange_potential(density_matrix, _repulsion_integrals_from_molecule(molecule))
+    return _jk_from_molecule(molecule, density_matrix, with_j=False)[1]
 
 
 def _coulomb_energy_from_molecule(molecule: Any, density_matrix: Array) -> Array:
     potential = _coulomb_potential_from_molecule(molecule, density_matrix)
     return 0.5 * jnp.einsum("ij,ij->", density_matrix, potential)
-
-
-def _repulsion_integrals_from_molecule(molecule: Any) -> Array:
-    rep_tensor = getattr(molecule, "rep_tensor", None)
-    if rep_tensor is not None:
-        rep = jnp.asarray(rep_tensor)
-        if int(rep.size) > 0:
-            return rep
-    pair = getattr(molecule, "eri_pair_matrix", None)
-    if pair is not None:
-        pair_arr = jnp.asarray(pair)
-        if int(pair_arr.size) > 0:
-            return pair_arr
-    if rep_tensor is None:
-        raise AttributeError("Molecule-like object must define rep_tensor or eri_pair_matrix.")
-    return jnp.asarray(rep_tensor)
 
 
 def _replace_molecule_copy(molecule: Any, **updates: Any) -> Any:
@@ -1518,8 +1488,8 @@ def _grid_xc_potential_components(
     params: PyTree,
     functional: Any,
     molecule: Any,
+    resolved: Any,
 ) -> tuple[Array, Array, Array, Array, str]:
-    resolved = _resolved_xc_object(params, functional, molecule)
     component_getter = getattr(resolved, "grid_potential_components", None)
     response_kind = _normalize_response_feature_kind(
         getattr(resolved, "response_feature_kind", None)
@@ -1567,16 +1537,6 @@ def _grid_xc_potential_components(
     return v_rho, v_grad, v_tau, v_lapl, "LDA"
 
 
-def _effective_exact_exchange_fraction(
-    params: PyTree,
-    functional: Any,
-    molecule: Any,
-) -> Array:
-    resolved = _resolved_xc_object(params, functional, molecule)
-    exact_exchange_fraction = getattr(resolved, "exact_exchange_fraction", 0.0)
-    return jnp.asarray(exact_exchange_fraction)
-
-
 def dm21_scf_regularization_delta_energy(
     params: PyTree,
     functional: Any,
@@ -1598,8 +1558,6 @@ def dm21_scf_regularization_delta_energy(
         raise AttributeError("Molecule-like object must define grid.weights.")
     if getattr(molecule, "h1e", None) is None:
         raise AttributeError("Molecule-like object must define h1e.")
-    if getattr(molecule, "rep_tensor", None) is None:
-        raise AttributeError("Molecule-like object must define rep_tensor.")
     if getattr(molecule, "mo_coeff", None) is None or getattr(molecule, "mo_occ", None) is None:
         raise AttributeError("Molecule-like object must define mo_coeff and mo_occ.")
     if getattr(molecule, "mo_energy", None) is None:
@@ -1610,10 +1568,9 @@ def dm21_scf_regularization_delta_energy(
     ao_deriv1 = getattr(molecule, "ao_deriv1", None)
     weights = jnp.asarray(molecule.grid.weights)
     h1e = jnp.asarray(molecule.h1e)
+    resolved = _resolved_xc_object(params, functional, molecule)
     v_rho, v_grad, v_tau, v_lapl, xc_kind = _grid_xc_potential_components(
-        params,
-        functional,
-        molecule,
+        params, functional, molecule, resolved,
     )
     v_rho = jnp.nan_to_num(v_rho, nan=0.0, posinf=0.0, neginf=0.0)
     v_grad = jnp.nan_to_num(v_grad, nan=0.0, posinf=0.0, neginf=0.0)
@@ -1644,9 +1601,8 @@ def dm21_scf_regularization_delta_energy(
         xc_kind=kind,
     )
 
-    j_matrix = _coulomb_potential_from_molecule(molecule, density_matrix)
-    k_matrix = _exchange_potential_from_molecule(molecule, density_matrix)
-    alpha = _effective_exact_exchange_fraction(params, functional, molecule)
+    j_matrix, k_matrix = _jk_from_molecule(molecule, density_matrix)
+    alpha = jnp.asarray(getattr(resolved, "exact_exchange_fraction", 0.0))
     fock = h1e + j_matrix - 0.5 * alpha * k_matrix + vxc_matrix
 
     mo_coeff, mo_occ, mo_energy = _restricted_channel_with_energies(molecule)
