@@ -13,8 +13,7 @@ from ...basis.types import check_parameter_shapes
 from ...basis.normalization import normalized_shell_coefficients
 
 
-@partial(jax.jit, static_argnums=0)
-def _normalized_data(topology, parameters, origin):
+def _shell_data(topology, parameters):
     """Batch equal shell shapes, then restore the static libcint shell order."""
     groups = {}
     for i, key in enumerate(zip(topology.angular_momenta, topology.primitive_counts,
@@ -32,8 +31,12 @@ def _normalized_data(topology, parameters, origin):
         for i in indices:
             offsets[i] = np.arange(start, start+width, dtype=np.int32)
             start += width
-    shells = jnp.concatenate(chunks)[np.concatenate(offsets)]
-    return _environment(parameters, (shells,), origin)
+    return jnp.concatenate(chunks)[np.concatenate(offsets)]
+
+
+@partial(jax.jit, static_argnums=0)
+def _normalized_data(topology, parameters, origin):
+    return _environment(parameters, (_shell_data(topology, parameters),), origin)
 
 
 def pack(plan, parameters, *, origin=None):
@@ -67,6 +70,26 @@ def pack_environment(plan, parameters, coefficients, *, origin=None):
     return plan.atm, plan.bas, _environment(parameters, shells, origin)
 
 
+@partial(jax.jit, static_argnums=0)
+def _separated_data(topology, parameters):
+    """Split normalized orbital data in one program, with an independent ENV."""
+    packed = _shell_data(topology, parameters)
+    offset = 0
+    alpha, coeff = [], []
+    for n, k in zip(topology.primitive_counts, topology.contraction_counts):
+        alpha.extend(range(offset, offset+n))
+        coeff.extend(range(offset+n, offset+n*(k+1)))
+        offset += n*(k+1)
+    # A live scatter into packed could retain a spurious ENV tangent. The
+    # placeholders must be constant even for nested basis/geometry AD.
+    static = np.zeros(offset, dtype=np.float64)
+    static[alpha] = 1.
+    env = _environment(parameters, (jnp.asarray(static),), None)
+    # Gathering exponents from the packed table would introduce a structural
+    # dependence on coefficients under transposition, even for a zero tangent.
+    return env, packed[np.asarray(coeff, np.int32)], jnp.concatenate(parameters.exponents)
+
+
 def coefficient_data(plan, parameters, *, active_shells=None, separate_exponents=False):
     """Separate active normalized coefficients and optionally exponents.
 
@@ -79,6 +102,8 @@ def coefficient_data(plan, parameters, *, active_shells=None, separate_exponents
     count = len(plan.bas) if active_shells is None else int(active_shells)
     if not 0 < count <= len(plan.bas):
         raise ValueError("Invalid active coefficient shell count.")
+    if separate_exponents and count == len(plan.bas):
+        return plan.atm, plan.bas, *_separated_data(plan.topology, parameters)
     normalized = tuple(normalized_shell_coefficients(l, a, c)
                        for l, a, c in zip(plan.topology.angular_momenta,
                                          parameters.exponents, parameters.coefficients))
