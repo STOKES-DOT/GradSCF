@@ -115,9 +115,26 @@ or an oversized residual, the CUDA transpose regenerates integrals.
 Value-only calls keep the fused projection. The streamed helper always
 uses recomputation to avoid retaining an entire sequence of tiles.
 Both routes support coefficient JVPs, VJPs and Hessian products.
-For geometry derivatives use `plan.geometry_factors` followed by
-`transform_df_factors`. CPU execution of the projected helper contracts
-the packed values of each tile.
+CPU execution of the fixed-basis helper contracts the packed values
+of each tile.
+
+## Geometry-dependent MO factors
+
+`plan.geometry_mo_factors(p, aux, left, right, lindep=1e-12)` returns
+`(naux, nleft, nright)` with live orbital and auxiliary shell centers and
+both real MO coefficient matrices. This interface projects the smaller
+space first, finishes the other leg in JAX and whitens the resulting
+MO panels using the full moving metric. Its numerical reference is
+`transform_df_factors(plan.geometry_factors(p, aux), left, right)`.
+Use the existing AO-level factors if the caller already has them or
+needs to reuse them across many other spaces.
+
+The CUDA implementation contracts 3c values and derivatives as it
+generates them. In a joint pullback the kernel accumulates center and
+MO weights in one traversal. CPU contracts geometric derivatives in
+the shell loop and uses packed 3c values for the coefficient-only term.
+Both routes differentiate the Cholesky solve and support joint Hessian
+products. See the [rank and derivative limits](../integrals/_native/README.md#ri-coordinate-products).
 
 ## Early contraction of small MO pairs
 
@@ -131,10 +148,18 @@ projects the remaining two legs and restores the requested axis order.
 The batch uses AO matrices of size `O(B * ncart**2)` for `B` pairs, plus
 the shared J/K workspace, MO intermediates and requested outputs. This
 avoids materializing a four-index AO tile for these requests. The current
-heuristic requires the CUDA v4 J/K kernel, s through g shells, 24 to 65535
-Cartesian AOs, at most 25 column pairs and sufficient workspace. Larger
-or disjoint requests use the slab planner. These limits reflect V100
-measurements and can give different tradeoffs on other hardware.
+heuristic requires the CUDA v4 J/K kernel, s through g shells and 24 to
+65535 Cartesian AOs. For fewer than 96 Cartesian AOs the limit stays
+at 25 ordered pairs. Larger bases admit up to 64 independent pairs.
+The planner splits them into at most three batches of at most 40 rows
+each under the remaining workspace budget. It drops padding before
+restoring the original axes. Disjoint or oversized requests use slabs.
+
+When the two contracted legs have the same space ID, J needs only
+the lower triangle. For K, the free MO legs must also have equal IDs,
+so that exchanging the contracted columns transposes the final matrix.
+Distinct IDs retain independent derivatives even for equal-valued
+arrays. The thresholds are based on V100 measurements.
 
 The public block API is unchanged. Coefficient, projection and coordinate
 products through second order follow the same conventions as the slab

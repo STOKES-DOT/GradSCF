@@ -132,16 +132,77 @@ def test_early_eligibility_and_memory_bound(monkeypatch):
     assert actual.shape == sizes
 
 
-@pytest.mark.skipif(os.getenv('GRADSCF_TEST_GPU') != '1', reason='CUDA device required')
-def test_early_cuda_spherical_joint_action(monkeypatch):
-    gpu = jax.devices('gpu')[0]
-    if not native._early_cuda(gpu):
+def test_wide_early_plan_limits_and_space_identity():
+    # 100 Cartesian functions trigger the wide cost regime.
+    basis, _ = _problem(False)
+    top = replace(basis.plan.topology, contraction_counts=(40, 12, 4))
+    ovov = ((0, 1, 0, 1),)
+    assert native._early_plan(top, (10, 17), ovov)[2:] == (True, 55)
+    assert native._early_plan(top, (12, 17), ovov) is None
+    # Independent occupied spaces, or unequal free K legs with matching
+    # shapes, cannot use the transpose relation after MO projection.
+    assert native._early_plan(top, (8, 17, 8), ((0, 1, 2, 1),))[2:] == (False, 64)
+    assert native._early_plan(top, (8, 17, 17), ((0, 1, 0, 2),))[2:] == (False, 64)
+    # The latter free legs can remain different in a Coulomb contraction.
+    assert native._early_plan(top, (8, 17, 17), ((0, 0, 1, 2),))[2:] == (True, 36)
+    n = replace(basis.plan.topology, cart=True).nao
+    fixed = native._early_bytes(basis)
+    cost = 8*(10*n*n + 17*n)
+    # Bound width even with ample memory, then shrink when space is tight.
+    assert native._early_batch(basis, (10, 17), 55, fixed + 64*cost) == 28
+    # 55 unique pairs split into three equal batches (two padded rows).
+    assert native._early_batch(basis, (10, 17), 55, fixed + 20*cost) == 19
+    assert not native._early_batch(basis, (10, 17), 55, fixed + 19*cost - 1)
+
+
+def test_equal_untied_free_k_spaces_have_independent_adjoints(monkeypatch):
+    _early(monkeypatch)
+    monkeypatch.setattr(native, '_WIDE_MIN_AO', 0)
+    monkeypatch.setattr(native, '_EARLY_TILE', 15)
+    basis, _ = _problem(False)
+    eri = basis.plan.evaluate('eri', basis.parameters)
+    rng = np.random.default_rng(825)
+    occupied, virtual = (jnp.asarray(rng.normal(scale=.2, size=(basis.nao, n))) for n in (6, 7))
+    weight = jnp.asarray(rng.normal(size=(6, 7, 6, 7)))
+
+    def loss(left, right, direct):
+        if direct:
+            block, = ao2mo.transform_eri_blocks((occupied, left, right), ((0, 1, 0, 2),),
+                                                 direct_basis=basis, max_memory=80.)
+        else:
+            block = jnp.einsum('pqrs,pi,qa,rj,sb->iajb', eri, occupied, left, occupied, right,
+                               precision='highest')
+        return jnp.vdot(weight, block)
+
+    fn = jax.jit(jax.value_and_grad(loss, (0, 1)), static_argnums=2)
+    expected = fn(virtual, virtual, False)
+    assert not np.allclose(*expected[1])
+    actual = fn(virtual, virtual, True)
+    for got, want in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        np.testing.assert_allclose(got, want, atol=3e-11, rtol=3e-10)
+
+
+@pytest.mark.parametrize('wide', [False, True])
+@pytest.mark.parametrize('device', ['cpu', pytest.param('gpu', marks=pytest.mark.skipif(
+    os.getenv('GRADSCF_TEST_GPU') != '1', reason='CUDA device required'))])
+def test_early_spherical_joint_action(monkeypatch, wide, device):
+    target = jax.devices(device)[0]
+    if device == 'gpu' and not native._early_cuda(target):
         pytest.skip('Requires CUDA direct J/K v4')
+    if device == 'cpu':
+        _early(monkeypatch)
     # Force the small-system route only to keep the independent dense oracle cheap.
     monkeypatch.setattr(native, '_EARLY_MIN_AO', 0)
     basis, cs = _problem(False)
     params = basis.parameters
-    requests = ((0, 1, 2, 3), (1, 3, 0, 2), (0, 1, 2, 3))
+    if wide:
+        monkeypatch.setattr(native, '_WIDE_MIN_AO', 0)
+        monkeypatch.setattr(native, '_EARLY_TILE', 13)
+        rng = np.random.default_rng(823)
+        cs = tuple(jnp.asarray(rng.normal(scale=.2, size=(basis.nao, n))) for n in (7, 9))
+        requests = ((0, 1, 0, 1), (0, 0, 1, 1), (1, 0, 1, 0), (0, 0, 0, 0))
+    else:
+        requests = ((0, 1, 2, 3), (1, 3, 0, 2), (0, 1, 2, 3))
 
     def loss(inputs, p, direct):
         r, cs = inputs
@@ -153,7 +214,8 @@ def test_early_cuda_spherical_joint_action(monkeypatch):
             eri = basis.plan.evaluate('eri', moving)
             blocks = [jnp.einsum('pqrs,pa,qb,rc,sd->abcd', eri, *(cs[i] for i in key),
                                  precision='highest') for key in requests]
-        return sum((i+1)*jnp.sin(g).sum() for i, g in enumerate(blocks))
+        return sum((i+1)*jnp.vdot(jnp.cos(jnp.arange(g.size).reshape(g.shape)), jnp.sin(g))
+                   for i, g in enumerate(blocks))
 
     def response(inputs, directions, p, direct):
         fn = jax.value_and_grad(lambda x: loss(x, p, direct))
@@ -162,12 +224,17 @@ def test_early_cuda_spherical_joint_action(monkeypatch):
     inputs = params.centers, cs
     direction = jax.tree.map(lambda x: jnp.cos(x+.1)*.05, inputs)
     expected = jax.jit(response, static_argnums=3)(inputs, direction, params, False)
-    with jax.default_device(gpu):
-        args = jax.device_put((inputs, direction, params), gpu)
+    with jax.default_device(target):
+        args = jax.device_put((inputs, direction, params), target)
         lowered = jax.jit(response, static_argnums=3).lower(*args, True)
-        assert 'gradscf_libintx_jk_cuda_v4' in lowered.as_text()
-        assert 'gradscf_libintx_slab_cuda' not in lowered.as_text()
+        if device == 'gpu':
+            assert 'gradscf_libintx_jk_cuda_v4' in lowered.as_text()
+            assert 'gradscf_libintx_slab_cuda' not in lowered.as_text()
+        if wide:
+            # 28 independent pairs, three batches of ten. No all-pair AO action.
+            n = replace(basis.plan.topology, cart=True).nao if device == 'gpu' else basis.nao
+            assert f'tensor<10x{n}x{n}xf64>' in lowered.as_text()
         actual = lowered.compile()(*args)
     for got, want in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
-        assert got.devices() == {gpu}
+        assert got.devices() == {target}
         np.testing.assert_allclose(got, want, atol=3e-10, rtol=3e-9)
