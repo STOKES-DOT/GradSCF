@@ -1,12 +1,21 @@
 """Checked eager EOM-CCSD facades; numerical work belongs to shared solvers."""
 
 from dataclasses import fields
+
+import jax
 import numpy as np
-from ..._memory import resolve_memory_mb, tree_storage_bytes
+from ..._cache import static_controls
+from ..._memory import array_device, compiled_memory_mb, resolve_memory_mb, tree_storage_bytes
 from ...scf.reference import _array_signature
 from .types import EOMConfig, EOMPrecisionDiagnostics, EOMSubspaceResult
 from .amplitudes import EOMAmplitudeSpace
 from .operators import run_eom, run_eom_from_integrals
+
+
+# The iterative operator closes over linearized CC equations. Trace it once
+# per sector, solver and budget while keeping amplitudes and ERIs dynamic.
+_prepared_davidson = jax.jit(run_eom_from_integrals,
+    static_argnames=("config", "cc_config", "max_memory", "reserved_bytes"))
 
 
 class _EOM:
@@ -91,9 +100,16 @@ class _EOM:
         reserved = tree_storage_bytes(self.ground.mf, ref,
             getattr(self.ground, 'lambda_result', None), exclude=owned)
         if self.ground._integrals is not None:
-            self.result = run_eom_from_integrals(self.ground._integrals,
-                self.ground.result, config=cfg, cc_config=self.ground._config(),
-                max_memory=self.max_memory, reserved_bytes=reserved, probes=probes)
+            ints = self.ground._integrals
+            solve, budget = run_eom_from_integrals, self.max_memory
+            device = array_device(getattr(ints, "fock", None))
+            cc_config = self.ground._config()
+            if cfg.solver == "davidson" and static_controls(cfg, cc_config):
+                solve, budget = _prepared_davidson, compiled_memory_mb(budget, device)
+            with jax.default_device(device):
+                self.result = solve(ints, self.ground.result, config=cfg,
+                    cc_config=cc_config, max_memory=budget,
+                    reserved_bytes=reserved, probes=probes)
         else:
             self.result = run_eom(ref.h1, ref.eri, self.ground.result, nocc=ref.nocc,
                 frozen=self.ground.frozen, config=cfg, cc_config=self.ground._config(),

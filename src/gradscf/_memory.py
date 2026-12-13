@@ -121,6 +121,22 @@ def effective_memory_mb(max_memory, device=None) -> float:
     return requested
 
 
+def compiled_memory_mb(max_memory, device):
+    """Recheck capacity on every eager call before reusing a static plan.
+
+    Keep the original limit if it fits. Otherwise round available memory
+    down to six significant binary bits to avoid recompiling for small
+    allocator fluctuations. workspace_bytes still applies the reserve once.
+    """
+    from math import frexp, ldexp
+
+    cap = effective_memory_mb(max_memory, device)
+    if cap >= max_memory:
+        return cap
+    fraction, exponent = frexp(cap)
+    return ldexp(int(fraction * 64), exponent - 6)
+
+
 def _requested_workspace_bytes(max_memory):
     """Requested usable bytes after the shared reserve, without device queries."""
     total = int(validate_memory_mb(max_memory)*1_000_000)

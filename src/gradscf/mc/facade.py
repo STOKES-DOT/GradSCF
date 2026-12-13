@@ -8,9 +8,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from gradscf._cache import array_cache
+from gradscf._cache import array_cache, static_controls
 from gradscf._memory import (
-    resolve_memory_mb, tree_storage_bytes, validate_memory_mb, workspace_bytes,
+    compiled_memory_mb, resolve_memory_mb, tree_storage_bytes, validate_memory_mb, workspace_bytes,
 )
 from gradscf.ao2mo.active import orbital_selection, read_ao_representation
 from gradscf.solvers import EigenSolverConfig
@@ -185,6 +185,21 @@ class CASCI:
         return spin2 * (spin2 + 2) / 4., spin2 + 1
 
 
+@array_cache(maxsize=8, max_bytes=16_000_000, payload_bytes=lambda _, space: space.storage_bytes)
+def _casscf_program(space):
+    """Reuse the traced orbital loop for a fixed CSF graph, never a solved state."""
+    from .orbitals import solve_casscf
+
+    def run(s, h, c, enuc, ao, ci0, *, core, active, config, max_cycle, conv_tol,
+            conv_tol_grad, max_memory):
+        return solve_casscf(s, h, c, enuc, space, core=core, active=active, config=config,
+            ci0=ci0, max_cycle=max_cycle, conv_tol=conv_tol, conv_tol_grad=conv_tol_grad,
+            max_memory=max_memory, **ao)
+
+    keys = ("core", "active", "config", "max_cycle", "conv_tol", "conv_tol_grad", "max_memory")
+    return run, jax.jit(run, static_argnames=keys)
+
+
 class CASSCF(CASCI):
     """Joint orbital and fixed-spin CI optimization in a specified active space."""
 
@@ -196,11 +211,12 @@ class CASSCF(CASCI):
         self.conv_tol_grad = conv_tol_grad
 
     def _solve(self, s, h, c, enuc, space, core, active, ao, ci0):
-        from .orbitals import solve_casscf
-
-        state = solve_casscf(
-            s, h, c, enuc, space, core=core, active=active, config=self.config,
-            ci0=ci0, max_cycle=self.max_cycle, conv_tol=self.conv_tol,
-            conv_tol_grad=self.conv_tol_grad, max_memory=self.max_memory, **ao,
-        )
+        # Device-dependent budget planning runs while tracing the loop.
+        with jax.default_device(c.device):
+            eager, compiled = _casscf_program(space)
+            options = dict(core=core, active=active, config=self.config, max_cycle=self.max_cycle,
+                           conv_tol=self.conv_tol, conv_tol_grad=self.conv_tol_grad,
+                           max_memory=compiled_memory_mb(self.max_memory, c.device))
+            solve = compiled if static_controls(*options.values()) else eager
+            state = solve(s, h, c, enuc, ao, ci0, **options)
         return state, state.mo_coeff, state.orbital_gradient
