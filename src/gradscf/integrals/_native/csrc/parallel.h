@@ -57,14 +57,14 @@ void parallel_vjp(Driver& driver,double* output,Apply apply) {
 // Coordinate adjoints reduce only ENV-sized vectors. The contracted integral
 // cotangent is shared read-only; no worker allocates a packed/full ERI tensor.
 template<class Tables,class Apply>
-void parallel_shell_vjp(Tables& tables,double* output,Apply apply) {
+void parallel_shell_vjp(Tables& tables,double* output,Apply apply,size_t targets=1) {
   const int active=int(tables.ao.size())-1;
   if (native_threads(active)==1) {apply(tables,output,0,active);return;}
   struct Driver {
     Tables t;
     int active,first_shell=0,shell_stride=1;
     size_t count;
-  } driver{tables,active,0,1,tables.env.size()};
+  } driver{tables,active,0,1,targets*tables.env.size()};
   parallel_vjp(driver,output,[&](auto& local,double* out) {
     for (int first=local.first_shell;first<local.active;first+=local.shell_stride)
       apply(local.t,out,first,first+1);

@@ -69,7 +69,8 @@ void for_each_geometry_hessian_entry(IntegralTables& t, int op, int cart,
     Intor mixed_cart[]={int1e_ipovlpip_cart,int1e_ipkinip_cart,int1e_iprinvip_cart,int1e_iprip_cart};
     Intor mixed_sph[]={int1e_ipovlpip_sph,int1e_ipkinip_sph,int1e_iprinvip_sph,int1e_iprip_sph};
     const int components=op==3 ? 3 : 1;
-    for (int i=0; i<nshell; ++i) for (int j=0; j<nshell; ++j) {
+    const int stop=last_shell<0 ? nshell : last_shell;
+    for (int i=first_shell; i<stop; ++i) for (int j=0; j<nshell; ++j) {
       int shells[]={i,j};
       int di=t.ao[i+1]-t.ao[i],dj=t.ao[j+1]-t.ao[j];
       size_t size=size_t(di)*dj;
@@ -136,10 +137,14 @@ void contract_geometry_hessian(IntegralTables& t, int op, int cart,
                                 const double* u, const double* input,
                                 double* output, Evaluate&& evaluate,
                                 const ERIWindow* window=nullptr,
-                                int first_shell=0,int last_shell=-1) {
+                                int first_shell=0,int last_shell=-1,size_t targets=1) {
   auto add=[&](size_t index,int a,int b,double value) {
     if (index==ERIWindow::outside) return;
-    if constexpr (transpose) output[a]+=value*u[b]*input[index];
+    if constexpr (transpose) {
+      const size_t stride=size_t(t.n)*t.n*(op==3 ? 3:1);
+      for (size_t k=0;k<targets;++k)
+        output[k*t.env.size()+a]+=value*u[b]*input[k*stride+index];
+    }
     else output[index]+=value*u[a]*input[b];
   };
   for_each_geometry_hessian_entry(t,op,cart,evaluate,add,window,first_shell,last_shell);

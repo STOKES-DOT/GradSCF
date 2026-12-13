@@ -42,10 +42,14 @@ static ffi::Error GeometryHessianImpl(ffi::BufferR2<ffi::S32> atoms,
       }
     };
     check_direction(direction);
+    size_t targets=1;
     if constexpr (transpose) {
-      check_shape(vector);
-      if (result->dimensions().size()!=1 || result->element_count()!=t.env.size())
-        throw std::invalid_argument("Invalid geometry Hessian VJP output shape");
+      if (op!=4) targets=t.check_one_electron_pull(vector,*result);
+      else {
+        check_shape(vector);
+        if (result->dimensions().size()!=1 || result->element_count()!=t.env.size())
+          throw std::invalid_argument("Invalid geometry Hessian VJP output shape");
+      }
       for (size_t i=0; i<vector.element_count(); ++i)
         if (!std::isfinite(vector.typed_data()[i]))
           throw std::invalid_argument("Derivative vector must be finite");
@@ -57,22 +61,17 @@ static ffi::Error GeometryHessianImpl(ffi::BufferR2<ffi::S32> atoms,
     const double* input=vector.typed_data();
     double* output=result->typed_data();
     std::fill(output,output+result->element_count(),0.);
-    auto evaluate=[&](Intor kernel,int* shells,size_t size,
-                      std::vector<double>& block,std::vector<double>& cache,int) {
-      t.shell(kernel,shells,size,block,cache);
+    auto contract=[&](IntegralTables& local,double* out,int first,int last) {
+      auto evaluate=[&](Intor kernel,int* shells,size_t size,
+                        std::vector<double>& block,std::vector<double>& cache,int) {
+        local.shell(kernel,shells,size,block,cache,op==4 ? 4:2);
+      };
+      contract_geometry_hessian<transpose>(local,op,cart,u,input,out,evaluate,
+          (slice || compact_layout>=0) ? &window : nullptr,first,last,targets);
     };
-    if constexpr (transpose) {
-      if (compact_layout>=0) {
-        parallel_shell_vjp(t,output,[&](auto& local,double* out,int first,int last) {
-          auto local_evaluate=[&](Intor kernel,int* shells,size_t size,
-              std::vector<double>& block,std::vector<double>& cache,int) {
-            local.shell(kernel,shells,size,block,cache);
-          };
-          contract_geometry_hessian<true>(local,op,cart,u,input,out,local_evaluate,&window,first,last);
-        });
-      } else contract_geometry_hessian<true>(t,op,cart,u,input,output,evaluate,slice ? &window : nullptr);
-    } else contract_geometry_hessian<false>(t,op,cart,u,input,output,evaluate,
-                                             (slice || compact_layout>=0) ? &window : nullptr);
+    if (transpose && (op!=4 || compact_layout>=0))
+      parallel_shell_vjp(t,output,contract,targets);
+    else contract(t,output,0,-1);
     return ffi::Error::Success();
   } catch (const std::invalid_argument& error) {
     return ffi::Error::InvalidArgument(error.what());

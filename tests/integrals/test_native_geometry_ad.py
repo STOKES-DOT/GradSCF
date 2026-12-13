@@ -113,7 +113,7 @@ import jax
 import jax.numpy as jnp
 from gradscf import integrals
 t,p=integrals.prepare_basis("H 0 0 0; H .2 .1 .8",basis="3-21g")
-plan=integrals.make_plan(t,backend="native")
+plan=integrals.make_plan(t)
 for op in ["overlap","kinetic","nuclear","dipole","eri"]:
     f=lambda r:plan.evaluate(op,replace(p,centers=r)).sum()
     g=jax.jit(jax.grad(f))(p.centers)

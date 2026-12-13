@@ -24,7 +24,7 @@ from ..ffi import (evaluate as evaluate_values, evaluate_eri_slab as evaluate_sl
                    evaluate_compact,
                    _OPERATORS, _eri_shell_slice, _eri_slab_inputs)
 from ...._native import register_integrals
-from .common import batch_product, register_cpu_product
+from .common import batch_product, register_cpu_product, register_target_batch
 
 
 @lru_cache(maxsize=64)
@@ -87,9 +87,15 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
     linear = core.Primitive(f"gradscf_geometry_jvp_{operator}")
     adjoint = core.Primitive(f"gradscf_geometry_vjp_{operator}")
     product = lambda env, denv, *bounds: ffi_product(target("gradscf_geometry_jvp_cpu_v1"), env, denv, shape, *bounds)
-    adjoint_product = lambda env, cot, *bounds: ffi_product(target("gradscf_geometry_vjp_cpu_v1"), env, cot, env.shape, *bounds)
+
+    def pull_shape(env, cot, *bounds):
+        return (*cot.shape[:-len(shape)], *env.shape)
+
+    def adjoint_product(env, cot, *bounds):
+        return ffi_product(target("gradscf_geometry_vjp_cpu_v1"), env, cot, pull_shape(env, cot), *bounds)
+
     register(linear, product, lambda env, denv, *bounds: shape)
-    register(adjoint, adjoint_product, lambda env, cot, *bounds: env.shape)
+    register(adjoint, adjoint_product, pull_shape)
 
     second = core.Primitive(f"gradscf_geometry_hessian_jvp_{operator}")
     second_adjoint = core.Primitive(f"gradscf_geometry_hessian_vjp_{operator}")
@@ -103,9 +109,9 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
     hessian_product = lambda env, u, v, *bounds: second_product(
         target("gradscf_geometry_hessian_jvp_cpu_v1"), env, u, v, shape, *bounds)
     hessian_adjoint = lambda env, u, cot, *bounds: second_product(
-        target("gradscf_geometry_hessian_vjp_cpu_v1"), env, u, cot, env.shape, *bounds)
+        target("gradscf_geometry_hessian_vjp_cpu_v1"), env, u, cot, pull_shape(env, cot), *bounds)
     register(second, hessian_product, lambda env, u, v, *bounds: shape)
-    register(second_adjoint, hessian_adjoint, lambda env, u, cot, *bounds: env.shape)
+    register(second_adjoint, hessian_adjoint, lambda env, u, cot, *bounds: pull_shape(env, cot))
 
     products, adjoints = {2: second}, {2: second_adjoint}
 
@@ -180,7 +186,12 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
         primal = primitive.bind(*primals, *bounds)
         terms = []
         if not isinstance(denv, ad.Zero):
-            terms.append(family[order+1].bind(env, denv, *vectors, *bounds))
+            higher = family[order+1]
+            if is_adjoint and vectors[-1].ndim > len(shape):
+                # Higher-order CPU kernels take one cotangent at a time.
+                terms.append(jax.lax.map(lambda w: higher.bind(env, denv, *vectors[:-1], w), vectors[-1]))
+            else:
+                terms.append(higher.bind(env, denv, *vectors, *bounds))
         for index, tangent in enumerate(dvectors):
             if not isinstance(tangent, ad.Zero):
                 changed = list(vectors)
@@ -225,6 +236,10 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
             ad.primitive_transposes[primitive] = partial(multilinear_transpose, order, is_adjoint)
             ad.primitive_jvps[primitive] = partial(multilinear_derivative, order, is_adjoint)
             batching.primitive_batchers[primitive] = partial(batch_product, primitive)
+
+    if operator != "eri":
+        for pull in (adjoint, second_adjoint):
+            register_target_batch(pull, weight_ndim=len(shape))
 
     if bounded:
         name = ("compact" if compact_layout is not None else

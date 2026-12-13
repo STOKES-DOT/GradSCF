@@ -3,6 +3,54 @@
 #include "eri_geometry_entries.h"
 #include "parallel.h"
 
+// Emit both orientations of a differentiated AO pair. Each charged
+// nucleus supplies its own Rinv derivative. The derivative at the bra
+// center has the opposite sign, so no second ipnuc evaluation is needed.
+template<class Add>
+static void one_electron_entries(IntegralTables& t,int op,int cart,int first,int last,Add add) {
+  Intor ips_cart[]={int1e_ipovlp_cart,int1e_ipkin_cart,int1e_iprinv_cart,int1e_irp_cart};
+  Intor ips_sph[]={int1e_ipovlp_sph,int1e_ipkin_sph,int1e_iprinv_sph,int1e_irp_sph};
+  const int kind=op==5 ? 2 : op;
+  const Intor ip=cart ? ips_cart[kind]:ips_sph[kind];
+  const int components=op==3 ? 3 : 1;
+  auto index=[&](int c,int i,int j) { return (size_t(c)*t.n+i)*t.n+j; };
+  std::vector<double> block,cache;
+  for (int i=first;i<last;++i) for (int j=0;j<t.nbas;++j) {
+    int shells[]={i,j};
+    const int di=t.ao[i+1]-t.ao[i],dj=t.ao[j+1]-t.ao[j];
+    const size_t size=size_t(di)*dj;
+    // irp differentiates the ket. All other kernels differentiate the bra.
+    const int center=t.coord_ptr(op==3 ? j:i);
+    for (int atom=0;atom<(op==2 ? t.natm : 1);++atom) {
+      int origin=op==5 ? PTR_RINV_ORIG : -1;
+      double factor=-1.;
+      if (op==2) {
+        factor=t.atm[atom*ATM_SLOTS+CHARGE_OF];
+        if (factor==0.) continue;
+        origin=t.atm[atom*ATM_SLOTS+PTR_COORD];
+        for (int x=0;x<3;++x) t.env[PTR_RINV_ORIG+x]=t.env[origin+x];
+      }
+      t.shell(ip,shells,3*components*size,block,cache,2);
+      for (int c=0;c<components;++c) for (int x=0;x<3;++x)
+        for (int q=0;q<dj;++q) for (int p=0;p<di;++p) {
+          const double v=factor*block[(c*3+x)*size+q*di+p];
+          const int a=t.ao[i]+p,b=t.ao[j]+q;
+          add(index(c,a,b),center+x,v);
+          add(index(c,b,a),center+x,v);
+          if (origin>=0) {
+            add(index(c,a,b),origin+x,-v);
+            add(index(c,b,a),origin+x,-v);
+          }
+        }
+    }
+    if (op==3) {
+      t.shell(cart ? int1e_ovlp_cart : int1e_ovlp_sph,shells,size,block,cache,2);
+      for (int c=0;c<3;++c) for (int q=0;q<dj;++q) for (int p=0;p<di;++p)
+        add(index(c,t.ao[i]+p,t.ao[j]+q),PTR_COMMON_ORIG+c,-block[q*di+p]);
+    }
+  }
+}
+
 template<bool transpose>
 static ffi::Error GeometryImpl(ffi::BufferR2<ffi::S32> atoms,
                            ffi::BufferR2<ffi::S32> basis,
@@ -25,10 +73,14 @@ static ffi::Error GeometryImpl(ffi::BufferR2<ffi::S32> atoms,
       if (padded) return;
       if (slice || compact_layout>=0) window.check_shape(buffer); else t.check_shape(buffer,op);
     };
+    size_t targets=1;
     if constexpr (transpose) {
-      check_shape(vector);
-      if (result->dimensions().size()!=1 || result->element_count()!=t.env.size())
-        throw std::invalid_argument("Invalid geometry VJP output shape");
+      if (op!=4) targets=t.check_one_electron_pull(vector,*result);
+      else {
+        check_shape(vector);
+        if (result->dimensions().size()!=1 || result->element_count()!=t.env.size())
+          throw std::invalid_argument("Invalid geometry VJP output shape");
+      }
     } else {
       check_shape(*result);
       if (vector.dimensions().size()!=1 || vector.element_count()!=t.env.size())
@@ -52,9 +104,6 @@ static ffi::Error GeometryImpl(ffi::BufferR2<ffi::S32> atoms,
       if constexpr (transpose) output[env_index]+=derivative*input[integral_index];
       else output[integral_index]+=derivative*input[env_index];
     };
-    const int n=t.n;
-    auto index2=[&](int c,int i,int j) { return (size_t(c)*n+i)*n+j; };
-    std::vector<double> block,cache;
     if (op==4) {
       if constexpr (transpose) {
         if (compact_layout>=0) {
@@ -66,51 +115,15 @@ static ffi::Error GeometryImpl(ffi::BufferR2<ffi::S32> atoms,
           });
         } else for_each_eri_geometry_entry(t,cart,add,slice ? &window : nullptr);
       } else for_each_eri_geometry_entry(t,cart,add,(slice || compact_layout>=0) ? &window : nullptr);
-    } else {
-      Intor ips_cart[]={int1e_ipovlp_cart,int1e_ipkin_cart,int1e_ipnuc_cart,int1e_irp_cart};
-      Intor ips_sph[]={int1e_ipovlp_sph,int1e_ipkin_sph,int1e_ipnuc_sph,int1e_irp_sph};
-      Intor ip=op==5 ? (cart ? int1e_iprinv_cart:int1e_iprinv_sph)
-                    : (cart ? ips_cart[op]:ips_sph[op]);
-      int components=op==3 ? 3 : 1;
-      for (int i=0; i<t.nbas; ++i) for (int j=0; j<t.nbas; ++j) {
-        int shells[]={i,j};
-        int di=t.ao[i+1]-t.ao[i],dj=t.ao[j+1]-t.ao[j];
-        size_t size=size_t(di)*dj;
-        t.shell(ip,shells,3*components*size,block,cache);
-        for (int c=0; c<components; ++c) for (int x=0; x<3; ++x)
-          for (int q=0; q<dj; ++q) for (int p=0; p<di; ++p) {
-            double v=-block[(c*3+x)*size+q*di+p];
-            int a=t.ao[i]+p,b=t.ao[j]+q;
-            // irp differentiates ket; the other kernels differentiate bra.
-            int ptr=t.coord_ptr(op==3 ? j : i)+x;
-            add(index2(c,a,b),ptr,v); add(index2(c,b,a),ptr,v);
-            if (op==5) {
-              // Rinv depends only on AO-center minus potential-origin vectors.
-              add(index2(c,a,b),PTR_RINV_ORIG+x,-v);
-              add(index2(c,b,a),PTR_RINV_ORIG+x,-v);
-            }
-          }
-        if (op==2) {
-          // Derivative of the attraction operator itself, independently of AO centers.
-          for (int atom=0; atom<t.natm; ++atom) {
-            int z=t.atm[atom*ATM_SLOTS+CHARGE_OF];
-            if (!z) continue;
-            int ptr=t.atm[atom*ATM_SLOTS+PTR_COORD];
-            for (int x=0; x<3; ++x) t.env[PTR_RINV_ORIG+x]=t.env[ptr+x];
-            t.shell(cart ? int1e_iprinv_cart : int1e_iprinv_sph,shells,3*size,block,cache);
-            for (int x=0; x<3; ++x) for (int q=0; q<dj; ++q) for (int p=0; p<di; ++p) {
-              double v=-z*block[x*size+q*di+p];
-              int a=t.ao[i]+p,b=t.ao[j]+q;
-              add(index2(0,a,b),ptr+x,v); add(index2(0,b,a),ptr+x,v);
-            }
-          }
-        } else if (op==3) {
-          t.shell(cart ? int1e_ovlp_cart : int1e_ovlp_sph,shells,size,block,cache);
-          for (int c=0; c<3; ++c) for (int q=0; q<dj; ++q) for (int p=0; p<di; ++p)
-            add(index2(c,t.ao[i]+p,t.ao[j]+q),PTR_COMMON_ORIG+c,-block[q*di+p]);
-        }
-      }
-    }
+    } else if constexpr (transpose) {
+      const size_t stride=vector.element_count()/targets;
+      parallel_shell_vjp(t,output,[&](auto& local,double* out,int first,int last) {
+        one_electron_entries(local,op,cart,first,last,[&](size_t index,int coordinate,double v) {
+          for (size_t k=0;k<targets;++k)
+            out[k*t.env.size()+coordinate]+=v*input[k*stride+index];
+        });
+      },targets);
+    } else one_electron_entries(t,op,cart,0,t.nbas,add);
     return ffi::Error::Success();
   } catch (const std::invalid_argument& error) {
     return ffi::Error::InvalidArgument(error.what());

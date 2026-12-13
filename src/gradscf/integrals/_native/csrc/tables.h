@@ -87,12 +87,25 @@ struct IntegralTables {
     if (n<1) throw std::invalid_argument("Invalid AO count");
   }
   int coord_ptr(int shell) const { return atm[bas[shell*BAS_SLOTS+ATOM_OF]*ATM_SLOTS+PTR_COORD]; }
-  void check_shape(const ffi::Buffer<ffi::F64>& buffer, int op) const {
+  void check_shape(const ffi::Buffer<ffi::F64>& buffer, int op, int leading=0) const {
     const int rank=op==4 ? 4 : (op==3 ? 3 : 2);
-    if (buffer.dimensions().size()!=rank) throw std::invalid_argument("Invalid integral tensor rank");
+    if (buffer.dimensions().size()!=rank+leading) throw std::invalid_argument("Invalid integral tensor rank");
     for (int i=0; i<rank; ++i)
-      if (buffer.dimensions()[i]!=(op==3 && i==0 ? 3 : n))
+      if (buffer.dimensions()[leading+i]!=(op==3 && i==0 ? 3 : n))
         throw std::invalid_argument("AO count does not match basis table");
+  }
+  // One-electron pullbacks may share a shell traversal across a leading
+  // cotangent axis. ERI windows have a separate rank and shape contract.
+  size_t check_one_electron_pull(ffi::Buffer<ffi::F64> weights,
+                                 ffi::Buffer<ffi::F64> result) const {
+    const auto dims=result.dimensions();
+    if ((dims.size()!=1 && dims.size()!=2) || dims[dims.size()-1]!=env.size())
+      throw std::invalid_argument("Invalid one-electron geometry VJP output shape");
+    const bool grouped=dims.size()==2;
+    check_shape(weights,operator_code,grouped);
+    if (grouped && (dims[0]<1 || dims[0]>8 || weights.dimensions()[0]!=dims[0]))
+      throw std::invalid_argument("Invalid one-electron geometry VJP target count");
+    return grouped ? dims[0] : 1;
   }
   void shell(Intor intor, int* shells, size_t size, std::vector<double>& block,
              std::vector<double>& cache, int legs=0) {

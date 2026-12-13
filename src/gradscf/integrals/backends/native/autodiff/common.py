@@ -84,17 +84,17 @@ def batch_density(primitive, index, args, axes):
     return out.reshape(out.shape[0], *density.shape), 1
 
 
-def register_target_batch(pull):
+def register_target_batch(pull, *, weight_ndim=4):
     """Fuse only cotangents of the same primal, mask and Hessian direction.
 
-    A single row has shape (nops, batch, n, n). The native ABI also accepts
+    A row is a J/K batch or a one-electron matrix. The native ABI also accepts
     a leading target dimension. JVPs keep that axis, while transposing
     a shared input requires summing all of the targets' contributions.
     """
     transpose = ad.primitive_transposes[pull]
 
     def batch(args, axes):
-        if any(a is not None for a in axes[:-1]) or args[-1].ndim != 5:
+        if any(a is not None for a in axes[:-1]) or args[-1].ndim != weight_ndim + 1:
             return batch_product(pull, args, axes)
         weights = jnp.moveaxis(args[-1], axes[-1], 0)
         size = len(weights)
@@ -116,7 +116,7 @@ def register_target_batch(pull):
         weights = args[-1]
         unknown = ad.is_undefined_primal(weights)
         shape = weights.aval.shape if unknown else weights.shape
-        if len(shape) == 4 or isinstance(cot, ad.Zero):
+        if len(shape) == weight_ndim or isinstance(cot, ad.Zero):
             return transpose(cot, *args)
         rows = []
         for i in range(shape[0]):
