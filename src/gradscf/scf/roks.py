@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -23,9 +23,15 @@ from .uks import UKSConfig, _raw_fock_and_energy_for_state
 
 @dataclass(frozen=True)
 class ROKSConfig(UKSConfig):
-    """LDA/GGA/global-hybrid ROKS controls; full real AO integrals only."""
+    """Real restricted open-shell SCF with full or direct J/K."""
 
     conv_tol_grad: float = 1e-7
+    jk_backend: Literal["full", "direct"] = "full"
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.jk_backend not in ("full", "direct") or self.only_dfj:
+            raise NotImplementedError("Restricted open-shell SCF supports only full or direct J/K.")
 
 
 @dataclass(frozen=True)
@@ -99,11 +105,11 @@ class _ROIteration(NamedTuple):
 
 
 def run_roks_from_integrals(
-    *, overlap: Array, hcore: Array, eri: Array, nalpha: int, nbeta: int,
+    *, overlap: Array, hcore: Array, eri: Array | None = None, nalpha: int, nbeta: int,
     nuclear_repulsion: float | Array, ao: Array, ao_deriv1: Array, grid_weights: Array,
     init_density_alpha: Array | None = None, init_density_beta: Array | None = None,
     init_mo_coeff: Array | None = None, config: ROKSConfig | None = None,
-    grid_ao: Any | None = None,
+    grid_ao: Any | None = None, direct_basis: Any | None = None,
 ) -> ROKSResult:
     """Solve high-spin, common-orbital ROKS using real AO integrals.
 
@@ -116,7 +122,7 @@ def run_roks_from_integrals(
     recipe.require_complete_support()
     if recipe.exact_exchange.omega is not None:
         raise NotImplementedError("ROKS range-separated exchange operators are not implemented.")
-    s, h, eri = map(jnp.asarray, (overlap, hcore, eri))
+    s, h = map(jnp.asarray, (overlap, hcore))
     nao = h.shape[0]
     if any(not isinstance(n, int) or n < 0 or n > nao for n in (nalpha, nbeta)) or nalpha + nbeta == 0:
         raise ValueError("Invalid occupation counts for restricted open-shell SCF.")
@@ -124,8 +130,18 @@ def run_roks_from_integrals(
         raise ValueError("ROKS requires positive max_cycle, density/gradient tolerances, and nonnegative conv_tol.")
     if cfg.convergence_metric not in ("energy_and_residual", "energy"):
         raise ValueError("ROKS requires energy_and_residual or energy convergence.")
-    if cfg.jk_backend != "full":
-        raise NotImplementedError("ROKS currently requires jk_backend='full'.")
+    if cfg.jk_backend == "direct":
+        from ..integrals.backends.native.jk import _prepare_direct_basis
+
+        if not callable(getattr(direct_basis, "get_jk", None)):
+            raise ValueError("ROKS jk_backend='direct' requires a direct_basis J/K provider.")
+        direct_basis = _prepare_direct_basis(direct_basis)
+        eri = None
+    else:
+        if eri is None or not jnp.size(eri):
+            raise ValueError("Full-integral ROKS requires an ERI array.")
+        eri = jnp.asarray(eri)
+        direct_basis = None
     if any(jnp.iscomplexobj(a) for a in (s, h, eri, init_density_alpha, init_density_beta, init_mo_coeff)):
         raise ValueError("ROKS currently supports real orbitals and integrals only.")
     kind = xc_type(cfg.xc_spec)
@@ -143,7 +159,7 @@ def run_roks_from_integrals(
             density_a=density[0], density_b=density[1], ao=ao, ao_deriv1=deriv,
             weights=weights, h=h, eri=eri, df_factors=None, enuc=enuc,
             alpha=alpha, cfg=cfg, xc_kind=kind,
-            grid_ao=grid_ao,
+            grid_ao=grid_ao, direct_basis=direct_basis,
         )
         fs = jnp.stack([fa, fb])
         major, minor = (0, 1) if alpha_major else (1, 0)
@@ -239,13 +255,20 @@ class ROKS(_BaseKS):
 
     conv_tol_grad: float = 1e-7
     scf_result: ROKSResult | None = None
+    jk_backend: Literal["full", "direct"] = "full"
+    direct_scf_tol: float = 0.
+    direct_scf_workers: int = 1
+
+    def _ro_controls(self):
+        return dict(max_cycle=self.max_cycle, conv_tol=self.conv_tol,
+                    conv_tol_density=self.conv_tol_density, conv_tol_grad=self.conv_tol_grad,
+                    damping=self.damp, level_shift=self.level_shift, max_memory=self.max_memory,
+                    jk_backend=self.jk_backend, direct_scf_tol=self.direct_scf_tol,
+                    direct_scf_workers=self.direct_scf_workers,
+                    grid_block_size=self.grid_block_size, grid_max_memory=self.grid_max_memory)
 
     def _config(self) -> ROKSConfig:
-        return ROKSConfig(xc_spec=self.xc, max_cycle=self.max_cycle, conv_tol=self.conv_tol,
-                          conv_tol_density=self.conv_tol_density, conv_tol_grad=self.conv_tol_grad,
-                          damping=self.damp, level_shift=self.level_shift,
-                          max_memory=self.max_memory,
-                          grid_block_size=self.grid_block_size, grid_max_memory=self.grid_max_memory)
+        return ROKSConfig(xc_spec=self.xc, **self._ro_controls())
 
     def kernel(self) -> Any:
         self._configure_jax_cache()
@@ -262,7 +285,7 @@ class ROKS(_BaseKS):
         )
         kwargs = dict(overlap=inputs.overlap, hcore=inputs.hcore, eri=inputs.eri,
                       ao=inputs.ao, ao_deriv1=inputs.ao_deriv1, grid_weights=inputs.grid_weights,
-                      grid_ao=inputs.grid_ao,
+                      grid_ao=inputs.grid_ao, direct_basis=inputs.direct_basis,
                       nuclear_repulsion=inputs.nuclear_repulsion,
                       init_density_alpha=inputs.init_density_alpha,
                       init_density_beta=inputs.init_density_beta)
@@ -298,4 +321,5 @@ class ROKS(_BaseKS):
         raise NotImplementedError("Restricted open-shell density fitting is not implemented.")
 
     def direct_scf(self) -> "ROKS":
-        raise NotImplementedError("Restricted open-shell direct SCF is not implemented.")
+        self.jk_backend = "direct"
+        return self

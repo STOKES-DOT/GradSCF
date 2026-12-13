@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
+from typing import Any
 
 import jax.numpy as jnp
 from jaxtyping import Array
@@ -26,12 +27,12 @@ class ROHFResult(ROKSResult):
 
 
 def run_rohf_from_integrals(
-    *, overlap: Array, hcore: Array, eri: Array, nalpha: int, nbeta: int,
+    *, overlap: Array, hcore: Array, eri: Array | None = None, nalpha: int, nbeta: int,
     nuclear_repulsion: float | Array, init_density_alpha: Array | None = None,
     init_density_beta: Array | None = None, init_mo_coeff: Array | None = None,
-    config: ROHFConfig | None = None,
+    config: ROHFConfig | None = None, direct_basis: Any | None = None,
 ) -> ROHFResult:
-    """Run grid-free ROHF with common orbitals from full, real AO integrals."""
+    """Run grid-free ROHF from real AO integrals or a direct J/K provider."""
 
     cfg = ROHFConfig() if config is None else config
     if cfg.xc_spec != "hf":
@@ -44,7 +45,7 @@ def run_rohf_from_integrals(
         ao_deriv1=jnp.zeros((4, 0, h.shape[0]), dtype=h.dtype),
         grid_weights=jnp.zeros((0,), dtype=h.dtype),
         init_density_alpha=init_density_alpha, init_density_beta=init_density_beta,
-        init_mo_coeff=init_mo_coeff, config=cfg,
+        init_mo_coeff=init_mo_coeff, config=cfg, direct_basis=direct_basis,
     )
     return ROHFResult(**{f.name: getattr(result, f.name) for f in fields(result)})
 
@@ -53,12 +54,17 @@ def run_rohf(
     *, basis: CartesianBasis, nalpha: int, nbeta: int,
     nuclear_repulsion: float | Array | None = None, config: ROHFConfig | None = None,
 ) -> ROHFResult:
-    """Build pure-JAX Cartesian AO integrals and run ROHF."""
+    """Run Cartesian ROHF using a full ERI array or a direct J/K provider."""
 
+    direct = None
+    if config is not None and config.jk_backend == "direct":
+        from gradscf.integrals.libcint import bind_cartesian
+        direct = bind_cartesian(basis).direct()
     enuc = (nuclear_repulsion_energy(basis.atom_coords, basis.atom_charges)
             if nuclear_repulsion is None else nuclear_repulsion)
     return run_rohf_from_integrals(
-        overlap=overlap_matrix(basis), hcore=build_hcore(basis), eri=eri_tensor(basis),
+        overlap=overlap_matrix(basis), hcore=build_hcore(basis),
+        eri=None if direct is not None else eri_tensor(basis), direct_basis=direct,
         nalpha=nalpha, nbeta=nbeta, nuclear_repulsion=enuc, config=config,
     )
 
@@ -72,6 +78,4 @@ class ROHF(ROKS):
     def _config(self) -> ROHFConfig:
         if self.xc != "hf":
             raise ValueError("ROHF requires xc='hf'; use ROKS for a DFT functional.")
-        return ROHFConfig(max_cycle=self.max_cycle, conv_tol=self.conv_tol,
-                          conv_tol_density=self.conv_tol_density, conv_tol_grad=self.conv_tol_grad,
-                          damping=self.damp, level_shift=self.level_shift)
+        return ROHFConfig(**self._ro_controls())

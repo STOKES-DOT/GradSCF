@@ -12,27 +12,17 @@ from gradscf import fci
 
 @pytest.fixture(scope="module", params=("rhf", "rohf"))
 def native_source(request):
-    from gradscf import gto, integrals, scf
-    from gradscf.integrals.backends.native.jk import NativeDirectBasis
+    from gradscf import gto, scf
 
     open_shell = request.param == "rohf"
     molecule = gto.M(atom="Li 0 0 0" if open_shell else "Li 0 0 0; H 0 0 1.6",
                      basis="sto-3g", spin=int(open_shell), cart=True)
     factory = scf.ROHF if open_shell else scf.RHF
-    options = {} if open_shell else dict(jk_backend="direct", direct_scf_tol=0.)
     source = factory(molecule, execution_device="cpu",
-                     max_memory=128., **options,
+                     max_memory=128., jk_backend="direct", direct_scf_tol=0.,
                      conv_tol=1e-13, conv_tol_grad=1e-10,
                      conv_tol_density=1e-11, max_cycle=200).run()
     assert source.converged
-    if open_shell:
-        # ROKS currently solves a full-integral SCF. Adapt the representation
-        # of that converged common frame exactly; this does not claim that
-        # the ROHF SCF solver itself executes a direct J/K path.
-        topology, parameters = integrals.prepare_basis(source._spec(), molecule.basis, cart=True)
-        provider = NativeDirectBasis(integrals.make_plan(topology), parameters)
-        source._scf_inputs = replace(source._scf_inputs, direct_basis=provider,
-                                     eri=jnp.zeros((0, 0, 0, 0), dtype=jnp.float64))
     inputs = source._scf_inputs
     assert inputs.direct_basis is not None and inputs.df_factors is None
     assert inputs.eri is None or inputs.eri.size == 0

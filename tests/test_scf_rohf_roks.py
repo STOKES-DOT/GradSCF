@@ -157,7 +157,8 @@ def test_roothaan_fock_and_orbital_gradient_match_pyscf():
     )
 
 
-def test_rohf_basis_one_electron():
+@pytest.mark.parametrize("backend", ["full", "direct"])
+def test_rohf_basis_one_electron(backend):
     pytest.importorskip("pyscf")
     from pyscf import gto as pgto, scf as pscf
     from pyscf_adapters import basis_from_pyscf_mol_cart
@@ -165,7 +166,8 @@ def test_rohf_basis_one_electron():
     mol = pgto.M(atom="H 0 0 0; H 0 0 1.06", basis="sto-3g", charge=1,
                  spin=1, cart=True, verbose=0)
     ref = pscf.ROHF(mol).run()
-    result = scf.run_rohf(basis=basis_from_pyscf_mol_cart(mol), nalpha=1, nbeta=0)
+    result = scf.run_rohf(basis=basis_from_pyscf_mol_cart(mol), nalpha=1, nbeta=0,
+                          config=scf.ROHFConfig(jk_backend=backend))
     assert result.converged
     np.testing.assert_allclose(result.total_energy, ref.e_tot, atol=2e-7, rtol=0)
     np.testing.assert_allclose(result.density_matrix_beta, 0, atol=1e-12)
@@ -233,6 +235,87 @@ def test_rohf_energy_gradient_with_respect_to_hcore():
     derivative = jax.grad(lambda hcore: scf.run_rohf_from_integrals(hcore=hcore, **kwargs).total_energy)(h)
     # At stationarity, dE/dh_pq equals the spin-summed AO density.
     np.testing.assert_allclose(derivative, result.density_matrix, atol=2e-6, rtol=0)
+
+
+@pytest.mark.parametrize("xc", ["hf", "pbe", "b3lyp"])
+def test_open_shell_direct_reuses_spin_batch_without_eri(xc, monkeypatch):
+    from gradscf.integrals.backends.native.jk import NativeDirectBasis
+    from gradscf.integrals.plan import IntegralPlan
+
+    if xc != "hf":
+        pytest.importorskip("jax_xc")
+    mol = gto.M(atom="Li 0 0 0; H 0 0 3", unit="Bohr", charge=1, spin=1, basis="sto-3g")
+    factory = scf.ROHF if xc == "hf" else dft.ROKS
+    options = {} if xc == "hf" else dict(xc=xc, grids_level=0)
+    full = factory(mol, **options).run()
+    assert full.jk_backend == "full" and full.converged
+    original, get_jk = IntegralPlan.evaluate, NativeDirectBasis.get_jk
+    calls = []
+
+    def no_eri(self, operator, *args, **kwargs):
+        assert operator != "eri", "Direct RO SCF must not construct full or packed ERIs"
+        return original(self, operator, *args, **kwargs)
+
+    def observed(self, density, **kwargs):
+        calls.append((density.shape[:-2], kwargs["with_k"], kwargs["workers"],
+                      kwargs["screening_threshold"]))
+        return get_jk(self, density, **kwargs)
+
+    monkeypatch.setattr(IntegralPlan, "evaluate", no_eri)
+    monkeypatch.setattr(NativeDirectBasis, "get_jk", observed)
+    direct = factory(mol, jk_backend="direct", direct_scf_tol=1e-12, direct_scf_workers=2,
+                     **options).run()
+    assert direct.converged and direct._scf_inputs.eri.size == 0
+    assert set(calls) == {((2,) if xc != "pbe" else (), xc != "pbe", 2, 1e-12)}
+    np.testing.assert_allclose(direct.e_tot, full.e_tot, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(direct.make_rdm1(), full.make_rdm1(), atol=2e-7, rtol=0)
+    if xc == "hf":
+        # The adapter must consume the direct provider, not the empty ERI placeholder.
+        from gradscf.scf.reference import unrestricted_reference_from_source
+        reference = unrestricted_reference_from_source(direct)
+        assert reference.nocc == (2, 1)
+        assert np.isfinite(np.asarray(reference.eri)).all()
+
+
+def test_rohf_direct_geometry_gradient_matches_full():
+    from dataclasses import replace
+    import jax
+    import jax.numpy as jnp
+    from gradscf import integrals
+    from gradscf.integrals.backends.native.jk import NativeDirectBasis
+
+    # Three inequivalent s shells avoid degenerate orbital derivatives.
+    top, p = integrals.prepare_basis("H 0 0 0; H 0 0 1.4; H 1 .1 3.5", "sto-3g", unit="Bohr")
+    plan = integrals.make_plan(top)
+
+    def energy(coords, backend):
+        params = replace(p, centers=coords, nuclear_coords=coords)
+        direct = backend == "direct"
+        result = scf.run_rohf_from_integrals(
+            overlap=plan.evaluate("overlap", params),
+            hcore=plan.evaluate("kinetic", params) + plan.evaluate("nuclear", params),
+            eri=None if direct else plan.evaluate("eri", params),
+            direct_basis=NativeDirectBasis(plan, params) if direct else None,
+            nuclear_repulsion=scf.nuclear_repulsion_energy(coords, jnp.ones(3)),
+            nalpha=1, nbeta=2, config=scf.ROHFConfig(jk_backend=backend))
+        return result.total_energy, result.converged
+
+    evaluate = jax.jit(jax.value_and_grad(energy, has_aux=True), static_argnums=1)
+    (full, ok), grad = evaluate(p.nuclear_coords, "full")
+    (direct, converged), dgrad = evaluate(p.nuclear_coords, "direct")
+    assert ok and converged
+    np.testing.assert_allclose(direct, full, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(dgrad, grad, atol=1e-8, rtol=0)
+
+
+def test_rohf_requires_matching_jk_inputs():
+    inputs = dict(overlap=np.eye(1), hcore=-np.eye(1), nalpha=1, nbeta=0, nuclear_repulsion=0.)
+    with pytest.raises(ValueError, match="direct_basis"):
+        scf.run_rohf_from_integrals(**inputs, config=scf.ROHFConfig(jk_backend="direct"))
+    with pytest.raises(ValueError, match="ERI"):
+        scf.run_rohf_from_integrals(**inputs, eri=None)
+    with pytest.raises(NotImplementedError, match="full or direct"):
+        scf.ROHFConfig(jk_backend="df")
 
 
 def test_roks_closed_shell_limit_matches_pyscf_rks():
