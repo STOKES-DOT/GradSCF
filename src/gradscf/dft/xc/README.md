@@ -213,6 +213,21 @@ versioned ABI against the recorded
 [Libxc 6.0.0 source](https://gitlab.com/libxc/libxc/-/raw/6.0.0/src/mgga_xc_b97mv.c).
 Unsupported ABI layouts are rejected rather than guessed.
 
+For restricted GGA recipes composed of Slater exchange, VWN-RPA, B88 and
+LYP, `_restricted.py` differentiates the local energy in density and squared
+gradient magnitude. The custom JVP contracts the third derivative in those
+two variables before projection back to the four Cartesian fields. The
+projection includes the curvature of the squared gradient at zero. Other
+recipes keep their existing spin-resolved evaluation.
+
+The unpolarized [B88 exchange](https://doi.org/10.1103/PhysRevA.38.3098)
+uses the installed functional's parameters and density threshold. For squared
+reduced gradient `q < 1e-5`, the analytic product `sqrt(q) asinh(sqrt(q))`
+uses its series through degree five. This keeps the fourth Cartesian
+derivative finite when the shifted gradient vanishes. The separate spin
+projection, finite differences and Libxc checks are in
+`tests/xc/test_restricted_response.py`.
+
 Stable E1 and scaled-erfc branches use analytic derivative rules and safe
 branch inputs; mathematical references are the DLMF
 [E1 series](https://dlmf.nist.gov/6.6.E2),
