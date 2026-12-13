@@ -6,6 +6,27 @@ from gradscf._memory import (DEFAULT_MAX_MEMORY_MB, array_device, array_storage_
                              validate_memory_mb, validate_reserved_bytes, workspace_bytes)
 
 
+@jax.jit
+def project_ri_windows(block, windows):
+    """Finish ordered MO windows of a packed or left-projected 3c tile.
+
+    For projected input each left panel is an index array into a shared
+    set of columns. For packed input it contains the actual coefficients.
+    """
+    if block.ndim == 2:
+        from gradscf.integrals.molecular.density_fitting import unpack_factors
+        dense = unpack_factors(block, windows[0][0].shape[0])
+
+    panels = []
+    for left, right in windows:
+        if block.ndim == 2:
+            panel = jnp.einsum("Qij,ip,ja->Qpa", dense, left, right, precision="highest")
+        else:
+            panel = jnp.einsum("Qpj,ja->Qpa", block[:, left], right, precision="highest")
+        panels.append(panel.reshape(block.shape[0], -1))
+    return jnp.concatenate(panels, axis=1)
+
+
 def _factor_block_size(factors, left, right, max_memory, reserved_bytes):
     dtype = jnp.result_type(factors, left, right)
     q, nao = factors.shape[0], left.shape[0]

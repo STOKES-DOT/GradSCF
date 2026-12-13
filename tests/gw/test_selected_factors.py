@@ -73,7 +73,7 @@ def test_packed_ri_bounds_ao_unpacking_and_preserves_ad(monkeypatch):
     np.testing.assert_allclose(actual_gradient, expected_gradient, rtol=1e-12, atol=1e-12)
 
 
-def test_native_streamed_windows_and_screening_match_whiten_first():
+def test_native_streamed_windows_and_screening_match_whiten_first(monkeypatch):
     from gradscf import integrals
     from gradscf.gw.integrals import prepare_restricted, prepare_streamed_restricted, screen_restricted
 
@@ -92,7 +92,25 @@ def test_native_streamed_windows_and_screening_match_whiten_first():
                     nw=8, v_mf=v_mf)
     packed = prepare_restricted(ri.factors(parameters, aux_parameters), c, e,
                                  fock=v_mf, hcore=v_mf, density=v_mf, **controls)
+    # One binding for the metric and the entire auxiliary stream.
+    from gradscf.gw import integrals as gw_integrals
+    calls = []
+    original_pack = type(ri)._pack
+
+    def pack(self, *args):
+        calls.append(self)
+        return original_pack(self, *args)
+
+    monkeypatch.setattr(type(ri), "_pack", pack)
     streamed = prepare_streamed_restricted(ri, parameters, aux_parameters, c, e, **controls)
+    assert calls == [ri]
+    # Force a permuted shared-column mapping even on CPU.
+    monkeypatch.setattr(gw_integrals, "_projection_columns", lambda *args: (6, 2, 0, 1))
+    merged = prepare_streamed_restricted(ri, parameters, aux_parameters, c, e, **controls)
+    assert calls == [ri, ri]
+    for actual, expected in zip(jax.tree.leaves(merged["vertices"]), jax.tree.leaves(packed["vertices"])):
+        np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=1e-11)
+    np.testing.assert_allclose(merged["delta_v"], packed["delta_v"], atol=2e-12, rtol=1e-11)
     for name in packed["vertices"]:
         np.testing.assert_allclose(streamed["vertices"][name], packed["vertices"][name],
                                    atol=2e-12, rtol=1e-11)

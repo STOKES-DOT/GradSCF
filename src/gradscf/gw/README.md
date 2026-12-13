@@ -71,9 +71,13 @@ available.
 
 With the [CUDA RI kernels](../integrals/_native/README.md#cuda-auxiliary-ri)
 and sufficient workspace, the independent fit builds its metric and
-three-center values on the orbital device. The streamed path projects
-each AO block there and sends only the selected MO panels to the host
-for whitening. The host also handles the metric rank decision. Dense
+three-center values on the orbital device. The streamed path binds
+the basis once for the metric and all 3c blocks. When the union of the
+screening occupied and target orbitals has at most 32 columns and at
+most half the AO count, the CUDA projection kernel contracts those
+columns as each integral is generated. Both windows reuse this result.
+Wider windows and CPU preparation project packed tiles. The streamed
+path sends only selected MO panels to the host for whitening. The host also handles the metric rank decision. Dense
 and packed fits whiten on device. If the GPU cannot hold the preparation
 workspace, the planner checks the CPU budget and the size of the final
 device arrays before proceeding.

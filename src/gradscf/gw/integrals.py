@@ -4,7 +4,7 @@ import jax
 import numpy as np
 
 from .._memory import DEFAULT_MAX_MEMORY_MB, array_storage_bytes
-from ..ao2mo.df import transform_df_factors
+from ..ao2mo.df import project_ri_windows, transform_df_factors
 
 
 def _auxiliary_plan(mean_field, auxiliary_basis):
@@ -151,14 +151,15 @@ def prepare_restricted(factors, coefficients, energy, *, nocc, orbs, g_orbitals,
                 delta_v=jnp.zeros_like(energy).at[jnp.asarray(orbs)].set(delta))
 
 
-@jax.jit
-def _project_raw_ri_block(packed, occupied, virtual, targets, green):
-    from ..integrals.molecular.density_fitting import unpack_factors
+def _projection_columns(device, nao, occupied, targets):
+    """Bound the atomic updates per 3c pair and avoid expanding full MO spaces."""
+    from ..integrals.backends.native.density_fitting import cuda_projection_available
 
-    dense = unpack_factors(packed, occupied.shape[0])
-    ov = jnp.einsum("Qij,ip,ja->Qpa", dense, occupied, virtual, precision="highest")
-    pg = jnp.einsum("Qij,ip,jm->Qpm", dense, targets, green, precision="highest")
-    return jnp.concatenate((ov.reshape(packed.shape[0], -1), pg.reshape(packed.shape[0], -1)), axis=1)
+    columns = tuple(dict.fromkeys((*occupied, *targets)))
+    if (device.platform == "gpu" and 0 < len(columns) <= min(32, nao//2)
+            and cuda_projection_available()):
+        return columns
+    return ()
 
 
 def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coefficients, energy, *,
@@ -203,35 +204,55 @@ def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coef
     per_row = 8*(2*npair + 3*nao**2 + 2*nao*max(no, nv, nq, len(extended_g)) + 2*width)
     largest_shell = max(auxiliary_plan._auxiliary_shell_widths())
     preparation = _ri_device(destination, auxiliary_plan)
+    columns = _projection_columns(preparation, nao, screening_occupied, orbs)
+    tile_limit = 64
     if preparation != cpu:
         # The raw and whitened MO panels stay on the host. Charge only
         # the metric and coefficient panels against the device tile budget.
         panels = reserved + array_storage_bytes(coefficients) + 8*(8*raw_aux**2 + 4*nao**2)
         space = workspace_bytes(max_memory, device=preparation)
-        if space < panels + largest_shell*per_row:
-            preparation = cpu
+        # A shared half transform, two gathers and both ordered output panels.
+        tile_bytes = 8*(3*nao*len(columns) + 3*width) if columns else per_row
+        if space < panels + largest_shell*tile_bytes:
+            preparation, columns = cpu, ()
         else:
             available = min(available, space-panels)
-    max_rows = min(max(64, largest_shell), available//per_row)
+            # Spend at most the previous 64-row workspace on a wider tile.
+            if columns:
+                tile_limit = max(64, min(512, 64*per_row//tile_bytes))
+            per_row = tile_bytes
+    max_rows = min(max(tile_limit, largest_shell), available//per_row)
     if max_rows < largest_shell:
         raise ValueError("Streamed RI workspace exceeds the memory budget for one auxiliary shell")
 
     with jax.default_device(preparation):
         parameters, aux_parameters = jax.device_put((parameters, aux_parameters), preparation)
-        metric = auxiliary_plan.metric_factor(parameters, aux_parameters)
+        c = jax.device_put(coefficients, preparation)
+
+        def panel(indices):
+            return c[:, jnp.asarray(indices, dtype=jnp.int32)]
+
+        left = panel(columns) if columns else None
+        metric, blocks = auxiliary_plan.metric_and_blocks(
+            parameters, aux_parameters, max_rows=max_rows, left=left)
         execution = plan_gw(None, coefficients, naux=metric.matrix.shape[0], nocc=nocc,
             n_targets=nq, n_g=len(g_orbitals), screening_shape=(no, nv), nw=nw,
             max_memory=max_memory, reserved_bytes=reserved, screening_config=screening_config,
             retarded_config=retarded_config)
-        c = jax.device_put(coefficients, preparation)
-        windows = tuple(c[:, jnp.asarray(indices, dtype=jnp.int32)] for indices in
-                        (screening_occupied, screening_virtual, orbs, extended_g))
+        lookup = {orb: i for i, orb in enumerate(columns)}
+
+        def window(rows, cols):
+            selected = (jnp.asarray([lookup[i] for i in rows], dtype=jnp.int32)
+                        if columns else panel(rows))
+            return selected, panel(cols)
+
+        windows = (window(screening_occupied, screening_virtual), window(orbs, extended_g))
         raw = np.empty((raw_aux, width), dtype=np.float64)
         offset = 0
-        for block in auxiliary_plan.three_center_blocks(parameters, aux_parameters, max_rows=max_rows):
+        for block in blocks:
             end = offset + block.shape[0]
             # Conversion synchronizes before the producer can allocate its next tile.
-            raw[offset:end] = np.asarray(_project_raw_ri_block(block, *windows))
+            raw[offset:end] = np.asarray(project_ri_windows(block, windows))
             offset = end
             del block
         white = metric.whiten(raw)
