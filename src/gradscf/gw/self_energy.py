@@ -405,6 +405,16 @@ def sigma_cd(omega: float | Array, ctx: dict) -> Array:
         del_w_static=ctx.get("del_w_static"),
     )
     if "transition" in ctx:
+        if ctx.get("conjugate", False):
+            from .pbc.ksigma import _transition_residue_block
+            q0 = ctx.get("q0")
+            data = ctx["transition"]
+            return sigma_i + _transition_residue_block(
+                omega, ctx["mo_energy"], ctx["ef"], ctx["eta"], 1, None,
+                data["gram"], data["differences"], ctx["b_mp"], static,
+                ctx.get("occupation_sign"), ctx["p_index"],
+                None if q0 is None else (q0["qij"], q0["q_abs"], q0["volume"]),
+                ctx.get("del_w_static"))
         from .conventional import residue
         return sigma_i+residue(omega, ctx)
     sigma_r = sigma_residue_part(
