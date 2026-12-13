@@ -44,9 +44,15 @@ def exponent_products(operator, atoms, basis, active, active_exponents, shape, c
             exponent_workspace()
             return jax.core.ShapedArray(result_shape, jnp.float64)
 
-        primitive.def_impl(apply)
+        if operator == "three_center":
+            from ..density_fitting import cuda_ri_rule
+            from .common import register_cpu_product
+            register_cpu_product(primitive, apply, lambda *args, out=result_shape: out,
+                cuda_rule=cuda_ri_rule(atoms, basis, cart, split, 3, shape, derivative=2, suffix=suffix))
+        else:
+            primitive.def_impl(apply)
+            mlir.register_lowering(primitive, mlir.lower_fun(apply, multiple_results=False), platform="cpu")
         primitive.def_abstract_eval(abstract)
-        mlir.register_lowering(primitive, mlir.lower_fun(apply, multiple_results=False), platform="cpu")
 
     def exponent_jvp(primitive, primals, tangents):
         env, vector = primals

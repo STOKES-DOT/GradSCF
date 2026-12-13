@@ -24,6 +24,12 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
     int nao, int nenv, int nb, int ntarget, int max_l, bool with_j, bool with_k,
     double* output, double* cache, size_t bytes);
 
+// n=0 selects the auxiliary metric. Otherwise return three-center data
+// in packed lower-triangle order or their orbital parameter products.
+cudaError_t LaunchRI(cudaStream_t stream,const int32_t* ao,const int32_t* indices,const int32_t* order,
+    const double* projection,const double* env,const double* vector,double* output,
+    int ncart,int nenv,int width,int n,int m,int max_l,int derivative,bool pull);
+
 // Padded Cartesian AO window. The same operands describe its coordinate
 // products. In pull mode the slab is an input and the output is an ENV.
 cudaError_t LaunchSlab(cudaStream_t stream, const int32_t* ao, const int32_t* pairs,

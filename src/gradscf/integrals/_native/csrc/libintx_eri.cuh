@@ -83,7 +83,7 @@ struct Pair {
   Scalar weight, center[3], separation[3];
 };
 
-template<class Scalar>
+template<class Scalar, bool Bare=false>
 __device__ Pair<Scalar> make_pair(const AO& a, const AO& b, int i, int j,
                                   const double* env, const double* tangent) {
   const double alpha=env[a.exponent+i], beta=env[b.exponent+j];
@@ -100,7 +100,8 @@ __device__ Pair<Scalar> make_pair(const AO& a, const AO& b, int i, int j,
     pair.center[axis]=left+pair.fraction*delta;
     rr+=delta*delta;
   }
-  pair.weight=env[a.coefficient+i]*env[b.coefficient+j]*exponential(-pair.mu*rr);
+  if constexpr (Bare) pair.weight=exponential(-pair.mu*rr);
+  else pair.weight=env[a.coefficient+i]*env[b.coefficient+j]*exponential(-pair.mu*rr);
   if (!(alpha>0. && beta>0. && isfinite(pair.p))) pair.weight=CUDART_NAN;
   return pair;
 }
@@ -145,6 +146,10 @@ struct Expansion {
   __device__ void build(const AO& a, const AO& b, int i, int j,
                         const double* env, const double* tangent) {
     pair=make_pair<Scalar>(a,b,i,j,env,tangent);
+    expand(a,b);
+  }
+
+  __device__ void expand(const AO& a, const AO& b) {
     int offset=0;
 #pragma unroll
     for (int l=0; l<3; ++l) {

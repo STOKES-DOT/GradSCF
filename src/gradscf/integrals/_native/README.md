@@ -165,6 +165,34 @@ A batch of up to eight independent cotangents can reuse each selected
 integral block. Larger batches are tiled. The pair schedule and screening
 tables require quadratic storage. There is no four-index ERI buffer.
 
+## CUDA auxiliary RI
+
+The [CUDA build](#cuda-direct-jk) exports `gradscf_libintx_ri_cuda_v1`.
+GradSCF's `csrc/libintx_ri.cu` uses the common Hermite recurrence and
+LibintX Boys tables for ordinary Coulomb integrals in FP64. A single
+auxiliary Gaussian is expanded against the constant function with no
+extra s normalization. The two-center metric is symmetric. Three-center
+values have shape `(naux, nao * (nao + 1) // 2)` with the lower triangle
+in libcint order and a full-weight diagonal. Sorting work by contraction
+length leaves that order unchanged.
+
+Both orbital and auxiliary bases support Cartesian and real spherical
+s through g shells, including multiple contractions. The CUDA call
+accepts up to 65535 Cartesian functions in its combined table. Unsupported
+tables and CPU builds use the native CPU implementation. Only shell maps
+and schedules can be reused across geometries.
+
+`plan.evaluate` returns values. For fixed geometry and auxiliary parameters,
+compute `metric = plan.metric_factor(p, aux)` once, then differentiate
+`plan.factors(p, aux, metric_factor=metric)` with respect to the orbital
+basis. The three-center products support coefficient JVPs, VJPs and
+Hessian actions, and first-order exponent JVPs and VJPs. Auxiliary
+parameters, RI geometry and higher exponent products remain unsupported.
+The host selects the metric rank and computes its Cholesky or spectral
+factor. The ordinary CUDA path whitens packed three-center values on
+device. [Streamed GW](../../gw/README.md#streamed-native-ri) projects
+each raw block first.
+
 ## CUDA ERI slabs for MO blocks
 
 The same optional build exports `gradscf_libintx_slab_cuda_v1`.
@@ -361,12 +389,12 @@ spherical windows, packed s4/s8 buffers and bounded slabs retain the separate
 first/second-order boundary. Packed values and coordinate products are produced
 in their requested layout, without gathering a full ERI tensor. Shell-direct J/K
 has its own density/coordinate rules, described below. ECP geometry and
-auxiliary RI geometry/parameter AD remain unsupported.
+auxiliary RI geometry AD remain unsupported.
 
-Integral products execute on CPU. Selected bounded/one-electron calls can use
-a CPU callback when their JAX caller is on CUDA; this does not introduce a GPU
-Gaussian engine. GPU model/SCF workflows explicitly transfer physical inputs
-and cotangents. Periodic FFT/GTH and spinor methods are separate interfaces.
+CPU kernels provide the default integral products. The optional CUDA kernels
+above cover specific J/K, RI and slab products. Selected bounded and
+one-electron calls still use a CPU callback from CUDA. Periodic FFT/GTH
+and spinor methods have separate interfaces.
 An explicitly requested full-s1 ERI output still requires O(nao^4) storage.
 
 ### Fixed long-range ERIs

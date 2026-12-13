@@ -83,7 +83,7 @@ if(GRADSCF_LIBINTX_SOURCE)
   add_library(gradscf_libintx_jk OBJECT
     "${GRADSCF_LIBINTX_SOURCE}/src/libintx/boys/boys.cc"
     "${GRADSCF_LIBINTX_SOURCE}/src/libintx/cuda/boys.cc"
-    csrc/libintx_jk.cu csrc/libintx_slab.cu csrc/libintx_jk_ffi.cc)
+    csrc/libintx_jk.cu csrc/libintx_slab.cu csrc/libintx_ri.cu csrc/libintx_jk_ffi.cc)
   set_target_properties(gradscf_libintx_jk PROPERTIES CUDA_STANDARD 20)
   target_include_directories(gradscf_libintx_jk PRIVATE
     "${JAX_INCLUDE_DIR}" "${GRADSCF_LIBINTX_SOURCE}/src"

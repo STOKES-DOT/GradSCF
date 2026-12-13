@@ -127,6 +127,9 @@ def register_integrals():
         for target, symbol in (("gradscf_libintx_jk_cuda_v4", handle.GradSCFLibintXJKCUDAV4),
                                ("gradscf_libintx_schwarz_cuda_v1", handle.GradSCFLibintXSchwarzCUDA)):
             jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(symbol), platform="CUDA", api_version=1)
+    if hasattr(handle, "GradSCFLibintXRICUDA"):
+        jax.ffi.register_ffi_target("gradscf_libintx_ri_cuda_v1", jax.ffi.pycapsule(handle.GradSCFLibintXRICUDA),
+                                    platform="CUDA", api_version=1)
     if hasattr(handle, "GradSCFLibintXSlabCUDA"):
         jax.ffi.register_ffi_target("gradscf_libintx_slab_cuda_v1",
                                     jax.ffi.pycapsule(handle.GradSCFLibintXSlabCUDA),

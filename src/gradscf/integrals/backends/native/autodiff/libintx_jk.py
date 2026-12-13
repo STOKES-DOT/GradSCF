@@ -61,10 +61,8 @@ def _projection(transform, n):
     return indices, coefficients
 
 
-@lru_cache(maxsize=8)
-def _schedule(atoms_key, basis_key, cart):
-    """Cache static topology only. Geometry, density and masks remain live."""
-    basis = np.asarray(basis_key, dtype=np.int32)
+def _ao_rows(atoms_key, basis, cart):
+    """Cartesian primitive addresses and physical AO offsets, also used by RI."""
     rows = []
     offsets = [0]
     for shell, (atom, angular, nprim, nctr, _, exponent, coefficient, _) in enumerate(basis):
@@ -76,11 +74,19 @@ def _schedule(atoms_key, basis_key, cart):
     ao = np.asarray(rows, dtype=np.int32)
     exponents = np.concatenate([np.arange(start, start+size, dtype=np.int32)
                                 for start, size in basis[:, (5, 2)]])
+    return ao, np.asarray(offsets, np.int32), exponents
+
+
+@lru_cache(maxsize=8)
+def _schedule(atoms_key, basis_key, cart):
+    """Cache static topology only. Geometry, density and masks remain live."""
+    basis = np.asarray(basis_key, dtype=np.int32)
+    ao, offsets, exponents = _ao_rows(atoms_key, basis, cart)
     transform = None
     if not cart and basis[:, 1].max() > 1:
         transform = _spherical_transform(basis[:, 1], basis[:, 3])
     projection = _projection(transform, offsets[-1])
-    return ao, _grouped_pairs(ao, basis), transform, np.asarray(offsets, np.int32), projection, exponents
+    return ao, _grouped_pairs(ao, basis), transform, offsets, projection, exponents
 
 
 def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):

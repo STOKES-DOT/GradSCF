@@ -49,6 +49,33 @@ ffi::Error Schwarz(cudaStream_t stream, Matrix ao, Vector env,
   });
 }
 
+ffi::Error RI(cudaStream_t stream, Matrix ao, Matrix indices, ffi::BufferR1<ffi::S32> order,
+    ffi::BufferR2<ffi::F64> projection,
+    Vector env, ffi::Buffer<ffi::F64> vector, ffi::ResultBuffer<ffi::F64> result,
+    int32_t n, int32_t max_l, int32_t derivative, int32_t transpose) {
+  const auto idx=indices.dimensions(), coef=projection.dimensions();
+  const int64_t m=idx[0]-n;
+  const int64_t rows=n ? n:m;
+  if (!valid_basis(ao,env,max_l) || n<0 || m<1 || idx[0]>ao.dimensions()[0] ||
+      idx[1]<1 || idx[1]>15 || idx[0]!=coef[0] || idx[1]!=coef[1] ||
+      (order.element_count() && order.dimensions()[0]!=rows*(rows+1)/2) ||
+      derivative<0 || derivative>2 || (transpose!=0 && transpose!=1) ||
+      (transpose && !derivative) || (derivative && !n))
+    return ffi::Error::InvalidArgument("Invalid CUDA RI basis or derivative mode");
+  const auto v=vector.dimensions(), out=result->dimensions();
+  const auto shape=transpose ? v:out;
+  const auto operand=transpose ? out:v;
+  if (shape.size()!=2 || shape[0]!=m || shape[1]!=(n ? int64_t(n)*(n+1)/2:m) ||
+      operand.size()!=1 || operand[0]!=(derivative ? env.dimensions()[0]:0))
+    return ffi::Error::InvalidArgument("Invalid CUDA RI operands");
+  return launch([&] {
+    return gradscf::libintx_ffi::LaunchRI(stream,ao.typed_data(),indices.typed_data(),
+        order.element_count() ? order.typed_data():nullptr,
+        projection.typed_data(),env.typed_data(),vector.typed_data(),result->typed_data(),
+        ao.dimensions()[0],env.dimensions()[0],idx[1],n,m,max_l,derivative,transpose);
+  });
+}
+
 ffi::Error Slab(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
     ffi::BufferR1<ffi::S32> window, Vector tangent, ffi::Buffer<ffi::F64> vector,
     ffi::ResultBuffer<ffi::F64> output, ffi::ResultBufferR1<ffi::F64> cache,
@@ -113,6 +140,13 @@ ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
   });
 }
 }  // namespace
+
+extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXRICUDA(XLA_FFI_CallFrame*);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXRICUDA, RI,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+      .Arg<Matrix>().Arg<Matrix>().Arg<ffi::BufferR1<ffi::S32>>().Arg<ffi::BufferR2<ffi::F64>>()
+      .Arg<Vector>().Arg<ffi::Buffer<ffi::F64>>().Ret<ffi::Buffer<ffi::F64>>()
+      .Attr<int32_t>("n").Attr<int32_t>("max_l").Attr<int32_t>("derivative").Attr<int32_t>("transpose"));
 
 extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXSlabCUDA(XLA_FFI_CallFrame*);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXSlabCUDA, Slab,
