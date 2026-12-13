@@ -40,7 +40,9 @@ def restricted_kernels(spec, kind):
     # Only the local derivative tensors cross a reverse-mode boundary. In
     # particular a transpose of d(fxc) stores 4^3 entries per grid point,
     # independent of the number of intermediates in the generated XC formula.
-    second = jax.hessian(energy)
+    # The local GGA has four inputs. Forward-over-forward avoids
+    # differentiating the reverse tape again in third and fourth products.
+    second = jax.jacfwd(jax.jacfwd(energy))
     third = jax.jit(jax.vmap(jax.jacfwd(second)))
     compute_second = jax.jit(jax.vmap(second))
     compute_first = jax.jit(jax.vmap(jax.value_and_grad(energy)))
