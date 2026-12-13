@@ -4,7 +4,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 from .dense import dense_vectors
-from .davidson import _davidson_lowest_symmetric, _davidson_max_subspace
+from .davidson import _davidson_lowest_symmetric, _davidson_max_subspace, _projected_eigh
 from ..memory import apply_columns
 from ._workload import _workload_reporter, _tree_norm
 
@@ -22,9 +22,11 @@ class RitzResult(NamedTuple):
 
 
 def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
-               batch_size=None, workload_callback=None, return_residual_inf=False):
+               batch_size=None, workload_callback=None, return_residual_inf=False,
+               include_guard=True):
+    """Reserve a boundary root for spectral response, optional for primal search directions."""
     n, k = operator.shape[0], config.nroots
-    count = min(k + 1, n)
+    count = min(k + int(include_guard), n)
     if k > n:
         raise ValueError("nroots exceeds operator dimension")
     apply = lambda v: apply_columns(operator, v, batch_size)
@@ -113,14 +115,7 @@ def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
             # Audit the final bounded basis, including the case where fewer
             # than k+1 eigenvalues exist in the selected interval. No second
             # Davidson run or full physical operator materialization.
-            h = basis.T @ abasis
-            h = 0.5 * (h + h.T)
-            shift = (jnp.linalg.norm(h) + 1.0) * 1e6
-            h = jnp.where(active[:, None] & active[None, :], h, 0.0) + jnp.diag(
-                (~active) * shift
-            )
-            theta, coeff = jnp.linalg.eigh(h)
-            actual = theta < 0.5 * shift
+            theta, coeff, actual = _projected_eigh(basis.T @ abasis, active)
             nearest = jnp.argmin(
                 jnp.where(actual, jnp.abs(theta - config.value_min), jnp.inf)
             )

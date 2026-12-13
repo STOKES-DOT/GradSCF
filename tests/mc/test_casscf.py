@@ -151,6 +151,22 @@ def test_super_ci_guarded_matrix_free_solver():
     np.testing.assert_allclose(abs(np.vdot(actual, expected)), 1., rtol=0, atol=1e-10)
 
 
+def test_super_ci_only_needs_the_lowest_ritz_direction():
+    """The convergence of a higher singles root must not select the orbital step."""
+    n = 72
+    rng = np.random.default_rng(33)
+    coupling = jnp.asarray(rng.normal(size=n)*.01)
+    diagonal = jnp.asarray(np.geomspace(.2, 10., n))
+    estimate = jnp.asarray(rng.uniform(.1, 5., size=n))
+    solve = jax.jit(lambda b, h, d: _lowest_super_ci_vector(b, lambda z: h*z, d, 64.))
+    v = solve(coupling, diagonal, estimate)
+    matrix = np.diag(np.r_[0., diagonal+.001])
+    matrix[0, 1:] = matrix[1:, 0] = coupling
+    expected = np.linalg.eigh(matrix)[1][:, 0]
+    np.testing.assert_allclose(abs(np.vdot(v, expected)), 1., atol=1e-10, rtol=0.)
+    assert np.linalg.norm(matrix @ v - v * (v @ matrix @ v)) <= 1e-9
+
+
 def test_cas_reference_invariant_under_internal_rotations():
     from scipy.linalg import expm
     nmo = 7

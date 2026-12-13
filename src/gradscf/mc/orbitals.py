@@ -1,4 +1,5 @@
 """Single-state CASSCF orbital optimization and coupled stationary response."""
+from dataclasses import replace
 from math import isfinite
 from typing import NamedTuple
 
@@ -11,7 +12,8 @@ from gradscf._memory import DEFAULT_MAX_MEMORY_MB, array_device, array_storage_b
 from gradscf.ao2mo import transform_eri_block
 from gradscf.ao2mo.active import core_potential, orbital_selection, transform_active_blocks
 from gradscf.ao2mo.blocks import _eri_block_size
-from gradscf.solvers import EigenSolverConfig, LinearOperator, LinearSolverConfig, solve_hermitian
+from gradscf.solvers import EigenSolverConfig, LinearOperator, LinearSolverConfig
+from gradscf.solvers.eigen.primal import solve_ritz
 from gradscf.solvers.diagnostics import require_converged_derivative
 from gradscf.solvers.memory import plan_hermitian
 from gradscf.solvers.nonlinear.root import attach_root
@@ -202,10 +204,16 @@ def _lowest_super_ci_vector(coupling, action, diagonal, max_memory, *, reserved_
     op = LinearOperator((n + 1, n + 1), coupling.dtype, matvec, diagonal=diag)
     solver = _super_ci_davidson_config(n)
     initial = jnp.zeros((n + 1, 2), dtype=coupling.dtype).at[0, 0].set(1.)
-    # A second linearly independent vector is needed for the spectral guard.
+    # Retain a second exploratory guess even when the reference is invariant.
     initial = initial.at[1:, 1].set(jnp.cos(jnp.arange(n, dtype=coupling.dtype) + 0.3))
-    result = solve_hermitian(op, config=solver, initial_vectors=initial,
-                             max_memory=max_memory, reserved_bytes=reserved_bytes)
+    # This is only an orbital search direction. A second root can stall
+    # the lowest Ritz pair when the singles spectrum is clustered. The
+    # physical CASCI solve still checks the boundary gap for response.
+    solver, _, batch = plan_hermitian(n + 1, coupling.dtype, solver, max_memory,
+        resident_bytes=reserved_bytes + array_storage_bytes(diag, initial),
+        initial_columns=initial.shape[1], device=array_device(diag))
+    result = solve_ritz(op, replace(solver, max_trial_vectors=1), initial_vectors=initial,
+                        batch_size=batch, include_guard=False)
     return jnp.where(result.converged[0], result.vectors[:, 0], jnp.nan)
 
 

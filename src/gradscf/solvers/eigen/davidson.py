@@ -126,6 +126,18 @@ def _resolve_symmetric_linear_operator(
     return apply, jnp.diag(matrix), dim, dtype
 
 
+def _projected_eigh(matrix, active):
+    """Separate unused Ritz slots without amplifying diagonalization roundoff."""
+    h = jnp.where(active[:, None] & active[None, :], _symmetrize(matrix), 0.)
+    # The maximum absolute row sum bounds all active eigenvalues in
+    # magnitude, even when the supplied preconditioner is a poor estimate.
+    bound = jnp.max(jnp.sum(jnp.abs(h), axis=1))
+    shift = jnp.where(bound > 0, 2 * bound, 1.)
+    values, vectors = jnp.linalg.eigh(h + jnp.diag((~active) * shift))
+    physical = jnp.arange(active.size) < jnp.sum(active)
+    return values, vectors, physical
+
+
 def _davidson_lowest_symmetric(
     matrix_or_matvec: Array | Callable[[Array], Array],
     *,
@@ -233,10 +245,6 @@ def _davidson_lowest_symmetric(
         active_mask,
         jnp.ones((guess_dim,), dtype=bool),
         (0,),
-    )
-    inactive_shift = jnp.asarray(
-        (jnp.maximum(jnp.max(jnp.abs(diag)), 1.0) + 1.0) * 1.0e6,
-        dtype=dtype,
     )
     tol_arr = jnp.asarray(tol, dtype=dtype)
     orth_eps_arr = jnp.asarray(orth_eps, dtype=dtype)
@@ -469,27 +477,13 @@ def _davidson_lowest_symmetric(
                 _done_it,
             ) = iter_state
 
-            mask_f = active_mask_it.astype(dtype)
-            subspace = _symmetrize(heff_it)
-            subspace = (
-                subspace * mask_f[:, None] * mask_f[None, :]
-                + inactive_shift * jnp.diag((~active_mask_it).astype(dtype))
-            )
-            sub_eigvals, sub_eigvecs = jnp.linalg.eigh(subspace)
-            if positive_threshold_arr is None:
-                root_valid = jnp.ones_like(sub_eigvals, dtype=bool)
-                eig_score = sub_eigvals
-            else:
-                root_valid = (sub_eigvals > positive_threshold_arr) & (sub_eigvals < .5*inactive_shift)
-                eig_score = jnp.where(
-                    root_valid,
-                    sub_eigvals,
-                    inactive_shift + jnp.abs(sub_eigvals),
-                )
-            order = jnp.argsort(eig_score)
-            sub_eigvals = sub_eigvals[order]
-            sub_eigvecs = sub_eigvecs[:, order]
-            root_valid = root_valid[order]
+            sub_eigvals, sub_eigvecs, root_valid = _projected_eigh(heff_it, active_mask_it)
+            if positive_threshold_arr is not None:
+                root_valid &= sub_eigvals > positive_threshold_arr
+                order = jnp.argsort(jnp.where(root_valid, sub_eigvals, jnp.inf))
+                sub_eigvals = sub_eigvals[order]
+                sub_eigvecs = sub_eigvecs[:, order]
+                root_valid = root_valid[order]
 
             candidate_theta = sub_eigvals[:trial_count]
             candidate_coeff = sub_eigvecs[:, :trial_count]
