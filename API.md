@@ -73,6 +73,27 @@ Its defaults match the existing `dft.RKS(mol, xc="hf")` object (including
 RKS HF configuration remains valid; examples use `scf.RHF` to identify the
 physical reference explicitly. Use RKS for configurable XC.
 
+## Direct restricted open-shell SCF
+
+ROHF and high-spin ROKS use a common set of real spatial orbitals. The
+default is `jk_backend="full"`. Set `jk_backend="direct"` or call
+`.direct_scf()` before running to use shell-direct J/K without storing
+a full or packed AO ERI tensor.
+
+```python
+from gradscf import dft, gto, scf
+
+mol = gto.M(atom="Li 0 0 0; H 0 0 3", unit="Bohr", charge=1, spin=1, basis="sto-3g")
+hf = scf.ROHF(mol, jk_backend="direct", direct_scf_workers=4).run()
+ks = dft.ROKS(mol, xc="b3lyp", direct_scf_tol=1e-12).direct_scf().run()
+```
+
+The direct build uses the current spin densities in each iteration.
+ROHF and global hybrids batch both spin blocks. Semilocal ROKS requests
+only Coulomb for the total density. The screening threshold defaults to
+zero. The restricted open-shell solver does not support RI, range-separated
+exchange or the closed-shell excited-state response interface.
+
 ## Solved references
 
 `mf.to_reference()` reuses the converged RHF/UHF or RKS/UKS solution and integral inputs,
@@ -138,8 +159,8 @@ hessians = td.total_hessians(weights)         # (3, 3*natoms, 3*natoms)
 s1_hv = td.total_hessian_vector([1.], direction)  # direction has shape (natoms, 3)
 ```
 
-`derivatives(weights, batch_size=4)` shares direct J/K integral blocks
-across groups of output gradients. Set `batch_size=1` to minimize memory.
+`derivatives(weights, batch_size=4)` shares direct J/K and one-electron
+integral blocks across groups of output gradients. Set `batch_size=1` to minimize memory.
 For an existing JAX pullback, `jax.vmap(pull)(cotangents)` uses the same
 fusion when the basis, density and screening reference are shared.
 [Optional CUDA direct J/K](src/gradscf/integrals/_native/README.md#cuda-direct-jk)

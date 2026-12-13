@@ -20,6 +20,8 @@ remain unmodified; adaptations belong in `patches/`.
 - `csrc/ao_grid.cc`, `csrc/ao_grid_cuda.cu`, `csrc/ao_grid.h`: molecular AO grid collocation.
 - `csrc/becke_grid.cc`, `csrc/becke_grid_cuda.cu`: Becke quadrature weight partitioning.
 - `csrc/geometry.cc`: streaming analytic coordinate JVP/VJP drivers.
+- `csrc/libintx_eri.cuh`, `csrc/libintx_quartets.cuh`: CUDA integral recurrence and traversal.
+- `csrc/libintx_jk.cu`: J/K screening and contraction.
 - `csrc/geometry_hessian.cc`: analytic bilinear coordinate Hessian products and adjoints.
 - `csrc/geometry_contraction.h`: shared second-coordinate contraction and nuclear-center terms.
 - `csrc/geometry_higher.cc`: Cartesian cubic/quartic products by exact Gaussian center recurrence.
@@ -89,6 +91,21 @@ point's owner. Set `GRADSCF_NATIVE_THREADS=4` to let up to four XLA CPU
 workers process disjoint tiles. Each worker reuses tile-local distances
 and products. Both native partitions evaluate every atom pair.
 
+## One-electron geometry pullbacks
+
+For overlap, kinetic energy, nuclear attraction, dipole and Rinv,
+`jax.vmap(pull)(weights)` contracts up to eight independent cotangents
+per traversal when geometry and any fixed Hessian direction are shared.
+Larger batches are tiled. Each worker accumulates one coordinate vector
+per target. Set `GRADSCF_NATIVE_THREADS` to parallelize the outer shells
+on the CPU. A CUDA program transfers each group through the host bridge.
+
+For point nuclei the derivative of each Rinv term contributes opposite
+signs to its nuclear position and AO center. The first derivative reuses
+that term for both contributions. Independent floating centers and
+explicit dipole and Rinv origins retain their own derivatives. Rebuild
+the native library to use the additional leading cotangent dimension.
+
 ## CUDA direct J/K
 
 On Linux, supply a local [LibintX 098ffa5 source tree](https://github.com/ValeevGroup/libintx/tree/098ffa5e5df425ae78e4ed1302e3b4ec2735fe45)
@@ -109,6 +126,14 @@ geometry products for Cartesian and real spherical s–g shells. The existing
 `plan.get_jk` and SCF interfaces select the kernels. Long-range ERIs,
 basis-parameter products and higher angular momenta retain the CPU path.
 GPU atomic sums can differ in the last few bits.
+
+The device recurrence in `libintx_eri.cuh` is independent of the
+contraction. `libintx_quartets.cuh` prepares pair expansions and streams
+unscaled canonical quartets to the consumer supplied to `launch_quartets`.
+The consumer selects quartets with `keep`, reports invalid inputs and
+reduces values or gradients. It owns the symmetry weights and must honor
+the lane mask during warp reductions. `libintx_jk.cu` provides the
+J/K consumer. The Python and CUDA v4 calling conventions are unchanged.
 
 Each unordered AO pair appears once in the schedule. Pairs with the same
 Cartesian powers, primitive counts and contraction counts are grouped.
