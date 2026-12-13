@@ -103,10 +103,14 @@ post = mp.MP2(mixed, with_t2=False).run()
 
 Strict routing covers molecular SCF integral evaluation, including s–g
 Cartesian and real spherical functions. Choose direct J/K or specify an
-auxiliary basis. Full ERI, range-separated exchange, the atomic UHF guess,
-local HFX features and external functional callbacks are outside this
-contract. The direct GPU path supports density and geometry response through
-second order. Use CPU or hybrid for differentiated direct basis parameters.
+auxiliary basis. Fixed positive range-separation parameters are supported
+for direct J/K on a [range-aware CUDA build](src/gradscf/integrals/_native/README.md#cuda-direct-jk).
+This includes the long-range exchange leg of direct RSH methods and explicit
+RI-J/direct-K combinations where the SCF solver supports them. Older builds
+report a missing capability in strict mode. Full ERI, the atomic UHF guess,
+local HFX features and external functional callbacks are outside this contract.
+The direct GPU path supports density and geometry response through second
+order. Use CPU or hybrid for differentiated direct basis parameters.
 Unsupported basis transposes raise and a nonzero dynamic basis tangent in
 strict direct J/K produces a nonfinite result. Strict RI requires squared
 Cholesky pivots above the configured threshold. A failed rank check raises
@@ -137,6 +141,9 @@ In explicit auxiliary RI, `integral_storage` controls the whitened factors.
   Host residency is only considered for eligible fixed hybrid inputs.
   Explicit storage choices that exceed the budget fail without changing
   the requested physical model.
+
+See [cross-device method and angular-momentum tests](tests/EXECUTION_MATRIX.md)
+for the supported comparisons, independent references and run commands.
 
 ## Explicit molecular density fitting
 
