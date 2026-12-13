@@ -5,7 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.extend import core
-from jax.interpreters import batching
+from jax.interpreters import ad, batching
 
 from ..._native import register_integrals
 from ...basis.representation import _spherical_shell_blocks
@@ -14,6 +14,10 @@ from .ffi import evaluate_compact
 
 def cuda_ri_available():
     return hasattr(register_integrals(), "GradSCFLibintXRICUDA")
+
+
+def cuda_projection_available():
+    return hasattr(register_integrals(), "GradSCFLibintXRIProjectCUDA")
 
 
 def supports_cuda_ri(angular, contractions):
@@ -64,7 +68,10 @@ def _metadata(atoms, basis, cart, split):
 
 
 def cuda_ri_rule(atm, bas, cart, split, layout, shape, *, derivative=0, suffix=""):
-    """Lower values or an existing fixed-metric basis product on CUDA."""
+    """Lower RI values, basis products, geometry products or a linear MO map."""
+    geometry = suffix.startswith("geometry")
+    project = suffix.startswith("project")
+    pull = suffix.endswith("vjp")
     atoms, basis = _key(atm), _key(bas)
     if not 0 < split < len(basis):
         raise ValueError("Invalid orbital/auxiliary shell split")
@@ -77,18 +84,25 @@ def cuda_ri_rule(atm, bas, cart, split, layout, shape, *, derivative=0, suffix="
         n = sum((2*b[1]+1)*b[3] for b in orbital)
         m = shape[0]
         mc = sum((b[1]+1)*(b[1]+2)//2*b[3] for b in basis)
-        lift = (not cart and mc > m and m <= 256
+        lift = (not geometry and not cart and mc > m and m <= 256
                 and (mc+m)**2 <= 2*m*m + m*n*(2*n+1))
     angular = tuple(b[1] for b in basis)
     contractions = tuple(b[3] for b in basis)
     max_l = max(angular)
-    pull = suffix.endswith("vjp")
+    if geometry:
+        target = "gradscf_libintx_ri_geometry_cuda_v1"
+    elif project:
+        target = "gradscf_libintx_ri_project_cuda_v1"
+    else:
+        target = "gradscf_libintx_ri_cuda_v1"
 
     def lower(via_host, env, *args):
         def host():
             return via_host(env, *args)
 
-        if not supports_cuda_ri(angular, contractions) or not cuda_ri_available():
+        available = (hasattr(register_integrals(), "GradSCFLibintXRIGeometryCUDA") if geometry else
+                     cuda_projection_available() if project else cuda_ri_available())
+        if not available or not supports_cuda_ri(angular, contractions):
             return host()
         rows, indices, order, weights, exponents, n = _metadata(atoms, basis, cart or lift, split)
         valid = (env[8] == 0.) & jnp.all(jnp.isfinite(env)) & jnp.all(env[exponents] > 0.)
@@ -97,7 +111,7 @@ def cuda_ri_rule(atm, bas, cart, split, layout, shape, *, derivative=0, suffix="
 
         def device():
             packed = env
-            vector = jnp.empty(0, env.dtype)
+            vector = args[-1] if project or geometry else jnp.empty(0, env.dtype)
             if derivative:
                 offsets = np.concatenate([
                     np.arange(b[6], b[6]+b[2]*b[3]) if derivative == 1 else np.arange(b[5], b[5]+b[2])
@@ -109,22 +123,72 @@ def cuda_ri_rule(atm, bas, cart, split, layout, shape, *, derivative=0, suffix="
                 vector = args[-1] if pull else jnp.zeros_like(env).at[offsets].set(
                     args[-1], unique_indices=True)
             result_shape = (len(rows), len(rows)) if lift else shape
-            op = jax.ffi.ffi_call("gradscf_libintx_ri_cuda_v1",
-                jax.ShapeDtypeStruct(env.shape if pull else result_shape, env.dtype), vmap_method="sequential")
+            if pull and (derivative or geometry):
+                result_shape = env.shape
+            # Geometry Hessian products carry a second, fixed ENV direction.
+            extra = args[:-1] if geometry else ()
+            mode = 3 + len(extra) if geometry else derivative
+            op = jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(result_shape, env.dtype),
+                                  vmap_method="sequential")
             result = op(jnp.asarray(rows), jnp.asarray(indices), jnp.asarray(order),
-                        jnp.asarray(weights), packed, vector,
-                        n=np.int32(n), max_l=np.int32(max_l), derivative=np.int32(derivative),
+                        jnp.asarray(weights), packed, vector, *extra,
+                        n=np.int32(n), max_l=np.int32(max_l), derivative=np.int32(mode),
                         transpose=np.int32(pull))
             if lift:
                 from ...basis.representation import _spherical_transform
                 transform = jnp.asarray(_spherical_transform(angular, contractions))
                 result = transform.T @ result @ transform
                 result = .5 * (result + result.T)
-            return result[offsets] if pull else result
+            return result[offsets] if pull and derivative else result
 
         return jax.lax.cond(valid, device, host)
 
     return lower
+
+
+@lru_cache(maxsize=32)
+def _project(atoms, basis, cart, split, m, n, width):
+    """Apply a symmetric three-center block or its transpose at fixed basis."""
+    from .autodiff.common import batch_product, register_cpu_product
+    from ...molecular.density_fitting import unpack_factors
+
+    atm, bas = np.asarray(atoms, np.int32), np.asarray(basis, np.int32)
+    forward = core.Primitive("gradscf_ri_project")
+    reverse = core.Primitive("gradscf_ri_project_transpose")
+
+    def install(op, dual, shape, contraction, suffix):
+        def host(env, vector):
+            packed = evaluate_compact(atm, bas, env, (m, n*(n+1)//2), layout=3, cart=cart, split=split)
+            return jnp.einsum(contraction, unpack_factors(packed, n), vector, precision="highest")
+
+        def jvp(primals, tangents):
+            if not isinstance(tangents[0], ad.Zero):
+                raise NotImplementedError("Three-center MO projection requires fixed basis and geometry")
+            value = op.bind(*primals)
+            if isinstance(tangents[1], ad.Zero):
+                return value, ad.Zero.from_primal_value(value)
+            return value, op.bind(primals[0], tangents[1])
+
+        def transpose(cotangent, env, vector):
+            if ad.is_undefined_primal(env):
+                raise NotImplementedError("Three-center MO projection requires fixed basis and geometry")
+            if isinstance(cotangent, ad.Zero):
+                return None, ad.Zero(vector.aval)
+            return None, dual.bind(env, cotangent)
+
+        register_cpu_product(op, host, lambda *_: shape,
+                             cuda_rule=cuda_ri_rule(atm, bas, cart, split, 3, shape, suffix=suffix))
+        ad.primitive_jvps[op] = jvp
+        ad.primitive_transposes[op] = transpose
+        batching.primitive_batchers[op] = partial(batch_product, op)
+
+    install(forward, reverse, (m, width, n), "Pij,ia->Paj", "project")
+    install(reverse, forward, (n, width), "Pij,Paj->ia", "project_vjp")
+    return forward.bind
+
+
+def project(atm, bas, env, left, *, naux, cart, split):
+    return _project(_key(atm), _key(bas), cart, split, naux, *left.shape)(env, left)
 
 
 @lru_cache(maxsize=32)

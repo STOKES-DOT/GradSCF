@@ -6,8 +6,9 @@ shell contractions for bilinear JVPs and their adjoints, without constructing
 an integral-coordinate Jacobian. Cartesian S/T/nuclear/full-Coulomb ERIs also
 have cubic/quartic products; higher orders, spherical, dipole and Rinv higher
 products, and mixed basis-parameter derivatives remain explicitly unsupported.
-Packed s4/s8 ERIs retain compact primal and coordinate products through order
-two; static Cartesian ERI windows retain cubic/quartic products too.
+Packed s4/s8 ERIs and 2c/3c Coulomb fits retain compact primal and coordinate
+products through order two. Static Cartesian ERI windows also retain
+cubic/quartic products.
 First/second one-electron and packed products on CUDA use the bounded CPU
 host bridge; cubic and quartic products remain CPU-only.
 """
@@ -29,7 +30,7 @@ from .common import batch_product, register_cpu_product, register_target_batch
 
 @lru_cache(maxsize=64)
 def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=None, slab_shape=None,
-                       compact_layout=None):
+                       compact_layout=None, ri=None):
     # A derivative-only trace can eliminate the opaque bounded primal. Do not
     # rely on that primal's eager implementation to register the FFI handlers.
     register_integrals()
@@ -51,9 +52,12 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
         pairs = nao*(nao+1)//2
         shape = (pairs, pairs) if compact_layout == 0 else (pairs*(pairs+1)//2,)
         slice_attrs = {"layout": np.int32(compact_layout)}
-    bounded = shell_slice is not None or slab_shape is not None or compact_layout is not None
+    if ri is not None:
+        layout, split, naux = ri
+        shape = (naux, naux if layout == 2 else nao*(nao+1)//2)
+    bounded = shell_slice is not None or slab_shape is not None or compact_layout is not None or ri is not None
 
-    def register(primitive, call, output_shape, *, transpose=False):
+    def register(primitive, call, output_shape, *, transpose=False, primal=False):
         if bounded or operator != "eri":
             # CUDA can generate eligible ERI slabs on device. Other bounded
             # calls retain the host bridge. Full ERIs remain CPU-only.
@@ -61,6 +65,10 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
             if slab_shape is not None:
                 from .libintx_slab import cuda_slab_rule
                 rule = partial(cuda_slab_rule, atoms_key, basis_key, cart, shape, transpose)
+            if ri is not None:
+                from ..density_fitting import cuda_ri_rule
+                suffix = "" if primal else "geometry_vjp" if transpose else "geometry_jvp"
+                rule = cuda_ri_rule(atoms, basis, cart, split, layout, shape, suffix=suffix)
             register_cpu_product(primitive, call, output_shape, cuda_rule=rule)
         else:
             primitive.def_impl(call)
@@ -79,7 +87,17 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
         origin_start = 4 if operator == "rinv" else 1
         return env.at[origin_start:origin_start+3].set(origin)
 
-    def ffi_product(target, env, vector, output_shape, *bounds):
+    def ri_product(env, direction, vector, output_shape, pull):
+        if not hasattr(register_integrals(), "GradSCFRIGeometry"):
+            raise RuntimeError("Rebuild the native library for RI geometry products.")
+        call = jax.ffi.ffi_call("gradscf_ri_geometry_cpu_v1",
+                                jax.ShapeDtypeStruct(output_shape, jnp.float64), vmap_method="sequential")
+        return call(jnp.asarray(atoms), jnp.asarray(basis), env, direction, vector,
+                    layout=np.int32(layout), split=np.int32(split), cart=np.int32(cart), pull=np.int32(pull))
+
+    def ffi_product(target, env, vector, output_shape, *bounds, pull=False):
+        if ri is not None:
+            return ri_product(env, jnp.empty(0, env.dtype), vector, output_shape, pull)
         call = jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(output_shape, jnp.float64),
                                 vmap_method="sequential")
         return call(jnp.asarray(atoms), jnp.asarray(basis), env, vector, *bounds,
@@ -96,7 +114,8 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
         return (*cot.shape[:-len(shape)], *env.shape)
 
     def adjoint_product(env, cot, *bounds):
-        return ffi_product(target("gradscf_geometry_vjp_cpu_v1"), env, cot, pull_shape(env, cot), *bounds)
+        return ffi_product(target("gradscf_geometry_vjp_cpu_v1"), env, cot, pull_shape(env, cot),
+                           *bounds, pull=True)
 
     register(linear, product, lambda env, denv, *bounds: shape)
     register(adjoint, adjoint_product, pull_shape, transpose=True)
@@ -104,7 +123,9 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
     second = core.Primitive(f"gradscf_geometry_hessian_jvp_{operator}")
     second_adjoint = core.Primitive(f"gradscf_geometry_hessian_vjp_{operator}")
 
-    def second_product(target, env, left, right, output_shape, *bounds):
+    def second_product(target, env, left, right, output_shape, *bounds, pull=False):
+        if ri is not None:
+            return ri_product(env, left, right, output_shape, pull)
         call = jax.ffi.ffi_call(target, jax.ShapeDtypeStruct(output_shape, jnp.float64),
                                 vmap_method="sequential")
         return call(jnp.asarray(atoms), jnp.asarray(basis), env, left, right, *bounds,
@@ -113,7 +134,7 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
     hessian_product = lambda env, u, v, *bounds: second_product(
         target("gradscf_geometry_hessian_jvp_cpu_v1"), env, u, v, shape, *bounds)
     hessian_adjoint = lambda env, u, cot, *bounds: second_product(
-        target("gradscf_geometry_hessian_vjp_cpu_v1"), env, u, cot, pull_shape(env, cot), *bounds)
+        target("gradscf_geometry_hessian_vjp_cpu_v1"), env, u, cot, pull_shape(env, cot), *bounds, pull=True)
     register(second, hessian_product, lambda env, u, v, *bounds: shape)
     register(second_adjoint, hessian_adjoint, lambda env, u, cot, *bounds: pull_shape(env, cot),
              transpose=True)
@@ -180,6 +201,8 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
         env, *vectors = primals
         denv, *dvectors = tangents
         if not isinstance(denv, ad.Zero):
+            if ri is not None:
+                raise NotImplementedError("Third RI geometry derivatives are not supported")
             if compact_layout is not None or slab_shape is not None:
                 raise NotImplementedError("Native packed ERI/slab third geometry derivatives are not supported")
             if order == 4:
@@ -242,21 +265,24 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
             ad.primitive_jvps[primitive] = partial(multilinear_derivative, order, is_adjoint)
             batching.primitive_batchers[primitive] = partial(batch_product, primitive)
 
-    if operator != "eri":
+    if operator != "eri" and ri is None:
         for pull in (adjoint, second_adjoint):
             register_target_batch(pull, weight_ndim=len(shape))
 
     if bounded:
         name = ("compact" if compact_layout is not None else
                 "slab" if slab_shape is not None else "slice")
-        sliced_value = core.Primitive(f"gradscf_eri_{name}_value")
+        sliced_value = core.Primitive(f"gradscf_ri_{layout}c_geometry_value" if ri is not None
+                                      else f"gradscf_eri_{name}_value")
         def bounded_value(env, *bounds):
+            if ri is not None:
+                return evaluate_compact(atoms, basis, env, shape, layout=layout, cart=cart, split=split)
             if compact_layout is not None:
                 return evaluate_compact(atoms, basis, env, shape, layout=compact_layout, cart=cart)
             if slab_shape is not None:
                 return evaluate_slab_values(atoms, basis, env, bounds[0], shape, cart)
             return evaluate_values(operator, atoms, basis, env, nao, cart, shell_slice=shell_slice)
-        register(sliced_value, bounded_value, lambda env, *bounds: shape)
+        register(sliced_value, bounded_value, lambda env, *bounds: shape, primal=True)
         batching.primitive_batchers[sliced_value] = partial(batch_product, sliced_value)
 
         def bounded_jvp(primals, tangents):
@@ -293,6 +319,16 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
         return primal, tangent
 
     return value
+
+
+def evaluate_ri_geometry(atm, bas, env, coords, nao, naux, split, cart):
+    """Packed 2c/3c geometry products with live orbital and auxiliary centers."""
+    from ..density_fitting import _key
+
+    atoms, basis = _key(atm), _key(bas)
+    origin = jnp.zeros(3, dtype=env.dtype)
+    return tuple(_geometry_function("ri", atoms, basis, nao, cart, ri=(layout, split, naux))(
+        env, coords, origin) for layout in (2, 3))
 
 
 def evaluate_geometry(operator, atm, bas, env, coords, origin, nao, cart=True, *, shell_slice=None,

@@ -129,6 +129,7 @@ struct IntegralTables {
     const ShellCacheKey cache_key{intor,key};
     auto found=cache_sizes.find(cache_key);
     const int family=legs==3 ? libcint_diagnostics::ri3c :
+                     legs==2 && operator_code==4 ? libcint_diagnostics::ri2c :
                      operator_code==4 ? libcint_diagnostics::eri4c:libcint_diagnostics::one_electron;
     int nc=legs && found!=cache_sizes.end() ? found->second
       : libcint_diagnostics::invoke(family,intor,nullptr,nullptr,shells,atm.data(),natm,bas.data(),nbas,env.data(),nullptr,nullptr);

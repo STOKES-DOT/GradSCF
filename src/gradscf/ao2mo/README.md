@@ -53,6 +53,26 @@ Native integrals use float64. MO-coefficient and first/second coordinate product
 remain live; unsupported primitive basis-parameter and third coordinate products
 raise explicitly.
 
+## Direct projection of auxiliary integrals
+
+For a fixed basis, `plan.project_three_center(p, aux, left)` gives the
+unwhitened half transform `H[P,a,j] = sum_i (P|ij) left[i,a]` for real
+MO coefficients. Finish the right projection with
+`jnp.einsum("Paj,jb->Pab", H, right)`. Whitening acts on the first
+axis after both projections. For large auxiliary spaces iterate over
+`plan.three_center_blocks(p, aux, max_rows=64, left=left)` or get both
+the metric factor and stream from `plan.metric_and_blocks` with the
+same arguments. Apply the complete metric to the collected MO panels.
+
+The CUDA kernel visits each lower triangular pair once and accumulates
+both off-diagonal contributions. A tile of R auxiliary rows holds
+`R * nleft * nao` output elements. The transpose regenerates the
+integrals and trades time for lower temporary storage. JVPs and VJPs
+with respect to the MO coefficients compose through higher-order AD.
+For geometry derivatives use `plan.geometry_factors` followed by
+`transform_df_factors`. CPU execution of the projected helper contracts
+the packed values of each tile.
+
 ## Early contraction of small MO pairs
 
 For ordinary Coulomb blocks, the CUDA planner checks whether all nonempty

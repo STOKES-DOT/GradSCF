@@ -187,11 +187,35 @@ compute `metric = plan.metric_factor(p, aux)` once, then differentiate
 `plan.factors(p, aux, metric_factor=metric)` with respect to the orbital
 basis. The three-center products support coefficient JVPs, VJPs and
 Hessian actions, and first-order exponent JVPs and VJPs. Auxiliary
-parameters, RI geometry and higher exponent products remain unsupported.
+primitive parameters and higher exponent products remain unsupported.
 The host selects the metric rank and computes its Cholesky or spectral
 factor. The ordinary CUDA path whitens packed three-center values on
 device. [Streamed GW](../../gw/README.md#streamed-native-ri) projects
 each raw block first.
+
+## RI coordinate products
+
+`plan.evaluate_geometry(p, aux)` treats orbital and auxiliary centers as
+independent coordinates in Bohr. Bind both sets of centers to the nuclear
+positions in the caller for molecular derivatives. The molecular SCF input
+builders do this when tracing an explicit auxiliary fit. Fixed basis
+exponents and contraction coefficients are required.
+
+`plan.geometry_factors(p, aux, lindep=1e-12)` computes `V = L @ L.T`
+and solves `L @ factors = three` with JAX. Both `V` and `three` respond
+to center displacements. Every squared Cholesky pivot must exceed
+`lindep`. A failed rank check raises a value error in eager execution
+and produces NaNs under JIT. The fixed-geometry cache retains its host
+rank reduction and rejects differentiated coordinates.
+
+The CPU driver contracts libcint derivatives with displacements or
+cotangents shell by shell. Relative coordinates account for the auxiliary
+center by translation invariance. CUDA uses the same Hermite gradient and
+directional derivative as direct J/K, with one constant leg per auxiliary
+Gaussian. Both implementations provide JVPs, VJPs and Hessian products
+without storing an integral-coordinate Jacobian. Third derivatives and
+mixed basis and geometry derivatives are unsupported. Rebuild the native
+library before using these products.
 
 ## CUDA ERI slabs for MO blocks
 
@@ -388,8 +412,8 @@ Cartesian ERI shell windows retain coordinate products through order four;
 spherical windows, packed s4/s8 buffers and bounded slabs retain the separate
 first/second-order boundary. Packed values and coordinate products are produced
 in their requested layout, without gathering a full ERI tensor. Shell-direct J/K
-has its own density/coordinate rules, described below. ECP geometry and
-auxiliary RI geometry AD remain unsupported.
+has its own density/coordinate rules, described below. ECP geometry AD
+remains unsupported.
 
 CPU kernels provide the default integral products. The optional CUDA kernels
 above cover specific J/K, RI and slab products. Selected bounded and
@@ -477,13 +501,13 @@ gradient = jax.jit(jax.grad(lambda c: (factors(c)**2).sum()))(params.coefficient
 ```
 
 The cached RI path supports orbital coefficient JVP/VJP/HVP at fixed auxiliary
-basis and geometry. Auxiliary-parameter and RI geometry AD remain
-explicitly unsupported; a cached host metric cannot stand in for their
-derivatives. Packed/generic-window ERIs, direct ECP and primitive basis parameters
+basis and geometry. Use [RI coordinate products](#ri-coordinate-products)
+for derivatives through a moving metric. Auxiliary primitive parameters
+remain fixed. Packed/generic-window ERIs, direct ECP and primitive basis parameters
 of shell-direct J/K retain their explicit basis-AD limits. An explicit projected
 contraction matrix retains JAX dependence without creating missing primitive
-rules. The FFI remains CPU/float64; GPU SCF
-requires an explicit transfer of contracted physical inputs/cotangents.
+rules. The [CUDA RI kernels](#cuda-auxiliary-ri) support the corresponding
+fixed-metric orbital products in FP64.
 
 The 1e/RI coefficient tests compare libcint products with fourth-order finite
 differences and JAX contraction of fixed libcint primitive values, using s/p/d general

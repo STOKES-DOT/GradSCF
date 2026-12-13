@@ -113,6 +113,8 @@ def register_integrals():
                     "gradscf_eri_slice_exponent_vjp_cpu_v1": "GradSCFERISliceExponentVJP"})
     # The optional operand has a separate ABI. Old libraries still serve the
     # default operator; an explicit reference requires a rebuild at its call.
+    if hasattr(handle, "GradSCFRIGeometry"):
+        targets["gradscf_ri_geometry_cpu_v1"] = "GradSCFRIGeometry"
     if hasattr(handle, "GradSCFDirectJKScreened"):
         targets["gradscf_direct_jk_screened_cpu_v1"] = "GradSCFDirectJKScreened"
     if hasattr(handle, "GradSCFDirectJKGeometryJVPParallel"):
@@ -127,9 +129,12 @@ def register_integrals():
         for target, symbol in (("gradscf_libintx_jk_cuda_v4", handle.GradSCFLibintXJKCUDAV4),
                                ("gradscf_libintx_schwarz_cuda_v1", handle.GradSCFLibintXSchwarzCUDA)):
             jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(symbol), platform="CUDA", api_version=1)
-    if hasattr(handle, "GradSCFLibintXRICUDA"):
-        jax.ffi.register_ffi_target("gradscf_libintx_ri_cuda_v1", jax.ffi.pycapsule(handle.GradSCFLibintXRICUDA),
-                                    platform="CUDA", api_version=1)
+    for target, symbol in (("gradscf_libintx_ri_cuda_v1", "GradSCFLibintXRICUDA"),
+                           ("gradscf_libintx_ri_geometry_cuda_v1", "GradSCFLibintXRIGeometryCUDA"),
+                           ("gradscf_libintx_ri_project_cuda_v1", "GradSCFLibintXRIProjectCUDA")):
+        if hasattr(handle, symbol):
+            jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(getattr(handle, symbol)),
+                                        platform="CUDA", api_version=1)
     if hasattr(handle, "GradSCFLibintXSlabCUDA"):
         jax.ffi.register_ffi_target("gradscf_libintx_slab_cuda_v1",
                                     jax.ffi.pycapsule(handle.GradSCFLibintXSlabCUDA),

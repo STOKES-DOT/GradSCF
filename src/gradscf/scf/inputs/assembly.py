@@ -153,8 +153,6 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         for value in jax.tree_util.tree_leaves(spec.coords_bohr))
     auxiliary_nao = None
     if cfg.jk_backend == "df" and auxiliary is not None:
-        if geometry_is_traced:
-            raise NotImplementedError('Native auxiliary-integral geometry AD is not implemented.')
         aux_top, aux_params = prepare_basis(spec, auxiliary, cart=cart)
         auxiliary_nao = aux_top.nao
     if cfg.jk_backend == "df":
@@ -202,7 +200,11 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
     full_eri = pair = factors = None
     if cfg.jk_backend == 'df' and auxiliary is not None:
         from gradscf.integrals.molecular.density_fitting import make_auxiliary_plan, unpack_factors
-        packed_factors = make_auxiliary_plan(top, aux_top).factors(params, aux_params, lindep=cfg.df_tol)
+        ri = make_auxiliary_plan(top, aux_top)
+        # Only moving geometries need the live, full-rank Coulomb metric.
+        # Eager SCF retains its existing rank-revealing host factorization.
+        fit = ri.geometry_factors if geometry_is_traced else ri.factors
+        packed_factors = fit(params, aux_params, lindep=cfg.df_tol)
         factors = unpack_factors(packed_factors, top.nao)
         del packed_factors, aux_params
     elif cfg.jk_backend != 'direct':

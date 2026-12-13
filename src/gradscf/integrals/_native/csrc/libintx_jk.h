@@ -28,7 +28,7 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
 // in packed lower-triangle order or their orbital parameter products.
 cudaError_t LaunchRI(cudaStream_t stream,const int32_t* ao,const int32_t* indices,const int32_t* order,
     const double* projection,const double* env,const double* vector,double* output,
-    int ncart,int nenv,int width,int n,int m,int max_l,int derivative,bool pull);
+    int ncart,int nenv,int width,int n,int m,int max_l,int derivative,bool pull,int columns,const double* tangent);
 
 // Padded Cartesian AO window. The same operands describe its coordinate
 // products. In pull mode the slab is an input and the output is an ENV.

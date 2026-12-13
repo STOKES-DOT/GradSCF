@@ -86,8 +86,18 @@ explicit auxiliary fits in RHF/RKS, UHF/UKS and GHF/GKS can generate
 two- and three-center Coulomb integrals on the GPU. Use
 `.density_fit("def2-universal-jkfit", only_dfj=True)` for fitted J and
 direct exact exchange. The metric rank decision and factorization stay
-on the CPU. This fixed-geometry preparation does not add RI nuclear
-gradients. Set `execution_device="cpu"` to run on the CPU.
+on the CPU for ordinary eager SCF. Set `execution_device="cpu"` to run
+on the CPU.
+
+For coordinate AD, `ri.evaluate_geometry(p, aux)` returns the raw metric
+and packed 3c values. `ri.geometry_factors(p, aux)` propagates both
+through a differentiable Cholesky solve. These are methods of
+`integrals.make_auxiliary_plan(orbital, auxiliary)`. The SCF input
+builders use the latter when coordinates are traced with analytic
+geometry enabled. This requires full auxiliary rank and fixed primitive
+parameters. The stateful SCF `.run()` and `.nuc_grad_method()` APIs
+retain their existing restrictions. See the [RI derivative
+contract](src/gradscf/integrals/_native/README.md#ri-coordinate-products).
 
 ## Direct restricted open-shell SCF
 
