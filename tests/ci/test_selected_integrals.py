@@ -51,6 +51,21 @@ def test_selected_sigma_matches_original_raw_chart(unrestricted, rank, selected,
     np.testing.assert_allclose(actual.diagonal, expected.diagonal, atol=2e-11)
 
 
+@pytest.mark.parametrize("rank, expected", [(1, 4), (2, 16)])
+def test_restricted_spin_groups_share_ordered_spatial_requests(monkeypatch, rank, expected):
+    c, fs, energy, _, _, ao, space = _problem(False, rank)
+    module = importlib.import_module("gradscf.ci.integrals")
+    original, calls = module.transform_eri_blocks, []
+
+    def capture(coefficients, requests, **kwargs):
+        calls.append((len(set(map(id, coefficients))), len(requests)))
+        return original(coefficients, requests, **kwargs)
+
+    monkeypatch.setattr(module, "transform_eri_blocks", capture)
+    module.from_orbitals(c, fs, energy, space, eri=ao, max_memory=32.)
+    assert calls == [(2, expected)]
+
+
 def test_selected_preparation_never_requests_full_mo(monkeypatch):
     prepare, build = _entry()
     c, fs, energy, _, _, ao, space = _problem(False, 2, frozen=[0])

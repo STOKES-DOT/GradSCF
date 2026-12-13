@@ -7,9 +7,8 @@ import jax.numpy as jnp
 
 from gradscf._memory import (DEFAULT_MAX_MEMORY_MB, resolve_memory_mb, tree_storage_bytes,
                              validate_reserved_bytes, workspace_bytes)
-from gradscf.ao2mo import (validate_integrals, validate_unrestricted_integrals, frozen_indices,
-                          unrestricted_frozen_indices, transform_eri_blocks, transform_df_factors)
-from gradscf.ao2mo.df import _factor_block_size
+from gradscf.ao2mo import (MOIntegralProvider, validate_integrals, validate_unrestricted_integrals,
+                          frozen_indices, unrestricted_frozen_indices, transform_eri_blocks)
 from gradscf.ao2mo.scf import prepare_scf_source
 
 
@@ -161,7 +160,7 @@ def from_orbitals(coefficients, focks, nocc, reference_energy, *, frozen=None,
     contributions. No canonicalization or SCF source validation occurs here.
 
     Exactly one AO ERI representation is required. Native direct inputs retain
-    only selected ovov blocks; DF keeps the existing Qia factors. ``max_memory``
+    only selected ovov blocks. Dense or packed DF input yields Qia factors. ``max_memory``
     plans all spin outputs and shared transform scratch. Caller-owned future
     amplitudes/resolvent arrays use ``reserved_bytes``; arbitrary outer AD
     and allocator residency remain separate from this known-array plan.
@@ -213,35 +212,25 @@ def from_orbitals(coefficients, focks, nocc, reference_energy, *, frozen=None,
                     +(frames+promotions)*dtype.itemsize)
     focks = tuple(f.astype(dtype) for f in focks)
     selections = tuple(active_indices(nmo, no, f) for no, f in zip(ns, fr))
-    ovs = tuple((c[:, o], c[:, v]) for c, (o, v) in zip(cs, selections))
+    spaces = tuple(c[:, indices] for c, ov in zip(cs, selections) for indices in ov)
     energies = tuple(jnp.diag(f)[jnp.concatenate((o, v))]
                      for f, (o, v) in zip(focks, selections))
-    pairs = ((0, 0), (0, 1), (1, 1)) if unrestricted else ((0, 0),)
     active_focks = _active_focks(focks, selections)
+    # Both transform paths charge their selected coefficient panels separately.
     frame_bytes = reserved+tree_storage_bytes(cs, original_focks, focks, reference_energy,
-                                             selections, ovs, energies, active_focks)
+                                             selections, energies, active_focks)
     if df_factors is not None:
-        factors = jnp.asarray(df_factors)
-        if factors.ndim != 3 or factors.shape[1:] != (cs[0].shape[0],) * 2:
-            raise ValueError("df_factors must have shape (naux, nao, nao)")
-        if jnp.iscomplexobj(factors):
-            raise NotImplementedError("MP requires real DF factors")
-        sizes = tuple(factors.shape[0]*o.shape[1]*v.shape[1]*jnp.result_type(factors, o, v).itemsize
-                      for o, v in ovs)
-        reservations = tuple(frame_bytes-tree_storage_bytes(ov)+2*(sum(sizes)-size)
-                             for ov, size in zip(ovs, sizes))
-        for (o, v), other in zip(ovs, reservations):
-            _factor_block_size(factors, o, v, max_memory, other)
-        ov_factors = tuple(transform_df_factors(factors, o, v, max_memory=max_memory,
-            reserved_bytes=other) for (o, v), other in zip(ovs, reservations))
+        provider = MOIntegralProvider(dict(zip("ovOV", spaces)), df_factors=df_factors,
+                                      max_memory=max_memory, reserved_bytes=frame_bytes)
+        requests = ("Qov", "QOV") if unrestricted else ("Qov",)
+        ov_factors = provider.request_many(*requests)
         blocks = None
-        finite_data = (factors, *ov_factors)
+        finite_data = (df_factors, *ov_factors)
     else:
-        spaces = tuple(c for ov in ovs for c in ov)
+        pairs = ((0, 0), (0, 1), (1, 1)) if unrestricted else ((0, 0),)
         requests = tuple((2*a, 2*a+1, 2*b, 2*b+1) for a, b in pairs)
         blocks = transform_eri_blocks(spaces, requests, eri=eri, eri_pair_matrix=eri_pair_matrix,
-            direct_basis=direct_basis, max_memory=max_memory,
-            reserved_bytes=frame_bytes-tree_storage_bytes(spaces))
+            direct_basis=direct_basis, max_memory=max_memory, reserved_bytes=frame_bytes)
         ov_factors = None
         finite_data = (*blocks, *jax.tree.leaves(direct_basis))
     finite = jnp.all(jnp.stack([jnp.all(jnp.isfinite(x))

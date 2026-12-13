@@ -107,8 +107,15 @@ def from_orbitals(coefficients, focks, reference_energy, space, *, eri=None,
              if any(b.counts[g] > 0 and b.counts[h] > (g == h) for b in topology.blocks)}
     diagonal_types = [(g, g, h, h) for g, h in sorted(pairs)]
     diagonal_types += [(g, h, h, g) for g, h in sorted(pairs) if g % 2 == h % 2]
+    # The restricted topology uses identical virtual and occupied columns
+    # for both spins. Keep the four spin group IDs for normal ordering.
+    spatial = (0, 1, 2, 3) if unrestricted else (0, 0, 2, 2)
+
     def request(types):
-        return types[2:]+types[:2] if unrestricted and types[0] % 2 > types[2] % 2 else types
+        if not unrestricted:
+            return tuple(spatial[g] for g in types)
+        return types[2:]+types[:2] if types[0] % 2 > types[2] % 2 else types
+
     requests = tuple(dict.fromkeys(request(t) for t in quartic+diagonal_types))
     dtype = jnp.dtype(jnp.float64) if direct_basis is not None else jnp.result_type(*cs, *fs, energy,
         *jax.tree.leaves((eri, eri_pair_matrix, df_factors)))
@@ -120,15 +127,17 @@ def from_orbitals(coefficients, focks, reference_energy, space, *, eri=None,
         +2*sum(sizes[g]*sizes[h] for g in range(4) for h in range(g, 4))+4*space.size)
     resident = reserved+array_storage_bytes(*cs, *fs, energy)+extra
     workspace_bytes(maximum, resident_bytes=resident, device=getattr(cs[0], 'device', None))
-    selected = tuple(cs[g % 2][:, jnp.asarray(indices, dtype=jnp.int32)] for g, indices in enumerate(groups))
+    panels = {g: cs[g % 2][:, jnp.asarray(groups[g], dtype=jnp.int32)] for g in dict.fromkeys(spatial)}
+    selected = tuple(panels[g] for g in spatial)
     values = transform_eri_blocks(selected, requests, eri=eri, eri_pair_matrix=eri_pair_matrix,
         df_factors=df_factors, direct_basis=direct_basis, max_memory=maximum,
         reserved_bytes=resident)
     lookup = dict(zip(requests, values))
     fs = tuple(f.astype(dtype) for f in fs)
     def block(types):
-        value = lookup[request(types)]
-        return value.transpose(2, 3, 0, 1) if request(types) != types else value
+        key = request(types)
+        value = lookup[key]
+        return value.transpose(2, 3, 0, 1) if unrestricted and key != types else value
     dummy = ((None, None), (None, None))
     kernels = _kernels(fs, dummy, topology, block_source=block)
     interactions = {}

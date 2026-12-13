@@ -99,6 +99,21 @@ parameters. The stateful SCF `.run()` and `.nuc_grad_method()` APIs
 retain their existing restrictions. See the [RI derivative
 contract](src/gradscf/integrals/_native/README.md#ri-coordinate-products).
 
+## Named MO blocks
+
+```python
+from gradscf import ao2mo
+
+mo = ao2mo.MOIntegralProvider({"o": c_occ, "v": c_vir}, df_factors=factors)
+qov, ovov = mo.request_many("Qov", "ovov")
+```
+
+Use metric-whitened AO factors for `df_factors`. A single `mo.request("Qov")`
+returns one array. Use `request_many` to reuse work in a JAX trace.
+Each provider belongs to one orbital frame. See the
+[AO2MO guide](src/gradscf/ao2mo/README.md#named-integral-requests)
+for supported representations and cache lifetimes.
+
 ## Direct restricted open-shell SCF
 
 ROHF and high-spin ROKS use a common set of real spatial orbitals. The

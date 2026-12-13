@@ -6,6 +6,7 @@ remain in `gradscf.integrals`.
 
 | Module | Responsibility |
 | --- | --- |
+| `provider` | Named requests, a shared memory budget and per-frame result reuse |
 | `blocks` | Requested dense, packed, DF or native-direct MO blocks |
 | `df` | Three-index selected DF factors with auxiliary-axis workspaces |
 | `native` | Bounded shell slabs and two-stage half transformations |
@@ -53,6 +54,43 @@ Native integrals use float64. MO-coefficient and first/second coordinate product
 remain live; unsupported primitive basis-parameter and third coordinate products
 raise explicitly.
 
+## Named integral requests
+
+Bind one real orbital frame and one AO source. The space labels are
+user-defined single characters. Four labels select a chemists' ERI block.
+A leading `Q` followed by two labels selects a three-index MO panel
+from metric-whitened dense or packed DF factors.
+
+```python
+from gradscf import ao2mo
+
+provider = ao2mo.MOIntegralProvider(
+    {"o": c_occ, "v": c_vir},
+    df_factors=factors,
+    max_memory=4096,
+)
+qov, ovov = provider.request_many("Qov", "ovov")
+qoo = provider.request("Qoo")
+provider.clear()
+```
+
+For four-index requests the other source options are `eri`,
+`eri_pair_matrix` and `direct_basis`. The existing integer-ID batch
+API remains available. Both routes share the DF tile executor. It
+unpacks each auxiliary tile once per joint group, projects each ordered
+pair once and shares matching first contractions with compatible dtypes.
+Dense factors can be nonsymmetric. Reversing a pair therefore keeps its
+own coefficient order.
+
+Use one provider for one fixed snapshot. In eager mode the provider
+retains only outputs explicitly requested by the caller. Subsequent
+requests charge these live results to the budget and reuse any applicable
+DF panels. Use `clear()` to release retained results. Construct a new
+provider after an orbital rotation or a change of source. Inside JIT or
+AD, build the provider from the live arguments and group requests in one
+`request_many` call. No traced results enter the cache. A provider never
+holds a process-wide numerical cache.
+
 ## Direct projection of auxiliary integrals
 
 For a fixed basis, `plan.project_three_center(p, aux, left)` gives the
@@ -66,9 +104,17 @@ same arguments. Apply the complete metric to the collected MO panels.
 
 The CUDA kernel visits each lower triangular pair once and accumulates
 both off-diagonal contributions. A tile of R auxiliary rows holds
-`R * nleft * nao` output elements. The transpose regenerates the
-integrals and trades time for lower temporary storage. JVPs and VJPs
-with respect to the MO coefficients compose through higher-order AD.
+`R * nleft * nao` output elements. For MO coefficient AD,
+`plan.project_three_center(p, aux, left, ad_cache_bytes=64 << 20)`
+retains the lower triangle when its FP64 size fits the limit. The
+backward pass expands short row tiles by a symmetric gather, with
+a 4 MiB target for each dense tile and a minimum of one row. The
+limit applies to the packed residual only. Other temporary arrays,
+outputs and outer AD storage need separate space. With a zero limit
+or an oversized residual, the CUDA transpose regenerates integrals.
+Value-only calls keep the fused projection. The streamed helper always
+uses recomputation to avoid retaining an entire sequence of tiles.
+Both routes support coefficient JVPs, VJPs and Hessian products.
 For geometry derivatives use `plan.geometry_factors` followed by
 `transform_df_factors`. CPU execution of the projected helper contracts
 the packed values of each tile.

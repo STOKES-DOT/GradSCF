@@ -10,6 +10,7 @@ from jaxtyping import Array
 from gradscf._memory import (DEFAULT_MAX_MEMORY_MB, array_device, array_storage_bytes,
                              validate_memory_mb, validate_reserved_bytes, workspace_bytes)
 from gradscf.integrals.molecular.eri import _metadata_arrays
+from .df import _df_pairs, _transform_df_blocks
 
 
 def transform_eri_block(
@@ -278,10 +279,6 @@ def _eri_block_size(source, coefficients, representation, max_memory, *, reserve
         return None
 
 
-def _df_pairs(requests):
-    return tuple(dict.fromkeys(pair for r in requests for pair in (r[:2], r[2:])))
-
-
 def _df_tile_size(source, pairs, available):
     """Charge a single AO slice plus every live half and ordered pair."""
     arrays = (source, *(c for pair in pairs for c in pair))
@@ -295,44 +292,6 @@ def _df_tile_size(source, pairs, available):
         # arrays without casting the full resident factor tensor.
         per_aux *= 2
     return min(source.shape[0], max(0, available // per_aux))
-
-
-def _transform_df_blocks(source, coefficients, requests, block_size):
-    """Share ordered pairs within one tile and recompute them during AD."""
-    pairs = _df_pairs(requests)
-
-    def pair_transform(block, left, right):
-        if left.shape[1] <= right.shape[1]:
-            half = jnp.einsum("Lpq,pP->LPq", block, left, precision="highest")
-            return jnp.einsum("LPq,qQ->LPQ", half, right, precision="highest")
-        half = jnp.einsum("Lpq,qQ->LpQ", block, right, precision="highest")
-        return jnp.einsum("LpQ,pP->LPQ", half, left, precision="highest")
-
-    def contribution(block, cs):
-        mo = {(i, j): pair_transform(block, cs[i], cs[j]) for i, j in pairs}
-        return tuple(jnp.einsum("Lpq,Lrs->pqrs", mo[r[:2]], mo[r[2:]], precision="highest")
-                     for r in requests)
-
-    if block_size == source.shape[0]:
-        return jax.checkpoint(contribution)(source, coefficients)
-
-    @jax.checkpoint
-    def accumulate(index, values, factors, cs):
-        block = jax.lax.dynamic_slice_in_dim(
-            factors, index * block_size, block_size, axis=0,
-        )
-        return jax.tree.map(jnp.add, values, contribution(block, cs))
-
-    nblocks, tail = divmod(source.shape[0], block_size)
-    initial = tuple(jnp.zeros(tuple(coefficients[i].shape[1] for i in r),
-                              dtype=jnp.result_type(source, *(coefficients[i] for i in r)))
-                    for r in requests)
-    g = jax.lax.fori_loop(0, nblocks, lambda i, values: accumulate(i, values, source, coefficients),
-                          initial)
-    if tail:
-        extra = jax.checkpoint(contribution)(source[nblocks * block_size:], coefficients)
-        g = jax.tree.map(jnp.add, g, extra)
-    return g
 
 
 def _mo_pair_products(left: Array, right: Array, rows: Array, cols: Array) -> Array:
