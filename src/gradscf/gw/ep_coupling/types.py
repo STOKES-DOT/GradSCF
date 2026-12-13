@@ -38,7 +38,9 @@ def _require(condition, message):
         if not bool(np.asarray(value)):
             raise ValueError(message)
     if isinstance(condition, jax.core.Tracer):
-        jax.debug.callback(check, condition, ordered=True)
+        # Valid scalar checks stay on device. Independent calls must not
+        # inherit an ordered effect token from a previous rejected model.
+        jax.lax.cond(condition, lambda: None, lambda: jax.debug.callback(check, condition))
     else:
         check(condition)
 
