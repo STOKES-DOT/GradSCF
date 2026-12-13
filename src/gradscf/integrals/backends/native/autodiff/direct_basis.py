@@ -14,14 +14,15 @@ import jax.numpy as jnp
 import numpy as np
 
 from ...._native import register_integrals
-from .common import batch_density, batch_product, register_cpu_product, register_eager_dispatch, register_target_batch
+from .common import batch_product, register_cpu_product, register_eager_dispatch, register_target_batch
 from .direct_jk import geometry_products
 
 
 @lru_cache(maxsize=32)
 def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
                 private_output_bytes, screened):
-    from ..jk import _density_transpose, _direct_operator, _zero_basis_tangent
+    from ..jk import (_density_transpose, _direct_operator, _jk_shape, _register_density_rules,
+                      _zero_basis_tangent)
 
     atoms, basis = np.asarray(atoms_key, np.int32), np.asarray(basis_key, np.int32)
     coordinates = atoms[:, 1, None]+np.arange(3)[None, :]
@@ -329,7 +330,7 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
 
     value.def_impl(apply)
     value.def_abstract_eval(lambda env, c, a, r, density, reference:
-                            jax.core.ShapedArray((nops, *density.shape), jnp.float64))
+                            jax.core.ShapedArray(_jk_shape(density, nops), jnp.float64))
     mlir.register_lowering(value, mlir.lower_fun(apply, multiple_results=False))
 
     def value_jvp(primals, tangents):
@@ -350,19 +351,5 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
             terms.append(value.bind(env, c, a, r, dd, reference))
         return primal, sum(terms) if terms else ad.Zero.from_primal_value(primal)
 
-    def value_transpose(cotangent, env, c, a, r, density, reference):
-        if any(ad.is_undefined_primal(x) for x in (env, c, a, r, reference)):
-            raise NotImplementedError("Direct J/K density transpose requires its primal basis and coordinates")
-        result = None
-        if ad.is_undefined_primal(density):
-            # Retain independent physical operands in the density adjoint.
-            # Transposing the raw packed-ENV operator here loses coordinate
-            # and basis response under an outer differentiation.
-            result = (ad.Zero(density.aval) if isinstance(cotangent, ad.Zero) else
-                      _density_transpose(lambda d: value.bind(env, c, a, r, d, reference), cotangent))
-        return None, None, None, None, result, None
-
-    ad.primitive_jvps[value] = value_jvp
-    ad.primitive_transposes[value] = value_transpose
-    batching.primitive_batchers[value] = partial(batch_density, value, 4)
+    _register_density_rules(value, 4, nops, value_jvp)
     return value.bind

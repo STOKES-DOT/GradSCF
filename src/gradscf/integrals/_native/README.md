@@ -122,7 +122,14 @@ product centers, exponent sums, weights and Hermite coefficients of its
 primitive pairs across quartets. Geometry products also store the required
 derivatives for the current direction. XLA owns the temporary table, capped
 at 256 MiB per call. Larger tables use the same recurrence on demand on
-the GPU. Rebuild older CUDA extensions for the v3 J/K interface.
+the GPU. Rebuild older CUDA extensions for the v4 J/K interface.
+
+For a joint density pullback the private primitive accepts two blocks
+of weights, one for J and one for K. The CUDA kernel accumulates
+`J(A) + K(B)` into one output per density in a single traversal of the
+joint primal mask. Only Coulomb contributions exploit matrix symmetry.
+Exchange supports nonsymmetric densities and weights. Outer derivatives
+reuse the ordinary J/K response rules with explicit physical operands.
 
 A positive `screening_threshold` retains a shell quartet when the product
 of its Schwarz bounds reaches the threshold. With `screen_density`, the

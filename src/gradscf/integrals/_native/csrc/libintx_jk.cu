@@ -14,7 +14,7 @@ struct Work {
   int capacity;
   double cutoff;
   int n, nenv, nb, targets, max_l, nshell;
-  bool j, k;
+  bool j, k, density_pull;
 
   __device__ const double* bound(int a, int b) const {
     return bounds + 2*(size_t(a)*nshell+b);
@@ -65,36 +65,45 @@ __global__ void prepare_pairs(Work w, int pairs) {
     products[i*b.count+j].build(a,b,i,j,w.env,w.tangent);
 }
 
-// Enumerate *distinct* ordered images. In particular neither D nor the
-// cotangents need be symmetric. Coincident AO labels remove permutations.
+// Each pair can flip, and the two pairs can swap. Correct the multiplicity
+// of coincident labels once, outside the batch loop. Only J is symmetric.
 template<bool transpose>
 __device__ double contract(Work w, int target, Indices bra, Indices ket, double dv) {
   const size_t n=w.n, nn=n*n;
+  const size_t a=bra.hi, b=bra.lo, c=ket.hi, d=ket.lo;
+  const double scale=(a==b ? .5:1.)*(c==d ? .5:1.)*(a==c && b==d ? .5:1.);
+  const size_t span=w.nb*nn;
+  const size_t exchange=w.j && !w.density_pull ? span : 0;
   double weight=0.;
-  const bool same=bra.hi==ket.hi && bra.lo==ket.lo;
-  for (int swap=0; swap<(same ? 1:2); ++swap) {
-    const Indices first=swap ? ket:bra, second=swap ? bra:ket;
-    for (int f=0; f<(first.hi==first.lo ? 1:2); ++f) {
-      const int p=f ? first.lo:first.hi, q=f ? first.hi:first.lo;
-      for (int s=0; s<(second.hi==second.lo ? 1:2); ++s) {
-        const int r=s ? second.lo:second.hi, t=s ? second.hi:second.lo;
-        for (int batch=0; batch<w.nb; ++batch) {
-          const double* dm=w.density+batch*nn;
-          const size_t j=batch*nn+p*n+q;
-          const size_t k=(size_t(w.j)*w.nb+batch)*nn+p*n+r;
-          if constexpr (transpose) {
-            const double* adj=w.cotangent+size_t(target)*(w.j+w.k)*w.nb*nn;
-            if (w.j) weight+=adj[j]*dm[r*n+t];
-            if (w.k) weight+=adj[k]*dm[q*n+t];
-          } else {
-            if (w.j) atomicAdd(w.output+j,dv*dm[r*n+t]);
-            if (w.k) atomicAdd(w.output+k,dv*dm[q*n+t]);
-          }
-        }
-      }
+  for (int batch=0; batch<w.nb; ++batch) {
+    const double* dm=w.density+batch*nn;
+    auto accumulate=[&](size_t index, double value) {
+      index+=batch*nn;
+      if constexpr (transpose)
+        weight+=w.cotangent[size_t(target)*(w.j+w.k)*span+index]*value;
+      else
+        atomicAdd(w.output+index,(dv*scale)*value);
+    };
+    if (w.j) {
+      const double ab=dm[a*n+b]+dm[b*n+a], cd=dm[c*n+d]+dm[d*n+c];
+      accumulate(a*n+b,cd);
+      accumulate(b*n+a,cd);
+      accumulate(c*n+d,ab);
+      accumulate(d*n+c,ab);
+    }
+    if (w.k) {
+      const double* kdm=dm+(w.density_pull ? span:0);
+      accumulate(exchange+a*n+c,kdm[b*n+d]);
+      accumulate(exchange+a*n+d,kdm[b*n+c]);
+      accumulate(exchange+b*n+c,kdm[a*n+d]);
+      accumulate(exchange+b*n+d,kdm[a*n+c]);
+      accumulate(exchange+c*n+a,kdm[d*n+b]);
+      accumulate(exchange+d*n+a,kdm[c*n+b]);
+      accumulate(exchange+c*n+b,kdm[d*n+a]);
+      accumulate(exchange+d*n+b,kdm[c*n+a]);
     }
   }
-  return weight;
+  return scale*weight;
 }
 
 // Every lane in a warp uses the same first pair, including padded lanes.
@@ -212,16 +221,19 @@ cudaError_t LaunchSchwarz(cudaStream_t stream, const int32_t* ao, const double* 
 
 cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pairs,
     const double* env, const double* density, const double* bounds, int nshell,
-    double cutoff, const double* tangent, const double* vector, bool transpose,
+    double cutoff, const double* tangent, const double* vector, JKMode mode,
     int nao, int nenv, int nb, int ntarget, int max_l, bool with_j, bool with_k,
     double* output, double* cache, size_t bytes) {
   const int64_t count=int64_t(nao)*(int64_t(nao)+1)/2;
   if (count>std::numeric_limits<int>::max()) return cudaErrorInvalidValue;
-  const size_t size=transpose ? size_t(ntarget)*nenv : size_t(nao)*nao*nb*(with_j+with_k);
+  const bool transpose=mode==JKMode::GeometryPull;
+  const bool density_pull=mode==JKMode::DensityPull;
+  const size_t size=transpose ? size_t(ntarget)*nenv :
+                    size_t(nao)*nao*nb*(density_pull ? 1:with_j+with_k);
   const auto status=cudaMemsetAsync(output,0,size*sizeof(double),stream);
   if (status!=cudaSuccess) return status;
   const Work w{ao,pairs,env,density,transpose ? vector:nullptr,transpose ? nullptr:vector,
-               tangent,bounds,output,cache,0,cutoff,nao,nenv,nb,ntarget,max_l,nshell,with_j,with_k};
+               tangent,bounds,output,cache,0,cutoff,nao,nenv,nb,ntarget,max_l,nshell,with_j,with_k,density_pull};
   if (max_l<=2) dispatch<2>(stream,w,int(count),bytes);
   else dispatch<kMaxL>(stream,w,int(count),bytes);
   return cudaGetLastError();

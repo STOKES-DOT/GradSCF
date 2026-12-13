@@ -11,7 +11,7 @@ from gradscf.integrals._native import register_integrals
 from gradscf.integrals.backends.native.autodiff import libintx_jk
 
 
-_TARGET = "gradscf_libintx_jk_cuda_v3"
+_TARGET = "gradscf_libintx_jk_cuda_v4"
 _SCHWARZ = "gradscf_libintx_schwarz_cuda_v1"
 
 
@@ -27,9 +27,9 @@ def devices():
     if not gpus or "rocm" in gpus[0].client.platform_version.lower():
         pytest.skip("No CUDA device visible to JAX")
     handle = register_integrals()
-    if not hasattr(handle, "GradSCFLibintXJKCUDAV3"):
+    if not hasattr(handle, "GradSCFLibintXJKCUDAV4"):
         if hasattr(handle, "GradSCFLibintXSchwarzCUDA") or hasattr(handle, "GradSCFLibintXJKGeometryCUDA"):
-            pytest.fail("Rebuild the CUDA extension for the v3 J/K interface")
+            pytest.fail("Rebuild the CUDA extension for the v4 J/K interface")
         pytest.skip("Native library was built without LibintX geometry")
     assert jax.config.x64_enabled
     return jax.devices("cpu")[0], gpus[0]
@@ -188,6 +188,38 @@ def test_complex_reference_is_independent_of_live_density(devices, with_j, with_
             np.testing.assert_allclose(got, want, atol=3e-9, rtol=3e-9)
         for zero in jax.tree.leaves(execute(d, jnp.zeros_like(s))):
             np.testing.assert_array_equal(zero, 0.)
+
+
+@pytest.mark.parametrize("cart", [True, False])
+def test_joint_density_pullback_batches_independent_weights(devices, cart):
+    cpu, gpu = devices
+    with jax.default_device(cpu):
+        plan, (p, d, _, weights, screen) = _inputs(cart, screened=True)
+        cutoff = .2 if cart else .05
+
+        def action(params, dm, ref):
+            return jnp.stack(plan.get_jk(params, dm, screening_threshold=cutoff,
+                                         screen_density=ref, workers=2))
+
+        # J and K are individually self-adjoint for the same fixed joint mask.
+        expected = np.stack([action(p, j, screen)[0] + action(p, k, screen)[1]
+                             for j, k in weights])
+
+    def pull(params, dm, ref, w):
+        _, backward = jax.vjp(lambda x: action(params, x, ref), dm)
+        return jax.vmap(backward)(w)[0]
+
+    with jax.default_device(gpu):
+        inputs = jax.device_put((p, d, screen, weights), gpu)
+        program = jax.jit(pull).lower(*inputs)
+        calls = [line for line in program.as_text().splitlines() if _TARGET in line]
+        assert len(calls) == 1 and "transpose = 2" in calls[0]
+        # Three targets, two nonsymmetric densities, one combined output each.
+        n = sum((l+1)*(l+2)//2 * c for l, c in zip(
+            plan.topology.angular_momenta, plan.topology.contraction_counts))
+        assert f"-> (tensor<6x{n}x{n}xf64>" in calls[0]
+        actual = program.compile()(*inputs)
+        np.testing.assert_allclose(actual, expected, atol=3e-9, rtol=3e-9)
 
 
 def test_zero_screen_cannot_hide_invalid_exponents(devices):

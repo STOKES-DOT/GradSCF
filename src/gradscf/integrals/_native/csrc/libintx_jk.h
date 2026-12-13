@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <cuda_runtime_api.h>
 
 namespace gradscf::libintx_ffi {
@@ -11,11 +12,15 @@ cudaError_t LaunchSchwarz(cudaStream_t stream, const int32_t* ao, const double* 
     const double* reference, int nao, int nenv, int nshell, int nphys, int width,
     int nref, int max_l, double* bounds);
 
+// Density pullbacks use the same physical mask as the joint J/K primal.
+// The input contains nb J weights followed by nb K weights.
+enum class JKMode : int32_t { Forward, GeometryPull, DensityPull };
+
 // No vector requests values. A direction or stack of cotangents selects a
 // JVP or VJP. An additional fixed tangent selects a second derivative.
 cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pairs,
     const double* env, const double* density, const double* bounds, int nshell,
-    double cutoff, const double* tangent, const double* vector, bool transpose,
+    double cutoff, const double* tangent, const double* vector, JKMode mode,
     int nao, int nenv, int nb, int ntarget, int max_l, bool with_j, bool with_k,
     double* output, double* cache, size_t bytes);
 

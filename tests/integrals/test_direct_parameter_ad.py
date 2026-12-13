@@ -75,3 +75,36 @@ def test_direct_first_parameter_products_match_small_eri_oracle(problem, field, 
     for got, want in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
         assert np.isfinite(np.asarray(got)).all()
         np.testing.assert_allclose(got, want, atol=3e-10, rtol=3e-9)
+
+
+@pytest.mark.parametrize("field", ["centers", "coefficients", "log_exponents"])
+def test_joint_density_pullback_outer_response(problem, field):
+    plan, parameters, d = problem
+    x, u = point_and_direction(parameters, field)
+    weights = jnp.stack((jnp.sin(d), .3*jnp.cos(d)))
+
+    def direct(value, w):
+        p = changed(parameters, field, value)
+        _, pull = jax.vjp(lambda dm: jnp.stack(plan.get_jk(p, dm, workers=2)), d)
+        return pull(w)[0]
+
+    def reference(value, w):
+        eri = plan.evaluate("eri", changed(cpu_parameters, field, value))
+        return (jnp.einsum("pqrs,bpq->brs", eri, w[0])
+                + jnp.einsum("prqs,bpq->brs", eri, w[1]))
+
+    def derivatives(fn, inputs):
+        return jax.jit(lambda a, v, w, probe: (
+            jax.jvp(lambda t: fn(t, w), (a,), (v,)),
+            jax.grad(lambda b: jnp.sum(probe * fn(a, b)))(w),
+        ))(*inputs)
+
+    inputs = (x, u, weights, d)
+    cpu = jax.devices("cpu")[0]
+    with jax.default_device(cpu):
+        cpu_parameters = jax.device_put(parameters, cpu)
+        expected = derivatives(reference, jax.device_put(inputs, cpu))
+    actual = derivatives(direct, inputs)
+    for got, want in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        assert got.devices() == d.devices()
+        np.testing.assert_allclose(got, want, atol=3e-9, rtol=3e-9)

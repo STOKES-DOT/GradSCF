@@ -368,6 +368,8 @@ def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k
     nops = int(with_j) + int(with_k)
 
     def apply(env, density, *reference):
+        if density.ndim == 4:
+            return _density_transpose(lambda d: apply(env, d, *reference), density)
         handle = register_integrals()
         if screened and not hasattr(handle, "GradSCFDirectJKScreened"):
             raise RuntimeError("Density-screened direct J/K requires rebuilding with "
@@ -393,7 +395,7 @@ def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k
 
     from .autodiff.libintx_jk import cuda_jk_rule
     cuda_rule = cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k)
-    register_cpu_product(primitive, apply, lambda env, d, *s: (nops, *d.shape),
+    register_cpu_product(primitive, apply, lambda env, d, *s: _jk_shape(d, nops),
                          cuda_rule=partial(cuda_rule, False))
 
     def jvp(primals, tangents):
@@ -410,20 +412,7 @@ def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k
             tangent = (jnp.zeros_like(value) if isinstance(tangent, ad.Zero) else tangent) + basis_zero
         return value, tangent
 
-    def transpose(cot, env, d, *reference):
-        if ad.is_undefined_primal(env) or any(ad.is_undefined_primal(s) for s in reference):
-            raise NotImplementedError(
-                "Direct J/K basis/geometry VJP is not implemented."
-            )
-        if not ad.is_undefined_primal(d):
-            return (None, None, *([None] * len(reference)))
-        result = (ad.Zero(d.aval) if isinstance(cot, ad.Zero) else
-                  _density_transpose(lambda d: primitive.bind(env, d, *reference), cot))
-        return (None, result, *([None] * len(reference)))
-
-    ad.primitive_jvps[primitive] = jvp
-    ad.primitive_transposes[primitive] = transpose
-    batching.primitive_batchers[primitive] = partial(batch_density, primitive, 1)
+    _register_density_rules(primitive, 1, nops, jvp)
     return primitive
 
 
@@ -447,7 +436,7 @@ def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, 
 
     value.def_impl(apply)
     value.def_abstract_eval(lambda env, coordinates, density, *s:
-        jax.core.ShapedArray((int(with_j)+int(with_k), *density.shape), jnp.float64))
+        jax.core.ShapedArray(_jk_shape(density, int(with_j)+int(with_k)), jnp.float64))
     mlir.register_lowering(value, mlir.lower_fun(apply, multiple_results=False))
 
     def value_jvp(primals, tangents):
@@ -471,30 +460,67 @@ def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, 
             terms.append(geometry[1].bind(pack(env, coordinates), density, screen, direction))
         return primal, sum(terms) if terms else ad.Zero.from_primal_value(primal)
 
-    def transpose(cotangent, env, coordinates, density, *reference):
-        if (ad.is_undefined_primal(env) or ad.is_undefined_primal(coordinates)
-                or any(ad.is_undefined_primal(s) for s in reference)):
-            raise NotImplementedError("A direct J/K density transpose requires its primal basis and coordinates")
-        if not ad.is_undefined_primal(density):
-            return (None, None, None, *([None] * len(reference)))
-        # Keep coordinates and the primal reference explicit in the transpose.
-        result = (ad.Zero(density.aval) if isinstance(cotangent, ad.Zero) else
-                  _density_transpose(lambda d: value.bind(env, coordinates, d, *reference), cotangent))
-        return (None, None, result, *([None] * len(reference)))
-
-    ad.primitive_jvps[value] = value_jvp
-    ad.primitive_transposes[value] = transpose
-    batching.primitive_batchers[value] = partial(batch_density, value, 2)
+    _register_density_rules(value, 2, int(with_j)+int(with_k), value_jvp)
     return value.bind
+
+
+def _jk_shape(density, nops):
+    # Only the internal joint adjoint has a leading J/K axis.
+    return density.shape[1:] if density.ndim == 4 else (nops, *density.shape)
+
+
+def _register_density_rules(primitive, index, nops, forward_jvp):
+    """Transpose J/K with every physical operand and screen reference intact.
+
+    The ordinary map D -> (J(D), K(D)) and its adjoint (A,B) -> J(A)+K(B)
+    use the same primitive. A second transpose returns the ordinary map.
+    """
+    def transpose(cot, *args):
+        if any(ad.is_undefined_primal(x) for i, x in enumerate(args) if i != index):
+            raise NotImplementedError("Direct J/K density transpose requires its physical inputs")
+        result = [None] * len(args)
+        d = args[index]
+        if ad.is_undefined_primal(d):
+            if isinstance(cot, ad.Zero):
+                result[index] = ad.Zero(d.aval)
+            else:
+                payload = cot if nops == 2 else cot[0]
+                value = primitive.bind(*args[:index], payload, *args[index+1:])
+                result[index] = value if nops == 2 else value[0]
+        return tuple(result)
+
+    def jvp(primals, tangents):
+        d = primals[index]
+        if d.ndim == 3:
+            return forward_jvp(primals, tangents)
+        # Reuse the existing physical JVP for mixed derivatives. Preserve
+        # symbolic zeros so inactive geometry/basis work stays inactive.
+        def flatten(args):
+            x = args[index]
+            flat = (ad.Zero(jax.core.ShapedArray((2*d.shape[1], *d.shape[2:]), d.dtype))
+                    if isinstance(x, ad.Zero) else x.reshape(-1, *x.shape[-2:]))
+            return (*args[:index], flat, *args[index+1:])
+
+        primal, tangent = forward_jvp(flatten(primals), flatten(tangents))
+        value = _sum_density_blocks(primal)
+        return value, (ad.Zero.from_primal_value(value) if isinstance(tangent, ad.Zero)
+                       else _sum_density_blocks(tangent))
+
+    ad.primitive_jvps[primitive] = jvp
+    ad.primitive_transposes[primitive] = transpose
+    batching.primitive_batchers[primitive] = partial(batch_density, primitive, index)
+
+
+def _sum_density_blocks(value):
+    count = value.shape[1] // 2
+    return value[0, :count] + value[1, count:]
 
 
 def _density_transpose(apply, cotangent):
     """J and K are self-adjoint linear maps on nonsymmetric AO densities."""
     if cotangent.shape[0] == 1:
         return apply(cotangent[0])[0]
-    count = cotangent.shape[1]
-    value = apply(jnp.concatenate((cotangent[0], cotangent[1]), axis=0))
-    return value[0, :count] + value[1, count:]
+    return _sum_density_blocks(apply(cotangent.reshape(-1, *cotangent.shape[-2:])))
 
 
 def _validate_selection(with_j, with_k):

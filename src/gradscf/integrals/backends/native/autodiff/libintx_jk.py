@@ -98,8 +98,8 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
         if max_l > 4 or ncart > 65535 or not density.size:
             return host()
         handle = register_integrals()
-        if not hasattr(handle, "GradSCFLibintXJKCUDAV3"):
-            if hasattr(handle, "GradSCFLibintXJKCUDA") or hasattr(handle, "GradSCFLibintXJKGeometryCUDA"):
+        if not hasattr(handle, "GradSCFLibintXJKCUDAV4"):
+            if hasattr(handle, "GradSCFLibintXSchwarzCUDA") or hasattr(handle, "GradSCFLibintXJKGeometryCUDA"):
                 raise RuntimeError("Rebuild the LibintX CUDA extension for the direct J/K ABI.")
             return host()
         ao, (pairs, groups, ends), transform, offsets, projection, exponents = _schedule(
@@ -136,19 +136,24 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
             # Screen in the physical basis before Cartesian embedding.
             t = None if transform is None else jnp.asarray(transform)
             dm = density if t is None else t @ density @ t.T
-            if transpose:
+            density_pull = density.ndim == 4
+            if density_pull:
+                shape = dm.shape[1:]
+                dm = dm.reshape(-1, *dm.shape[-2:])
+                payload = empty
+            elif transpose:
                 weights = vector if vector.ndim == 5 else vector[None]
                 payload = weights if t is None else t @ weights @ t.T
                 shape = (weights.shape[0], env.size)
             else:
                 payload = vector
                 shape = (nops, *dm.shape)
-            op = jax.ffi.ffi_call("gradscf_libintx_jk_cuda_v3",
+            op = jax.ffi.ffi_call("gradscf_libintx_jk_cuda_v4",
                 (jax.ShapeDtypeStruct(shape, env.dtype), jax.ShapeDtypeStruct((words,), env.dtype)),
                 vmap_method="sequential")
             output, _ = op(meta, schedule, env, dm, bounds, tangent, payload,
                            with_j=np.int32(with_j), with_k=np.int32(with_k),
-                           transpose=np.int32(transpose), max_l=np.int32(max_l),
+                           transpose=np.int32(2 if density_pull else transpose), max_l=np.int32(max_l),
                            cutoff=np.float64(cutoff))
             if transpose:
                 return output if vector.ndim == 5 else output[0]

@@ -74,6 +74,11 @@ def batch_density(primitive, index, args, axes):
     density = jnp.moveaxis(args[index], axes[index], 0)
     if not density.shape[0]:
         return batch_product(primitive, args, axes)
+    if density.ndim == 5:
+        # Keep all J weights before all K weights across mapped targets.
+        flat = density.swapaxes(0, 1).reshape(2, -1, *density.shape[-2:])
+        out = primitive.bind(*args[:index], flat, *args[index+1:])
+        return out.reshape(density.shape[0], *density.shape[2:]), 0
     flat = density.reshape(-1, *density.shape[-2:])
     out = primitive.bind(*args[:index], flat, *args[index+1:])
     return out.reshape(out.shape[0], *density.shape), 1
