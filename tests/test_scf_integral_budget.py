@@ -129,7 +129,7 @@ def test_pair_factorization_accounts_for_full_rank_output(monkeypatch):
     basis = SimpleNamespace(nao=100)
     context = SimpleNamespace(basis=basis, coords=np.zeros((1, 3)),
         grid_weights=np.ones(1), grid_ao=None, grid_ao_bundle=None,
-        geometry_is_traced=False)
+        ao_transform=None, geometry_is_traced=False)
     monkeypatch.setattr(assembly, "_prepare_basis_grid_context", lambda **kwargs: context)
     monkeypatch.setattr(grid, "_grid_resident_bytes", lambda *args, **kwargs: 0)
     monkeypatch.setattr(grid, "_grid_device", lambda *args: None)

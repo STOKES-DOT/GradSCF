@@ -459,18 +459,20 @@ class GKS(_BaseKS):
         cfg = self._config()
         _validate_mode(cfg)
         self._configure_jax_cache()
-        supplied = dm0 if dm0 is not None else (None if isinstance(self.init_guess, str) else self.init_guess)
-        inputs = build_uks_integral_inputs(
-            atom=self._spec(), basis=self.mol.basis, config=cfg,
-            xc_spec=self.xc, unit=self.mol.unit, charge=self.mol.charge, spin=self.mol.spin,
-            cart=self.mol.cart, grids_level=self.grids_level, max_l=self.max_l,
-            integral_backend=self.integral_backend, grid_ao_backend=self.grid_ao_backend,
-            libcint_geometry_grad_policy=self.geometry_grad_policy,
-            init_guess=self.init_guess if supplied is None else "hcore", chkfile=self.chkfile,
-            init_guess_sap_basis=self.sap_basis,
-            init_guess_chkfile_project=self.init_guess_chkfile_project, verbose=self.mol.verbose,
-            scf_history_matrices=48,
-        )
+        self._reset_scf_result()
+        with self._preparation_inputs(self._spec()) as (spec, mol, init_guess):
+            supplied = dm0 if dm0 is not None else (None if isinstance(init_guess, str) else init_guess)
+            inputs = build_uks_integral_inputs(
+                atom=spec, basis=mol.basis, config=cfg,
+                xc_spec=self.xc, unit=mol.unit, charge=mol.charge, spin=mol.spin,
+                cart=mol.cart, grids_level=self.grids_level, max_l=self.max_l,
+                integral_backend=self.integral_backend, grid_ao_backend=self.grid_ao_backend,
+                libcint_geometry_grad_policy=self.geometry_grad_policy,
+                init_guess=init_guess if supplied is None else "hcore", chkfile=self.chkfile,
+                init_guess_sap_basis=self.sap_basis,
+                init_guess_chkfile_project=self.init_guess_chkfile_project, verbose=mol.verbose,
+                scf_history_matrices=48,
+            )
         if supplied is None and inputs.init_density_alpha is not None:
             a, b = inputs.init_density_alpha, inputs.init_density_beta
             zero = jnp.zeros_like(a)
@@ -480,9 +482,8 @@ class GKS(_BaseKS):
                       ao_deriv1=inputs.ao_deriv1, grid_weights=inputs.grid_weights, init_density=supplied,
                       df_factors=inputs.df_factors, direct_basis=inputs.direct_basis,
                       grid_ao=inputs.grid_ao, eri_lr=inputs.eri_lr, dispersion_energy=inputs.dispersion_energy)
-        if self.execution_device != "auto":
-            from ..tools.device import resolve_execution_device
-            device = resolve_execution_device(self.execution_device)
+        device = self._response_device()
+        if device is not None:
             kwargs = jax.tree_util.tree_map(lambda a: jax.device_put(a, device), kwargs)
         result = run_gks_from_integrals(**kwargs, nelectron=self.mol.nelectron, config=cfg)
         self._scf_inputs = inputs

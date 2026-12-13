@@ -69,6 +69,15 @@ usual array response rules. BSE export requires selecting the dense or
 packed independent RI representation so the full AO/MO factors are
 available.
 
+With the [CUDA RI kernels](../integrals/_native/README.md#cuda-auxiliary-ri)
+and sufficient workspace, the independent fit builds its metric and
+three-center values on the orbital device. The streamed path projects
+each AO block there and sends only the selected MO panels to the host
+for whitening. The host also handles the metric rank decision. Dense
+and packed fits whiten on device. If the GPU cannot hold the preparation
+workspace, the planner checks the CPU budget and the size of the final
+device arrays before proceeding.
+
 ## Fixed-grid imaginary-time screening prototype
 
 Restricted G0W0, evGW and evGW0 accept an optional `iw_time_grid` in

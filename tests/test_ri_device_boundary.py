@@ -1,4 +1,4 @@
-"""Auxiliary RI is prepared on CPU before a resident GPU response reference.
+"""Auxiliary RI and SCF share a device and return a resident GPU reference.
 
 Opt in with GRADSCF_TEST_GPU=1 and JAX_PLATFORMS=cuda,cpu. All comparisons
 use float64, fixed geometry, untruncated auxiliary factors, and atomic units.
@@ -21,35 +21,38 @@ def devices():
 
 @pytest.mark.parametrize('unrestricted', [False, True])
 @pytest.mark.parametrize('preference', ['gpu', 'auto'])
-def test_public_auxiliary_ri_prepares_cpu_and_reuses_gpu_reference(
+def test_public_auxiliary_ri_prepares_once_and_reuses_gpu_reference(
         monkeypatch, devices, unrestricted, preference):
     from gradscf import gto, scf
     from gradscf.integrals.backends.native import density_fitting
     from gradscf.scf import builders, facade
 
     cpu, gpu = devices
+    preparation = gpu if density_fitting.cuda_ri_available() else cpu
     calls = {'ri': [], 'scf': 0, 'reference': 0, 'transfer': 0}
     original_ri = density_fitting.evaluate
     def ri(*args, **kwargs):
-        assert jax.config.jax_default_device == cpu, 'Native RI preparation must select CPU'
-        assert args[2].devices() == {cpu}, 'Packed RI input must reside on CPU'
+        assert jax.config.jax_default_device == preparation
+        assert args[2].devices() == {preparation}
         calls['ri'].append(kwargs['layout'])
-        return original_ri(*args, **kwargs)
+        value = original_ri(*args, **kwargs)
+        assert value.devices() == {preparation}
+        return value
     monkeypatch.setattr(density_fitting, 'evaluate', ri)
     runner_name = 'run_uks_from_integrals' if unrestricted else 'run_rks_from_integrals'
     runner_owner = builders if unrestricted else facade
     original_run = getattr(runner_owner, runner_name)
     def run(**kwargs):
         calls['scf'] += 1
-        assert jax.config.jax_default_device == cpu
-        assert kwargs['df_factors'].devices() == {cpu}
+        assert jax.config.jax_default_device == preparation
+        assert kwargs['df_factors'].devices() == {preparation}
         return original_run(**kwargs)
     monkeypatch.setattr(runner_owner, runner_name, run)
     reference_name = 'build_unrestricted_reference_from_facade' if unrestricted else 'build_restricted_reference_from_facade'
     original_reference = getattr(facade, reference_name)
     def build_reference(*args, **kwargs):
         calls['reference'] += 1
-        assert jax.config.jax_default_device == cpu, 'Reference completion must select CPU'
+        assert jax.config.jax_default_device == preparation
         return original_reference(*args, **kwargs)
     monkeypatch.setattr(facade, reference_name, build_reference)
     from gradscf.tools import device
@@ -118,9 +121,7 @@ def test_auxiliary_ri_cpu_products_survive_gpu_array_transfer(devices):
                 (parameters.centers,), (jnp.ones_like(parameters.centers),))
     with jax.default_device(gpu):
         def moved_factors(x):
-            # This is an eager CPU preparation followed by an explicit array
-            # transfer, matching the production boundary rather than tracing
-            # the CPU-only compact FFI into a CUDA executable.
+            # Preserve the explicit CPU preparation option on CUDA builds.
             with jax.default_device(cpu):
                 prepared = factors(x)
             return jax.device_put(prepared, gpu)
@@ -136,3 +137,46 @@ def test_auxiliary_ri_cpu_products_survive_gpu_array_transfer(devices):
             moved = jax.device_put(value, gpu)
             assert moved.devices() == {gpu}
             np.testing.assert_allclose(moved, value, atol=0., rtol=0.)
+
+
+@pytest.mark.parametrize("method,only_dfj", [
+    ("RHF", True), ("UHF", True), ("GHF", False), ("GKS", True),
+])
+def test_ri_device_whitening_and_direct_exchange(devices, monkeypatch, method, only_dfj):
+    from gradscf import gto, scf
+    from gradscf.integrals.backends.native.density_fitting import cuda_ri_available
+    from gradscf.integrals.molecular.density_fitting import AuxiliaryMetricFactor
+
+    cpu, gpu = devices
+    if not cuda_ri_available() or "rocm" in gpu.client.platform_version.lower():
+        pytest.skip("Requires the CUDA RI extension")
+    options = {}
+    if method == "GKS":
+        pytest.importorskip("jax_xc")
+        options.update(xc="b3lyp", grids_level=0)
+
+    def run(device):
+        with jax.default_device(device):
+            mol = gto.M(atom="H 0 0 0; H 0 0 1.4", unit="Bohr", basis="sto-3g",
+                        spin=2 if method == "UHF" else 0)
+            mf = getattr(scf, method)(mol, execution_device=device.platform, **options)
+            return mf.density_fit("weigend", only_dfj=only_dfj).run()
+
+    expected = run(cpu)
+    calls = []
+    original = AuxiliaryMetricFactor.whiten_differentiable
+
+    def whiten(metric, three):
+        calls.append(three.devices())
+        result = original(metric, three)
+        assert result.devices() == {gpu}
+        return result
+
+    monkeypatch.setattr(AuxiliaryMetricFactor, "whiten_differentiable", whiten)
+    actual = run(gpu)
+    assert calls == [{gpu}]
+    assert expected.converged and actual.converged
+    assert actual.mo_coeff.devices() == actual._scf_inputs.df_factors.devices() == {gpu}
+    assert (actual._scf_inputs.direct_basis is not None) == only_dfj
+    np.testing.assert_allclose(actual.e_tot, expected.e_tot, atol=1e-9, rtol=0.)
+    np.testing.assert_allclose(actual.make_rdm1(), expected.make_rdm1(), atol=2e-7, rtol=0.)

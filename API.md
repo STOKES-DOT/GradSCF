@@ -73,6 +73,22 @@ Its defaults match the existing `dft.RKS(mol, xc="hf")` object (including
 RKS HF configuration remains valid; examples use `scf.RHF` to identify the
 physical reference explicitly. Use RKS for configurable XC.
 
+## Explicit molecular density fitting
+
+```python
+from gradscf import scf
+
+mf = scf.RHF(mol, execution_device="gpu").density_fit("def2-universal-jkfit").run()
+```
+
+With the [optional CUDA build](src/gradscf/integrals/_native/README.md#cuda-auxiliary-ri),
+explicit auxiliary fits in RHF/RKS, UHF/UKS and GHF/GKS can generate
+two- and three-center Coulomb integrals on the GPU. Use
+`.density_fit("def2-universal-jkfit", only_dfj=True)` for fitted J and
+direct exact exchange. The metric rank decision and factorization stay
+on the CPU. This fixed-geometry preparation does not add RI nuclear
+gradients. Set `execution_device="cpu"` to run on the CPU.
+
 ## Direct restricted open-shell SCF
 
 ROHF and high-spin ROKS use a common set of real spatial orbitals. The

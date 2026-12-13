@@ -350,23 +350,23 @@ class _BaseKS:
 
     @contextmanager
     def _preparation_inputs(self, spec):
-        """Prepare explicit auxiliary RI and its eager SCF/reference on CPU.
-
-        Libcint 2c/3c values have a CPU FFI. Copy committed input arrays as
-        well as selecting the creation device; a default-device context alone
-        does not move existing CUDA arrays. The user inputs remain current and
-        unmodified. This eager boundary leaves native basis JVP/VJP rules intact.
-        """
+        """Place explicit RI and the eager solve together, preserving user arrays."""
         if getattr(self, 'jk_backend', None) != 'df' or getattr(self, 'auxbasis', None) is None:
             yield spec, self.mol, self.init_guess
             return
-        cpu = jax.devices('cpu')[0]
+        from ..integrals.molecular.density_fitting import _ri_device
+
+        # Complete a solved reference next to its existing inputs, even if
+        # the caller subsequently changed the response destination.
+        factors = getattr(self._scf_inputs, 'df_factors', None)
+        device = getattr(factors, 'device', None) or _ri_device(self._response_device())
+
         def put(values):
-            return jax.tree_util.tree_map(lambda value: jax.device_put(value, cpu)
+            return jax.tree_util.tree_map(lambda value: jax.device_put(value, device)
                 if isinstance(value, (jax.Array, jax.core.Tracer)) else value, values)
         spec = replace(spec, coords_bohr=put(spec.coords_bohr), charges=put(spec.charges))
         mol = replace(self.mol, basis=put(self.mol.basis))
-        with jax.default_device(cpu):
+        with jax.default_device(device):
             yield spec, mol, put(self.init_guess)
 
     def _response_device(self):
@@ -374,8 +374,7 @@ class _BaseKS:
 
         if (self.execution_device == 'auto' and getattr(self, 'jk_backend', None) == 'df'
                 and getattr(self, 'auxbasis', None) is not None):
-            # Resolve outside CPU preparation, so auto follows the caller's
-            # active device when the prepared arrays enter response work.
+            # Resolve outside preparation so auto follows the caller.
             return jax.config.jax_default_device or jax.devices()[0]
         return resolve_execution_device(self.execution_device)
 
@@ -535,7 +534,7 @@ class RKS(_BaseKS):
 
     def density_fit(self: _MolecularKS, auxbasis: str | None = None, *,
                     only_dfj: bool = False) -> _MolecularKS:
-        """Use fixed-geometry auxiliary RI with CPU preparation and device response arrays."""
+        """Use fixed-geometry auxiliary RI with CUDA preparation when available."""
         self.jk_backend = "df"
         self.auxbasis = auxbasis or 'def2-universal-jkfit'
         self.only_dfj = bool(only_dfj)

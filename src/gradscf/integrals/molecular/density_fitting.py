@@ -15,6 +15,19 @@ from gradscf.integrals.basis import BasisTopology, BasisParameters
 from gradscf.integrals.plan import make_plan
 
 
+def _ri_device(destination, plan=None):
+    """Choose a preparation device without initializing CUDA on a CPU call."""
+    if getattr(destination, "platform", None) == "gpu":
+        from ..backends.native.density_fitting import cuda_ri_available, supports_cuda_ri
+        if plan is not None:
+            top = plan.combined.topology
+            if not supports_cuda_ri(top.angular_momenta, top.contraction_counts):
+                return jax.devices("cpu")[0]
+        if cuda_ri_available() and "rocm" not in destination.client.platform_version.lower():
+            return destination
+    return jax.devices("cpu")[0]
+
+
 def _check_lindep(lindep):
     if not np.isfinite(lindep) or lindep <= 0:
         raise ValueError("lindep must be finite and positive.")
@@ -64,13 +77,15 @@ class AuxiliaryMetricFactor:
         three = jnp.asarray(three)
         if three.ndim != 2 or three.shape[0] != self.matrix.shape[1]:
             raise ValueError("Three-center shape differs from the auxiliary metric.")
-        matrix = jnp.asarray(self.matrix)
+        matrix = jax.device_put(self.matrix, getattr(three, "device", None))
         factors = (solve_triangular(matrix, three, lower=True)
                    if self.method == "cholesky" else matrix @ three)
         finite = jnp.all(jnp.isfinite(three)) & jnp.all(jnp.isfinite(factors))
-        if not isinstance(finite, jax.core.Tracer) and not bool(finite):
+        if isinstance(finite, jax.core.Tracer):
+            return jnp.where(finite, factors, jnp.nan)
+        if not bool(finite):
             raise ValueError("Whitened auxiliary factors must be finite.")
-        return jnp.where(finite, factors, jnp.nan)
+        return factors
 
 
 @dataclass(frozen=True)
@@ -225,7 +240,8 @@ class AuxiliaryPlan:
     def factors(self, parameters, auxiliary_parameters, *, lindep=1e-12, metric_factor=None):
         """Whiten packed three-center integrals by the auxiliary Coulomb metric.
 
-        A host Cholesky factorization is used for this fixed-basis cache. If
+        The small metric is factored on the host. CUDA three-center arrays
+        remain on device for the triangular solve or eigenspace projection. If
         the auxiliary metric is numerically dependent, discard eigenmodes
         below ``lindep``. This rank choice is not a basis/geometry AD rule.
         Orbital coefficient AD requires a precomputed ``metric_factor``; its
@@ -237,14 +253,15 @@ class AuxiliaryPlan:
         if metric_factor is None:
             metric, three = self.evaluate(parameters, auxiliary_parameters)
             metric_factor = self._factor_metric(metric, signature, lindep)
+            if three.device.platform == "cpu":
+                return jnp.asarray(metric_factor.whiten(three))
         else:
             if (not isinstance(metric_factor, AuxiliaryMetricFactor)
                     or metric_factor.signature != signature or metric_factor.lindep != lindep
                     or metric_factor.matrix.shape[1] != self.auxiliary.nao):
                 raise ValueError("Cached auxiliary metric signature, geometry or lindep differs.")
             three = self._three_center(parameters, auxiliary_parameters)
-            return metric_factor.whiten_differentiable(three)
-        return jnp.asarray(metric_factor.whiten(three))
+        return metric_factor.whiten_differentiable(three)
 
 
 def make_auxiliary_plan(orbital, auxiliary):

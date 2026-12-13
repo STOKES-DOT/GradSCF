@@ -19,28 +19,33 @@ def _auxiliary_plan(mean_field, auxiliary_basis):
 def auxiliary_factors(mean_field, auxiliary_basis, *, max_memory, packed=False):
     """Independent, fixed-geometry libcint RI; never rerun/change the SCF.
 
-    Native 2c/3c preparation is on CPU. The present integral supplier returns
-    full packed 3c data; bound its known simultaneous owners before invoking
-    it. This is not an out-of-core RI provider or a full RI geometry AD map.
+    Bound simultaneous owners before generating the packed 3c tensor.
+    Prefer the orbital device when its RI backend and workspace permit it.
     """
     from .._memory import tree_storage_bytes, workspace_bytes, array_device
-    from ..integrals.molecular.density_fitting import unpack_factors
+    from ..integrals.molecular.density_fitting import _ri_device, unpack_factors
     resident = tree_storage_bytes(getattr(mean_field, "_scf_inputs", None),
         getattr(mean_field, "scf_result", None), getattr(mean_field, "reference", None))
     device = array_device(mean_field.mo_energy)
-    with jax.default_device(jax.devices("cpu")[0]):
+    cpu = jax.devices("cpu")[0]
+    with jax.default_device(cpu):
         plan, parameters, ap = _auxiliary_plan(mean_field, auxiliary_basis)
-        n, p = plan.orbital.nao, plan.auxiliary.nao
-        npair = n*(n+1)//2
-        if device is not None and device.platform != "cpu":
-            destination = workspace_bytes(max_memory, resident_bytes=resident, device=device)
-            if 8*p*(npair if packed else n*n) > destination:
-                raise ValueError("RI factors exceed the destination-device memory budget before transfer")
-        unpack_workspace = 0 if packed else 2*p*n*n
-        minimum = 8*(5*p*npair+unpack_workspace+8*p*p)
-        available = workspace_bytes(max_memory, resident_bytes=resident, device=jax.devices("cpu")[0])
-        if minimum > available:
-            raise ValueError("Known RI preparation workspace exceeds max_memory; full packed 3c data cannot fit")
+    n, p = plan.orbital.nao, plan.auxiliary.nao
+    npair = n*(n+1)//2
+    unpack_workspace = 0 if packed else 2*p*n*n
+    minimum = 8*(5*p*npair+unpack_workspace+8*p*p)
+    preparation = cpu
+    if device is not None and device.platform != "cpu":
+        destination = workspace_bytes(max_memory, resident_bytes=resident, device=device)
+        if 8*p*(npair if packed else n*n) > destination:
+            raise ValueError("RI factors exceed the destination-device memory budget before transfer")
+        if minimum <= destination:
+            preparation = _ri_device(device, plan)
+    available = workspace_bytes(max_memory, resident_bytes=resident, device=cpu)
+    if (minimum if preparation == cpu else 8*8*p*p) > available:
+        raise ValueError("Known RI preparation workspace exceeds max_memory; full packed 3c data cannot fit")
+    with jax.default_device(preparation):
+        parameters, ap = jax.device_put((parameters, ap), preparation)
         factors = plan.factors(parameters, ap)
         if not packed:
             factors = unpack_factors(factors, n)
@@ -163,10 +168,11 @@ def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coef
     """Project native value blocks before applying the complete Coulomb metric.
 
     This eager preparation uses the actual SCF potential supplied by the
-    caller. Raw AO-pair tiles are consumed on CPU; only whitened selected
-    vertices enter the differentiable CD solver.
+    caller. Project each raw AO tile on its generation device. Only selected
+    MO panels are staged for host whitening with the complete metric.
     """
     from .._memory import array_device, workspace_bytes
+    from ..integrals.molecular.density_fitting import _ri_device
     from ._memory import plan_gw
 
     coefficients, energy, v_mf = map(jnp.asarray, (coefficients, energy, v_mf))
@@ -196,17 +202,28 @@ def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coef
     available = workspace_bytes(max_memory, resident_bytes=resident, device=cpu)
     per_row = 8*(2*npair + 3*nao**2 + 2*nao*max(no, nv, nq, len(extended_g)) + 2*width)
     largest_shell = max(auxiliary_plan._auxiliary_shell_widths())
+    preparation = _ri_device(destination, auxiliary_plan)
+    if preparation != cpu:
+        # The raw and whitened MO panels stay on the host. Charge only
+        # the metric and coefficient panels against the device tile budget.
+        panels = reserved + array_storage_bytes(coefficients) + 8*(8*raw_aux**2 + 4*nao**2)
+        space = workspace_bytes(max_memory, device=preparation)
+        if space < panels + largest_shell*per_row:
+            preparation = cpu
+        else:
+            available = min(available, space-panels)
     max_rows = min(max(64, largest_shell), available//per_row)
     if max_rows < largest_shell:
         raise ValueError("Streamed RI workspace exceeds the memory budget for one auxiliary shell")
 
-    with jax.default_device(cpu):
+    with jax.default_device(preparation):
+        parameters, aux_parameters = jax.device_put((parameters, aux_parameters), preparation)
         metric = auxiliary_plan.metric_factor(parameters, aux_parameters)
         execution = plan_gw(None, coefficients, naux=metric.matrix.shape[0], nocc=nocc,
             n_targets=nq, n_g=len(g_orbitals), screening_shape=(no, nv), nw=nw,
             max_memory=max_memory, reserved_bytes=reserved, screening_config=screening_config,
             retarded_config=retarded_config)
-        c = jax.device_put(coefficients, cpu)
+        c = jax.device_put(coefficients, preparation)
         windows = tuple(c[:, jnp.asarray(indices, dtype=jnp.int32)] for indices in
                         (screening_occupied, screening_virtual, orbs, extended_g))
         raw = np.empty((raw_aux, width), dtype=np.float64)
