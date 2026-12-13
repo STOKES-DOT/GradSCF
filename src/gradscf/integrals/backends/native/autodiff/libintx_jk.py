@@ -37,6 +37,26 @@ def _cache_size(nproducts, max_l, derivative, second):
     return words if words <= _PAIR_CACHE_BYTES // 8 else 0
 
 
+def cuda_jk_workspace_bytes(top, cutoff=0.):
+    """Estimate CUDA shell schedules, Cartesian buffers and active pair cache."""
+    lengths = top.primitive_counts
+    sizes = [(l+1)*(l+2)//2*c for l, c in zip(top.angular_momenta, top.contraction_counts)]
+    n = sum(sizes)
+    if n > 65535 or max(top.angular_momenta) > 4:
+        raise NotImplementedError("Strict CUDA J/K requires s through g and at most 65535 Cartesian AOs")
+    # Sum over unique AO pairs of the two contraction lengths' product.
+    count = sum(k*s for k, s in zip(lengths, sizes))
+    squares = sum(k*k*s for k, s in zip(lengths, sizes))
+    products = (count*count + squares)//2
+    words = max(_cache_size(products, max(top.angular_momenta), d, h)
+                for d, h in ((False, False), (True, False), (True, True)))
+    pairs = n*(n+1)//2
+    metadata = 32*n + 12*pairs
+    if cutoff:
+        metadata += 16*len(sizes)**2 + 24*pairs
+    return metadata + 8*(words + 3*n*n + (0 if top.cart else n*top.nao))
+
+
 def _screened_order(groups, bounds):
     """Sort nonnegative Schwarz bounds within classes using one radix key."""
     # Only the ordering key discards low bits. The kernel still compares
@@ -89,7 +109,7 @@ def _schedule(atoms_key, basis_key, cart):
     return ao, _grouped_pairs(ao, basis), transform, offsets, projection, exponents
 
 
-def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
+def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k, *, strict=False):
     """Apply the primal mask to values, directions and independent adjoints."""
     max_l = max((row[1] for row in basis_key), default=0)
     nops = int(with_j) + int(with_k)
@@ -102,10 +122,13 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
         # The CUDA pair index is int32. Reject oversize schedules before
         # constructing any quadratic metadata, including the spherical map.
         if max_l > 4 or ncart > 65535 or not density.size:
+            if strict:
+                raise NotImplementedError("GPU direct J/K requires s–g shells, at most 65535 "
+                                          "Cartesian AOs and nonempty densities.")
             return host()
         handle = register_integrals()
         if not hasattr(handle, "GradSCFLibintXJKCUDAV4"):
-            if hasattr(handle, "GradSCFLibintXSchwarzCUDA") or hasattr(handle, "GradSCFLibintXJKGeometryCUDA"):
+            if strict or hasattr(handle, "GradSCFLibintXSchwarzCUDA") or hasattr(handle, "GradSCFLibintXJKGeometryCUDA"):
                 raise RuntimeError("Rebuild the LibintX CUDA extension for the direct J/K ABI.")
             return host()
         ao, (pairs, groups, ends), transform, offsets, projection, exponents = _schedule(
@@ -171,6 +194,14 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
                  & jnp.all(jnp.isfinite(density)))
         for value in args:
             valid &= jnp.all(jnp.isfinite(value))
+        if strict:
+            # Never lower a host callback. Invalid dynamic inputs must not
+            # reach the CUDA kernel, even when all quartets are screened.
+            if transpose:
+                shape = (*vector.shape[:-4], *env.shape)
+            else:
+                shape = density.shape[1:] if density.ndim == 4 else (nops, *density.shape)
+            return jax.lax.cond(valid, device, lambda: jnp.full(shape, jnp.nan, dtype=env.dtype))
         return jax.lax.cond(valid, device, host)
 
     return lower

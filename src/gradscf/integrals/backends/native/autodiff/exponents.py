@@ -11,7 +11,8 @@ from ...._native import register_integrals
 from .common import batch_product
 
 
-def exponent_products(operator, atoms, basis, active, active_exponents, shape, cart, split, operator_id, auxiliary_dim=1):
+def exponent_products(operator, atoms, basis, active, active_exponents, shape, cart, split,
+                      operator_id, auxiliary_dim=1, *, integral_device="auto"):
     # Exponent derivatives act on bare Gaussians. The normalized coefficient
     # tangent is a separate term, supplied by JAX's normalization chain.
     exponent_linear = core.Primitive(f"gradscf_exponent_jvp_{operator}")
@@ -45,10 +46,10 @@ def exponent_products(operator, atoms, basis, active, active_exponents, shape, c
             return jax.core.ShapedArray(result_shape, jnp.float64)
 
         if operator == "three_center":
-            from ..density_fitting import cuda_ri_rule
-            from .common import register_cpu_product
-            register_cpu_product(primitive, apply, lambda *args, out=result_shape: out,
-                cuda_rule=cuda_ri_rule(atoms, basis, cart, split, 3, shape, derivative=2, suffix=suffix))
+            from ..density_fitting import register_ri_product
+            register_ri_product(primitive, apply, lambda *args, out=result_shape: out,
+                                atoms, basis, cart, split, 3, shape, derivative=2, suffix=suffix,
+                                integral_device=integral_device)
         else:
             primitive.def_impl(apply)
             mlir.register_lowering(primitive, mlir.lower_fun(apply, multiple_results=False), platform="cpu")

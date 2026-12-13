@@ -110,6 +110,7 @@ def _write_direct_basis(group: Any, provider: Any) -> None:
         return
     group.attrs["kind"] = "native"
     group.attrs["backend"] = provider.plan.backend
+    group.attrs["integral_device"] = provider.integral_device
     topology_group = group.create_group("topology")
     topology_group.attrs["cart"] = bool(provider.plan.topology.cart)
     for field in _BASIS_TOPOLOGY_FIELDS:
@@ -152,7 +153,8 @@ def _read_direct_basis(group: Any, *, array_backend: str) -> Any:
         nuclear_coords=_read_array(parameters_group, "nuclear_coords", array_backend=array_backend),
     )
     check_parameter_shapes(topology, parameters)
-    return NativeDirectBasis(make_plan(topology, backend=str(group.attrs["backend"])), parameters)
+    return NativeDirectBasis(make_plan(topology, backend=str(group.attrs["backend"])), parameters,
+                             integral_device=str(group.attrs.get("integral_device", "auto")))
 
 
 def _write_array(group: Any, name: str, value: Any) -> None:

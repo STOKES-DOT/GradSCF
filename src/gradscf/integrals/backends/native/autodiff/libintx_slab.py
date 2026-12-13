@@ -17,15 +17,20 @@ def supports_slab(n, shape):
     return n <= 65535 and n**4 <= 16*slots and metadata <= 8*slots
 
 
-def cuda_slab_rule(atoms_key, basis_key, cart, shape, transpose, via_host, env, *args):
-    """Keep unsupported operators and native input diagnostics on the host."""
+def cuda_slab_rule(atoms_key, basis_key, cart, shape, transpose, via_host, env, *args, strict=False):
+    """Use native CPU diagnostics only when automatic placement permits it."""
     def host():
         return via_host(env, *args)
 
     max_l = max(row[1] for row in basis_key)
     n = sum((l+1)*(l+2)//2 * nc for _, l, _, nc, *_ in basis_key)
-    if (max_l > 4 or (not cart and max_l > 1) or not supports_slab(n, shape)
-            or not hasattr(register_integrals(), "GradSCFLibintXSlabCUDA")):
+    if max_l > 4 or (not cart and max_l > 1) or not supports_slab(n, shape):
+        if strict:
+            raise NotImplementedError("GPU ERI slab requires an eligible Cartesian s–g window.")
+        return host()
+    if not hasattr(register_integrals(), "GradSCFLibintXSlabCUDA"):
+        if strict:
+            raise RuntimeError("Rebuild the CUDA integral extension for ERI slabs.")
         return host()
     ao, (pairs, _, ends), _, offsets, _, exponents = _schedule(atoms_key, basis_key, True)
     *vectors, bounds = args
@@ -55,4 +60,7 @@ def cuda_slab_rule(atoms_key, basis_key, cart, shape, transpose, via_host, env, 
              & jnp.all(window[1::2] - window[::2] <= jnp.asarray(shape)))
     for value in vectors:
         valid &= jnp.all(jnp.isfinite(value))
+    if strict:
+        invalid = lambda: jnp.full(env.shape if transpose else shape, jnp.nan, dtype=env.dtype)
+        return jax.lax.cond(valid, device, invalid)
     return jax.lax.cond(valid, device, host)

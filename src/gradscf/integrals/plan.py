@@ -86,7 +86,7 @@ class IntegralPlan:
 
     def get_jk(self, parameters, density, *, screening_threshold=0., workers=1,
                with_j=True, with_k=True, omega=0., private_output_bytes=None, screen_density=None,
-               _inputs=None):
+               integral_device="auto", _inputs=None):
         """Native shell-direct J/K with density and coordinate response.
 
         Density, first basis-parameter and first/second coordinate responses
@@ -95,8 +95,12 @@ class IntegralPlan:
         supported; pure/cross basis Hessians and third derivatives are not.
         A static positive omega selects erf(omega*r12)/r12 in inverse Bohr;
         omega=0 retains ordinary Coulomb, including its exact density response.
+        Set integral_device="cpu" to keep shell contractions on the host in
+        a GPU solve, or "gpu" to require native CUDA support for each product.
         """
         omega = _validate_omega(omega)
+        if omega and integral_device == "gpu":
+            raise NotImplementedError("GPU direct J/K requires omega=0.")
         from .backends.native.jk import direct_jk
         if _inputs is None:
             env, coefficients, exponents = self._direct_inputs(parameters)
@@ -116,7 +120,8 @@ class IntegralPlan:
                          cutoff=screening_threshold,workers=workers,
                          with_j=with_j,with_k=with_k,coordinates=coordinates,
                          coefficients=coefficients, exponents=exponents,
-                         private_output_bytes=private_output_bytes, screen_density=screen_density)
+                         private_output_bytes=private_output_bytes, screen_density=screen_density,
+                         integral_device=integral_device)
 
     def evaluate(self, operator, parameters, *, origin=None, ecps=None, aosym='s1', omega=0.0,zeta=None,
                  shell_slice=None):

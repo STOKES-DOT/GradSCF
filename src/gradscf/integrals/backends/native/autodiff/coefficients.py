@@ -15,7 +15,8 @@ from ...._native import register_integrals
 from .common import batch_product
 
 
-def coefficient_products(operator, atoms, basis, ncoeff, shape, cart, split, operator_id):
+def coefficient_products(operator, atoms, basis, ncoeff, shape, cart, split, operator_id,
+                         *, integral_device="auto"):
     """Construct the coefficient tangent, adjoint and second-product primitives."""
     def check_workspace(identity=False):
         if operator == "three_center":
@@ -61,10 +62,10 @@ def coefficient_products(operator, atoms, basis, ncoeff, shape, cart, split, ope
             return jax.core.ShapedArray(output_shape, jnp.float64)
 
         if operator == "three_center":
-            from ..density_fitting import cuda_ri_rule
-            from .common import register_cpu_product
-            register_cpu_product(primitive, product, lambda *args, out=output_shape: out,
-                cuda_rule=cuda_ri_rule(atoms, basis, cart, split, 3, shape, derivative=1, suffix=suffix))
+            from ..density_fitting import register_ri_product
+            register_ri_product(primitive, product, lambda *args, out=output_shape: out,
+                                atoms, basis, cart, split, 3, shape, derivative=1, suffix=suffix,
+                                integral_device=integral_device)
         else:
             primitive.def_impl(product)
             mlir.register_lowering(primitive, mlir.lower_fun(product, multiple_results=False), platform="cpu")
