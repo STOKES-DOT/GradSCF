@@ -99,6 +99,18 @@ parameters. The stateful SCF `.run()` and `.nuc_grad_method()` APIs
 retain their existing restrictions. See the [RI derivative
 contract](src/gradscf/integrals/_native/README.md#ri-coordinate-products).
 
+For a selected pair of real MO spaces with live shell centers and
+coefficients, use the projected integral interface.
+
+```python
+qov = ri.geometry_mo_factors(p, aux, c_occ, c_vir)
+```
+
+This returns whitened `(naux, nocc, nvir)` factors. Both orbital and
+auxiliary centers must follow the geometry supplied by the caller.
+Rebuild the [native extension](src/gradscf/integrals/_native/README.md#ri-coordinate-products)
+for the new derivative kernels. The full-rank condition also applies here.
+
 ## Named MO blocks
 
 ```python

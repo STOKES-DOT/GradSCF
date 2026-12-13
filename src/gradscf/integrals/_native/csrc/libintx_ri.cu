@@ -8,10 +8,10 @@ namespace {
 
 struct RI {
   const int32_t *ao, *indices, *order;
-  const double *projection, *env, *vector, *tangent;
+  const double *projection, *env, *vector, *tangent, *operand;
   double* output;
   int ncart, nenv, width, n, m, columns;
-  bool pull;
+  bool pull, mo_pull;
 
   __device__ bool orbital(int row, int col, AO& a, double& weight) const {
     const size_t slot=size_t(row)*width+col;
@@ -26,18 +26,30 @@ struct RI {
 
   // Accumulate both images of an unordered orbital pair. In transpose
   // mode apply exactly the same map to the incoming (P, a, j) weights.
-  __device__ void project(size_t aux, int i, int j, double integral) const {
+  __device__ void project(size_t aux, int i, int j, double integral,
+                          const double* source, double* dest, bool transposed) const {
     for (int a=0;a<columns;++a) {
       const size_t ci=size_t(i)*columns+a, cj=size_t(j)*columns+a;
       const size_t base=(aux*columns+a)*n;
-      if (pull) {
-        atomicAdd(output+ci,integral*vector[base+j]);
-        if (i!=j) atomicAdd(output+cj,integral*vector[base+i]);
+      if (transposed) {
+        atomicAdd(dest+ci,integral*source[base+j]);
+        if (i!=j) atomicAdd(dest+cj,integral*source[base+i]);
       } else {
-        atomicAdd(output+base+j,integral*vector[ci]);
-        if (i!=j) atomicAdd(output+base+i,integral*vector[cj]);
+        atomicAdd(dest+base+j,integral*source[ci]);
+        if (i!=j) atomicAdd(dest+base+i,integral*source[cj]);
       }
     }
+  }
+
+  // Fold a projected cotangent into one pair weight in registers.
+  __device__ double pair_weight(size_t aux, int i, int j, const double* coeff) const {
+    double sum=0.;
+    for (int a=0;a<columns;++a) {
+      const size_t base=(aux*columns+a)*n;
+      sum+=coeff[size_t(i)*columns+a]*vector[base+j];
+      if (i!=j) sum+=coeff[size_t(j)*columns+a]*vector[base+i];
+    }
+    return sum;
   }
 
   // The two orbital slots can refer to the same primitive or coefficient.
@@ -122,8 +134,8 @@ __device__ double vertex(const ::libintx::cuda::Boys& boys, const RI& w, size_t 
 // An auxiliary Gaussian is a product with a constant. Its second
 // center has zero weight and zero displacement derivative. The same
 // Hermite gradient and directional derivative as direct J/K apply.
-template<int L,class Scalar,bool Metric>
-__device__ void geometry(const ::libintx::cuda::Boys& boys, const RI& w, Gradient& grad,
+template<int L,class Scalar,bool Metric,class Result>
+__device__ void geometry(const ::libintx::cuda::Boys& boys, const RI& w, Result& grad,
                          const AO& a, const AO& b, const AO& c, double weight) {
   Expansion<L,Scalar,true> left,right;
   const double norm=2.*kPi*kPi*a.scale()*b.scale()*weight*(Metric ? 1.:c.scale());
@@ -158,8 +170,9 @@ __global__ void ri_kernel(::libintx::cuda::Boys boys, RI w, size_t count) {
     AO a,b,c;
     double x,y,z;
     constexpr bool geom=Derivative>=3;
-    using Scalar=std::conditional_t<Derivative==4,Dual,double>;
-    Gradient grad={};
+    constexpr bool joint=Derivative>=5;
+    using Scalar=std::conditional_t<Derivative==4 || Derivative==6,Dual,double>;
+    std::conditional_t<joint,ProjectedGradient,Gradient> grad={};
     for (int u=0;u<w.width && w.orbital(i,u,a,x);++u)
       for (int v=0;v<w.width && w.orbital(j,v,b,y);++v) {
         if constexpr (Metric) {
@@ -176,22 +189,42 @@ __global__ void ri_kernel(::libintx::cuda::Boys boys, RI w, size_t count) {
     if constexpr (geom) {
       // Every Cartesian component of one spherical AO has the same center.
       const int center[3]={a.center,b.center,Metric ? b.center:c.center};
-      double scale=0.;
+      double scale=0., mixed_scale=0., mixed=0.;
       if (w.pull) {
-        scale=Metric ? w.vector[size_t(i)*w.m+j]:w.vector[slot];
-        if (Metric && i!=j) scale+=w.vector[size_t(j)*w.m+i];
+        if constexpr (Metric) {
+          scale=w.vector[size_t(i)*w.m+j];
+          if (i!=j) scale+=w.vector[size_t(j)*w.m+i];
+        } else scale=w.columns ? w.pair_weight(id/pairs,i,j,w.operand):w.vector[slot];
+        if constexpr (Derivative==6)
+          mixed_scale=w.pair_weight(id/pairs,i,j,w.tangent+w.nenv);
       }
       for (int p=0;p<3;p+=Metric ? 2:1) for (int axis=0;axis<3;++axis) {
         const int offset=center[p]+axis;
         const double d=grad.v[p][axis];
-        if (w.pull) atomicAdd(w.output+offset,scale*d);
-        else sum+=w.vector[offset]*d;
+        if (w.pull) {
+          double adj=scale*d;
+          if constexpr (Derivative==6) adj+=mixed_scale*grad.first[p][axis];
+          atomicAdd(w.output+offset,adj);
+        } else {
+          sum+=w.vector[offset]*d;
+          if constexpr (Derivative==6) mixed+=w.vector[offset]*grad.first[p][axis];
+        }
+      }
+      if constexpr (joint) {
+        // Directions and pullbacks concatenate ENV and the left MO panel.
+        // d(BC)=dB C+B dC. A second direction contributes both mixed terms.
+        if (w.pull) w.project(id/pairs,i,j,grad.value,w.vector,w.output+w.nenv,true);
+        else {
+          w.project(id/pairs,i,j,grad.value,w.vector+w.nenv,w.output,false);
+          if constexpr (Derivative==6)
+            w.project(id/pairs,i,j,mixed,w.tangent+w.nenv,w.output,false);
+        }
       }
       if (w.pull) continue;
     }
     if constexpr (Metric) w.output[size_t(i)*w.m+j]=w.output[size_t(j)*w.m+i]=sum;
-    else if constexpr (Derivative==0) {
-      if (w.columns) w.project(id/pairs,i,j,sum);
+    else if constexpr (Derivative==0 || geom) {
+      if (w.columns) w.project(id/pairs,i,j,sum,w.operand ? w.operand:w.vector,w.output,w.mo_pull);
       else w.output[slot]=sum;
     } else if (!w.pull) w.output[slot]=sum;
   }
@@ -200,17 +233,24 @@ __global__ void ri_kernel(::libintx::cuda::Boys boys, RI w, size_t count) {
 
 cudaError_t LaunchRI(cudaStream_t stream,const int32_t* ao,const int32_t* indices,const int32_t* order,
     const double* projection,const double* env,const double* vector,double* output,
-    int ncart,int nenv,int width,int n,int m,int max_l,int derivative,bool pull,int columns,const double* tangent) {
+    int ncart,int nenv,int width,int n,int m,int max_l,int derivative,int mode,int columns,
+    const double* tangent,const double* operand) {
+  const bool pull=operand ? mode==2:mode==1;
+  const bool mo_pull=columns && mode==1;
   if (pull || columns) {
-    const size_t size=columns ? size_t(n)*columns*(pull ? 1:m):size_t(nenv);
+    const size_t coords=nenv+(derivative>=5 ? size_t(n)*columns:0);
+    const size_t size=columns && mode!=2 ? size_t(n)*columns*(mo_pull ? 1:m):coords;
     const auto status=cudaMemsetAsync(output,0,size*sizeof(double),stream);
     if (status!=cudaSuccess) return status;
   }
-  const RI work{ao,indices,order,projection,env,vector,tangent,output,ncart,nenv,width,n,m,columns,pull};
+  const RI work{ao,indices,order,projection,env,vector,tangent,operand,output,ncart,nenv,width,n,m,columns,pull,mo_pull};
   const size_t count=n ? size_t(m)*n*(n+1)/2 : size_t(m)*(m+1)/2;
   const int blocks=int(std::min<size_t>((count+127)/128,262144));
   const auto& boys=::libintx::cuda::boys();
-  if (derivative>=3) {
+  if (derivative>=5) {
+    if (tangent) ri_kernel<4,6><<<blocks,128,0,stream>>>(boys,work,count);
+    else ri_kernel<4,5><<<blocks,128,0,stream>>>(boys,work,count);
+  } else if (derivative>=3) {
     if (!n) {
       if (tangent) ri_kernel<4,4,true><<<blocks,128,0,stream>>>(boys,work,count);
       else ri_kernel<4,3,true><<<blocks,128,0,stream>>>(boys,work,count);

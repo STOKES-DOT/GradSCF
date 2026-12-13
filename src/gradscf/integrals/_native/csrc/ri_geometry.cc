@@ -8,7 +8,8 @@ using Real = ffi::Buffer<ffi::F64>;
 
 template<bool pull>
 void contract(IntegralTables& t,int cart,int split,int layout,const double* direction,
-              const double* vector,double* out,int first,int last) {
+              const double* vector,double* out,int first,int last,
+              const double* operand=nullptr,size_t width=0,bool transpose=false) {
   const int n=t.ao[split],m=t.n-n;
   const size_t pairs=size_t(n)*(n+1)/2;
   const int components=direction ? 9:3;
@@ -68,7 +69,18 @@ void contract(IntegralTables& t,int cart,int split,int layout,const double* dire
       for (int r=0;r<dk;++r) for (int q=0;q<dj;++q) for (int p=0;p<di;++p) {
         if (i==j && p<q) continue;
         const size_t u=(size_t(r)*dj+q)*di+p,v=(size_t(r)*di+p)*dj+q;
-        const size_t index=size_t(t.ao[k]+r-n)*pairs+pair_index(t.ao[i]+p,t.ao[j]+q);
+        const size_t aux=t.ao[k]+r-n,mu=t.ao[i]+p,nu=t.ao[j]+q;
+        const size_t index=aux*pairs+pair_index(mu,nu);
+        // The projected kernel consumes both images of an AO pair once.
+        // For a geometry pullback form its scalar weight before contraction.
+        double weight=0.,dot=0.;
+        if constexpr (pull) {
+          for (size_t l=0;l<width;++l) {
+            const size_t row=(aux*width+l)*n;
+            weight+=operand[mu*width+l]*vector[row+nu];
+            if (mu!=nu) weight+=operand[nu*width+l]*vector[row+mu];
+          }
+        }
         for (int x=0;x<3;++x) {
           double da=derivative(data,size,u,x,a,c);
           double db=derivative(i==j ? data:swapped,size,v,x,b,c);
@@ -76,8 +88,26 @@ void contract(IntegralTables& t,int cart,int split,int layout,const double* dire
             da+=mixed[(3*x+y)*size+u]*(direction[b+y]-direction[c+y]);
             db+=mixed[(3*y+x)*size+u]*(direction[a+y]-direction[c+y]);
           }
-          add(index,a+x,c+x,da);
-          add(index,b+x,c+x,db);
+          if (!width) {
+            add(index,a+x,c+x,da);
+            add(index,b+x,c+x,db);
+          } else if constexpr (pull) {
+            out[a+x]+=weight*da;
+            out[b+x]+=weight*db;
+            out[c+x]-=weight*(da+db);
+          } else dot+=da*(vector[a+x]-vector[c+x])+db*(vector[b+x]-vector[c+x]);
+        }
+        if constexpr (!pull) {
+          for (size_t l=0;l<width;++l) {
+            const size_t row=(aux*width+l)*n;
+            if (transpose) {
+              out[mu*width+l]+=dot*operand[row+nu];
+              if (mu!=nu) out[nu*width+l]+=dot*operand[row+mu];
+            } else {
+              out[row+nu]+=dot*operand[mu*width+l];
+              if (mu!=nu) out[row+mu]+=dot*operand[nu*width+l];
+            }
+          }
         }
       }
     }
@@ -110,6 +140,39 @@ ffi::Error geometry(ffi::BufferR2<ffi::S32> atoms,ffi::BufferR2<ffi::S32> basis,
     return ffi::Error::Success();
   } catch (const std::exception& e) { return ffi::Error::Internal(e.what()); }
 }
+
+// mode 0 projects a directional derivative, mode 1 transposes the MO
+// coefficients and mode 2 transposes the coordinate direction.
+ffi::Error projected_geometry(ffi::BufferR2<ffi::S32> atoms,ffi::BufferR2<ffi::S32> basis,
+                    ffi::BufferR1<ffi::F64> env,Real operand,Real vector,
+                    ffi::BufferR1<ffi::F64> direction,ffi::ResultBuffer<ffi::F64> result,
+                    int32_t cart,int32_t split,int32_t mode) {
+  try {
+    IntegralTables t(atoms,basis,env,4,cart);
+    if (split<1 || split>=t.nbas || mode<0 || mode>2)
+      throw std::invalid_argument("Invalid projected RI geometry mode or shell split");
+    const int64_t n=t.ao[split],m=t.n-n;
+    const auto coeff=mode==1 ? result->dimensions():operand.dimensions();
+    const auto panel=mode==0 ? result->dimensions():mode==1 ? operand.dimensions():vector.dimensions();
+    const auto coords=mode==2 ? result->dimensions():vector.dimensions();
+    if (coeff.size()!=2 || coeff[0]!=n || coeff[1]<1 ||
+        panel.size()!=3 || panel[0]!=m || panel[1]!=coeff[1] || panel[2]!=n ||
+        coords.size()!=1 || coords[0]!=t.env.size() ||
+        (direction.element_count() && direction.element_count()!=t.env.size()))
+      throw std::invalid_argument("Invalid projected RI geometry operands");
+    const double* u=direction.element_count() ? direction.typed_data():nullptr;
+    double* out=result->typed_data();
+    std::fill(out,out+result->element_count(),0.);
+    if (mode==2) {
+      parallel_shell_vjp(t,out,[&](auto& local,double* adj,int first,int last) {
+        contract<true>(local,cart,split,3,u,vector.typed_data(),adj,first,last,
+                       operand.typed_data(),coeff[1]);
+      });
+    } else contract<false>(t,cart,split,3,u,vector.typed_data(),out,0,split,
+                           operand.typed_data(),coeff[1],mode==1);
+    return ffi::Error::Success();
+  } catch (const std::exception& e) { return ffi::Error::Internal(e.what()); }
+}
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFRIGeometry(XLA_FFI_CallFrame*);
@@ -118,3 +181,9 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFRIGeometry,geometry,
       .Arg<ffi::BufferR1<ffi::F64>>().Arg<ffi::BufferR1<ffi::F64>>().Arg<Real>()
       .Ret<Real>().Attr<int32_t>("layout").Attr<int32_t>("cart")
       .Attr<int32_t>("split").Attr<int32_t>("pull"));
+
+extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFRIProjectGeometry(XLA_FFI_CallFrame*);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFRIProjectGeometry,projected_geometry,
+    ffi::Ffi::Bind().Arg<ffi::BufferR2<ffi::S32>>().Arg<ffi::BufferR2<ffi::S32>>()
+      .Arg<ffi::BufferR1<ffi::F64>>().Arg<Real>().Arg<Real>().Arg<ffi::BufferR1<ffi::F64>>()
+      .Ret<Real>().Attr<int32_t>("cart").Attr<int32_t>("split").Attr<int32_t>("mode"));

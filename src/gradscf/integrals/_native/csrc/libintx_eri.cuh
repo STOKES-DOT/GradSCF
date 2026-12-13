@@ -212,6 +212,9 @@ __device__ void axis_terms(int bra, int ket, const E* f, const E* g, Scalar r, T
 }
 
 struct Gradient { double v[4][3]; };
+// The projected RI product rule also needs the value (or its directional
+// derivative) and the original three-center gradient for the mixed term.
+struct ProjectedGradient : Gradient { double value, first[3][3]; };
 
 // One LibintX seed suffices for a quartet. Recur down at small T and
 // up at large T, where the subtraction in the upward recurrence is safe.
@@ -321,6 +324,8 @@ __device__ void add_primitive(const ::libintx::cuda::Boys& boys,
   if constexpr (!deriv) {
     out+=prefactor*value;
   } else {
+    if constexpr (std::is_same_v<Result,ProjectedGradient>)
+      out.value+=component(prefactor*value);
 #pragma unroll
     for (int l=0; l<3; ++l) {
       // Chain P-Q, B-A, D-C back to all four centers, including pair weights.
@@ -331,6 +336,11 @@ __device__ void add_primitive(const ::libintx::cuda::Boys& boys,
       out.v[1][l]+=component(prefactor*db);
       out.v[2][l]+=component(prefactor*(-radial_deriv-dd));
       out.v[3][l]+=component(prefactor*dd);
+      if constexpr (std::is_same_v<Result,ProjectedGradient> && std::is_same_v<Scalar,Dual>) {
+        out.first[0][l]+=primal(prefactor*(radial_deriv-db));
+        out.first[1][l]+=primal(prefactor*db);
+        out.first[2][l]+=primal(prefactor*(-radial_deriv-dd));
+      }
     }
   }
 }

@@ -217,6 +217,26 @@ without storing an integral-coordinate Jacobian. Third derivatives and
 mixed basis and geometry derivatives are unsupported. Rebuild the native
 library before using these products.
 
+### Projected 3c response
+
+For `plan.geometry_mo_factors`, a single half transform has the form
+`H = B C` with a symmetric AO matrix B for each auxiliary row.
+CUDA evaluates `dH = dB C + B dC` in one pass when centers and the
+projected MO coefficients both move. A second direction also contributes
+the two cross terms. The joint derivative uses a concatenated direction
+or cotangent for the packed environment and the MO coefficient matrix.
+No full 3c AO cotangent is needed. The separate CPU driver contracts
+libcint derivatives directly with MO weights and composes the joint
+response with the existing coefficient products.
+
+On the CUDA projected geometry target, derivative codes 3 and 4
+use one and two center directions. The transpose flag selects
+forward (0), MO adjoint (1) or center adjoint (2). Codes 5 and 6
+take joint directions and select forward (0) or joint adjoint (2).
+The projected response requires rebuilding the native library and
+restarting Python. The ordinary fixed-basis projection and raw 2c/3c
+interfaces retain their previous calling conventions.
+
 ## CUDA ERI slabs for MO blocks
 
 The same optional build exports `gradscf_libintx_slab_cuda_v1`.

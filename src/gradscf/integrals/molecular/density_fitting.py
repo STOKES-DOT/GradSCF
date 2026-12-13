@@ -201,6 +201,9 @@ class AuxiliaryPlan:
         Tie them to nuclei in the calling graph for molecular gradients.
         Both bases' exponents and coefficients must remain fixed.
         """
+        return self._geometry_integrals(parameters, auxiliary_parameters)
+
+    def _geometry_integrals(self, parameters, auxiliary_parameters, left=None):
         from dataclasses import replace
         from ..backends.native.autodiff.geometry import evaluate_ri_geometry
 
@@ -210,7 +213,7 @@ class AuxiliaryPlan:
             replace(a, centers=jnp.zeros_like(a.centers)))
         coords = jnp.concatenate((p.nuclear_coords, p.centers, a.centers))
         return evaluate_ri_geometry(atm, bas, env, coords, self.orbital.nao, self.auxiliary.nao,
-                                    len(self.orbital.angular_momenta), self.orbital.cart)
+                                    len(self.orbital.angular_momenta), self.orbital.cart, left=left)
 
     def geometry_factors(self, parameters, auxiliary_parameters, *, lindep=1e-12):
         """Whiten with live metric and 3c derivatives through second order.
@@ -219,15 +222,37 @@ class AuxiliaryPlan:
         above lindep. Rank failure raises eagerly and produces NaNs under
         tracing. Use factors() for a fixed-geometry rank-truncated fit.
         """
-        from jax.scipy.linalg import solve_triangular
-
         _check_lindep(lindep)
         metric, three = self.evaluate_geometry(parameters, auxiliary_parameters)
+        return self._whiten_geometry(metric, three, lindep)
+
+    def geometry_mo_factors(self, parameters, auxiliary_parameters, left, right, *, lindep=1e-12):
+        """Return whitened (Q,i,j) factors with joint MO and center response.
+
+        Project the narrower space while generating the three-center
+        products. Both coefficient matrices are live, real and in AO order.
+        The rank and primitive-parameter restrictions of geometry_factors apply.
+        """
+        _check_lindep(lindep)
+        left, right = self._projector(left), self._projector(right)
+        swap = left.shape[1] > right.shape[1]
+        if swap:
+            left, right = right, left
+        metric, half = self._geometry_integrals(parameters, auxiliary_parameters, left)
+        raw = jnp.einsum("Pij,jb->Pib", half, right, precision="highest")
+        result = self._whiten_geometry(metric, raw, lindep)
+        return result.swapaxes(1, 2) if swap else result
+
+    @staticmethod
+    def _whiten_geometry(metric, three, lindep):
+        from jax.scipy.linalg import solve_triangular
+
         lower = jnp.linalg.cholesky(metric)
         valid = jnp.all(jnp.isfinite(lower)) & jnp.all(jnp.diag(lower)**2 > lindep)
         if not isinstance(valid, jax.core.Tracer) and not bool(valid):
             raise ValueError("RI geometry AD requires a full-rank auxiliary Coulomb metric.")
-        return solve_triangular(jnp.where(valid, lower, jnp.nan), three, lower=True)
+        flat = three.reshape(three.shape[0], -1)
+        return solve_triangular(jnp.where(valid, lower, jnp.nan), flat, lower=True).reshape(three.shape)
 
     def three_center_blocks(self, parameters, auxiliary_parameters, *, max_rows, left=None):
         """Yield unwhitened packed AO-pair blocks in auxiliary shell order.

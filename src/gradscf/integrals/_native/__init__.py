@@ -113,6 +113,8 @@ def register_integrals():
                     "gradscf_eri_slice_exponent_vjp_cpu_v1": "GradSCFERISliceExponentVJP"})
     # The optional operand has a separate ABI. Old libraries still serve the
     # default operator; an explicit reference requires a rebuild at its call.
+    if hasattr(handle, "GradSCFRIProjectGeometry"):
+        targets["gradscf_ri_project_geometry_cpu_v1"] = "GradSCFRIProjectGeometry"
     if hasattr(handle, "GradSCFRIGeometry"):
         targets["gradscf_ri_geometry_cpu_v1"] = "GradSCFRIGeometry"
     if hasattr(handle, "GradSCFDirectJKScreened"):
@@ -131,6 +133,7 @@ def register_integrals():
             jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(symbol), platform="CUDA", api_version=1)
     for target, symbol in (("gradscf_libintx_ri_cuda_v1", "GradSCFLibintXRICUDA"),
                            ("gradscf_libintx_ri_geometry_cuda_v1", "GradSCFLibintXRIGeometryCUDA"),
+                           ("gradscf_libintx_ri_project_geometry_cuda_v1", "GradSCFLibintXRIProjectGeometryCUDA"),
                            ("gradscf_libintx_ri_project_cuda_v1", "GradSCFLibintXRIProjectCUDA")):
         if hasattr(handle, symbol):
             jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(getattr(handle, symbol)),

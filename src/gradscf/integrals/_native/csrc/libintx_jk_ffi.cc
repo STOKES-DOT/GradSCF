@@ -54,28 +54,41 @@ template<bool Project>
 ffi::Error RI(cudaStream_t stream, Matrix ao, Matrix indices, ffi::BufferR1<ffi::S32> order,
     ffi::BufferR2<ffi::F64> projection,
     Vector env, ffi::Buffer<ffi::F64> vector, std::optional<Vector> tangent,
+    std::optional<ffi::Buffer<ffi::F64>> projected,
     ffi::ResultBuffer<ffi::F64> result,
     int32_t n, int32_t max_l, int32_t derivative, int32_t transpose) {
   const auto idx=indices.dimensions(), coef=projection.dimensions();
   const int64_t m=idx[0]-n;
   const int64_t rows=n ? n:m;
+  const bool second=tangent && tangent->element_count();
   if (!valid_basis(ao,env,max_l) || n<0 || m<1 || idx[0]>ao.dimensions()[0] ||
       idx[1]<1 || idx[1]>15 || idx[0]!=coef[0] || idx[1]!=coef[1] ||
       (order.element_count() && order.dimensions()[0]!=rows*(rows+1)/2) ||
-      derivative<0 || derivative>4 || (transpose!=0 && transpose!=1) ||
+      derivative<0 || derivative>6 || (derivative>=5 && (!projected || transpose==1)) ||
+      transpose<0 || transpose>(projected ? 2:1) ||
+      (projected && (!Project || derivative<3)) ||
       (transpose && !derivative && !Project) || ((derivative==1 || derivative==2) && !n) ||
-      (derivative==4)!=tangent.has_value() || (tangent && tangent->element_count()!=env.element_count()))
+      (derivative==4 || derivative==6)!=second ||
+      (second && derivative==4 && tangent->element_count()!=env.element_count()))
     return ffi::Error::InvalidArgument("Invalid CUDA RI basis or derivative mode");
   const auto v=vector.dimensions(), out=result->dimensions();
   const auto shape=transpose ? v:out;
   const auto operand=transpose ? out:v;
   int columns=0;
   if constexpr (Project) {
-    if (!n || derivative || shape.size()!=3 || shape[0]!=m || shape[2]!=n ||
-        shape[1]<1 || shape[1]>max_int || operand.size()!=2 ||
-        operand[0]!=n || operand[1]!=shape[1])
+    // For derivatives, vector carries the geometry direction (or the
+    // projected cotangent). The extra operand carries C or its dual.
+    const auto input=projected ? projected->dimensions():v;
+    const auto panel=transpose==0 ? out:(transpose==1 ? input:v);
+    const auto coeff=transpose==1 ? out:input;
+    const auto direction=transpose==2 ? out:v;
+    if (!n || (derivative && !projected) || panel.size()!=3 || panel[0]!=m || panel[2]!=n ||
+        panel[1]<1 || panel[1]>max_int || coeff.size()!=2 || coeff[0]!=n || coeff[1]!=panel[1] ||
+        (projected && (direction.size()!=1 ||
+         direction[0]!=env.dimensions()[0]+(derivative>=5 ? n*panel[1]:0))) ||
+        (derivative==6 && tangent->dimensions()[0]!=direction[0]))
       return ffi::Error::InvalidArgument("Invalid CUDA RI projection operands");
-    columns=shape[1];
+    columns=panel[1];
   } else if (shape.size()!=2 || shape[0]!=m || shape[1]!=(n ? int64_t(n)*(n+1)/2:m) ||
       operand.size()!=1 || operand[0]!=(derivative ? env.dimensions()[0]:0))
     return ffi::Error::InvalidArgument("Invalid CUDA RI operands");
@@ -84,7 +97,7 @@ ffi::Error RI(cudaStream_t stream, Matrix ao, Matrix indices, ffi::BufferR1<ffi:
         order.element_count() ? order.typed_data():nullptr,
         projection.typed_data(),env.typed_data(),vector.typed_data(),result->typed_data(),
         ao.dimensions()[0],env.dimensions()[0],idx[1],n,m,max_l,derivative,transpose,columns,
-        tangent ? tangent->typed_data():nullptr);
+        second ? tangent->typed_data():nullptr,projected ? projected->typed_data():nullptr);
   });
 }
 
@@ -156,7 +169,8 @@ ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
 static auto ri_binding() {
   return ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
       .Arg<Matrix>().Arg<Matrix>().Arg<ffi::BufferR1<ffi::S32>>().Arg<ffi::BufferR2<ffi::F64>>()
-      .Arg<Vector>().Arg<ffi::Buffer<ffi::F64>>().OptionalArg<Vector>().Ret<ffi::Buffer<ffi::F64>>()
+      .Arg<Vector>().Arg<ffi::Buffer<ffi::F64>>().OptionalArg<Vector>()
+      .OptionalArg<ffi::Buffer<ffi::F64>>().Ret<ffi::Buffer<ffi::F64>>()
       .Attr<int32_t>("n").Attr<int32_t>("max_l").Attr<int32_t>("derivative").Attr<int32_t>("transpose");
 }
 extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXRICUDA(XLA_FFI_CallFrame*);
@@ -165,6 +179,8 @@ extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXR
 XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXRIGeometryCUDA, RI<false>, ri_binding());
 extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXRIProjectCUDA(XLA_FFI_CallFrame*);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXRIProjectCUDA, RI<true>, ri_binding());
+extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXRIProjectGeometryCUDA(XLA_FFI_CallFrame*);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXRIProjectGeometryCUDA, RI<true>, ri_binding());
 
 extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXSlabCUDA(XLA_FFI_CallFrame*);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXSlabCUDA, Slab,

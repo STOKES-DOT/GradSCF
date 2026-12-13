@@ -321,14 +321,23 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
     return value
 
 
-def evaluate_ri_geometry(atm, bas, env, coords, nao, naux, split, cart):
-    """Packed 2c/3c geometry products with live orbital and auxiliary centers."""
-    from ..density_fitting import _key
+def evaluate_ri_geometry(atm, bas, env, coords, nao, naux, split, cart, *, left=None):
+    """Live 2c metric and either packed or first-leg projected 3c products."""
+    from ..density_fitting import _key, _project
 
     atoms, basis = _key(atm), _key(bas)
     origin = jnp.zeros(3, dtype=env.dtype)
-    return tuple(_geometry_function("ri", atoms, basis, nao, cart, ri=(layout, split, naux))(
-        env, coords, origin) for layout in (2, 3))
+    def raw(layout):
+        return _geometry_function("ri", atoms, basis, nao, cart, ri=(layout, split, naux))(
+            env, coords, origin)
+
+    metric = raw(2)
+    if left is None:
+        return metric, raw(3)
+    offsets = np.asarray(atm)[:, 1, None] + np.arange(3)
+    packed = env.at[offsets].set(coords, unique_indices=True)
+    apply = _project(atoms, basis, cart, split, naux, nao, left.shape[1], False, moving=True)
+    return metric, apply(packed, left)
 
 
 def evaluate_geometry(operator, atm, bas, env, coords, origin, nao, cart=True, *, shell_slice=None,
