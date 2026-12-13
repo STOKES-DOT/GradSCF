@@ -11,7 +11,7 @@ from ..scf.reference import (reference_from_source, unrestricted_reference_from_
                              is_unrestricted_source, RestrictedReference, UnrestrictedReference)
 from .types import MPConfig
 from .mp2 import run_mp, evaluate_mp2
-from .integrals import from_orbitals
+from .integrals import _host_table, from_orbitals
 from ._memory import preparation_bytes
 from ..scf.facade import RKS, UKS
 
@@ -47,6 +47,13 @@ class MP:
         self.corrections = self.wavefunction_coefficients = self.space = None
 
     def kernel(self):
+        table = _host_table(self.mf)
+        if table is not None:
+            with jax.default_device(getattr(self.mf.mo_coeff, "device", None)):
+                return self._kernel(table)
+        return self._kernel(None)
+
+    def _kernel(self, host):
         self.converged = False
         self.result = None
         self.e_corr = self.e_tot = self.e2 = self.e3 = self.t2 = None
@@ -57,7 +64,11 @@ class MP:
         explicit = isinstance(self.mf, (RestrictedReference, UnrestrictedReference))
         if not explicit and not isinstance(self.mf, (RKS, UKS)):
             raise NotImplementedError("MP requires RHF/UHF or explicit MO references")
-        if not explicit:
+        if host is not None:
+            if self._unrestricted or series or cfg.order != 2:
+                raise NotImplementedError("Host RI supports restricted MP2 only")
+            self.mf._check_reference_source(allow_host_ri=True)
+        elif not explicit:
             self.mf._check_reference_source()
         nmo = (np.shape(self.mf.h1[0] if self._unrestricted else self.mf.h1)[0]
                if explicit else self.mf.mo_coeff.shape[-1])
@@ -75,7 +86,8 @@ class MP:
                 from ._series_memory import history_bytes
                 future = history_bytes(self.space, cfg, jnp.float64)
             frame = prepare_scf_source(self.mf, max_memory=self.max_memory,
-                reserved_bytes=tree_storage_bytes(self.mf, self.space)+future)
+                reserved_bytes=tree_storage_bytes(self.mf, self.space, exclude=(host,))+future,
+                allow_host_ri=host is not None)
             owned = (self.mf, self.space, frame.coefficients, frame.focks,
                      frame.reference_energy, frame.ao_kwargs)
             caller = tree_storage_bytes(self.mf, self.space,
@@ -97,7 +109,7 @@ class MP:
                     frozen_gap_tol=cfg.denominator_tol, reserved_bytes=caller+future,
                     **common, **frame.ao_kwargs)
                 result = evaluate_mp2(data, cfg, max_memory=self.max_memory,
-                    reserved_bytes=tree_storage_bytes(owned, exclude=(data,)))
+                    reserved_bytes=tree_storage_bytes(owned, exclude=(data, host)))
         else:
             # Explicit MO references and canonical series keep their old chart.
             caller = tree_storage_bytes(self.mf, self.space)

@@ -8,49 +8,74 @@ from ..ao2mo import MOIntegralProvider
 from ..ao2mo.df import project_ri_windows
 
 
+def _integral_device(mean_field):
+    return getattr(getattr(mean_field, "execution_plan", None), "integral_device", "auto")
+
+
 def _auxiliary_plan(mean_field, auxiliary_basis):
     from .. import integrals
 
     spec, cart = mean_field._spec(), mean_field.mol.cart
     orbital, parameters = integrals.prepare_basis(spec, mean_field.mol.basis, cart=cart)
     auxiliary, aux_parameters = integrals.prepare_basis(spec, auxiliary_basis, cart=cart)
-    return integrals.make_auxiliary_plan(orbital, auxiliary), parameters, aux_parameters
+    plan = integrals.make_auxiliary_plan(orbital, auxiliary, integral_device=_integral_device(mean_field))
+    return plan, parameters, aux_parameters
 
 
 def auxiliary_factors(mean_field, auxiliary_basis, *, max_memory, packed=False):
     """Independent, fixed-geometry libcint RI; never rerun/change the SCF.
 
     Bound simultaneous owners before generating the packed 3c tensor.
-    Prefer the orbital device when its RI backend and workspace permit it.
+    Auto placement prefers the orbital device when its RI backend and
+    workspace permit it. A strict GPU source requires full-rank CUDA RI.
     """
     from .._memory import tree_storage_bytes, workspace_bytes, array_device
     from ..integrals.molecular.density_fitting import _ri_device, unpack_factors
     resident = tree_storage_bytes(getattr(mean_field, "_scf_inputs", None),
         getattr(mean_field, "scf_result", None), getattr(mean_field, "reference", None))
     device = array_device(mean_field.mo_energy)
-    cpu = jax.devices("cpu")[0]
-    with jax.default_device(cpu):
+    strict = _integral_device(mean_field) == "gpu"
+    if strict and getattr(device, "platform", None) != "gpu":
+        raise RuntimeError("Strict GPU GW requires GPU-resident reference orbitals.")
+    cpu = None if strict else jax.devices("cpu")[0]
+    preparation = device if strict else cpu
+    with jax.default_device(preparation):
         plan, parameters, ap = _auxiliary_plan(mean_field, auxiliary_basis)
     n, p = plan.orbital.nao, plan.auxiliary.nao
     npair = n*(n+1)//2
     unpack_workspace = 0 if packed else 2*p*n*n
     minimum = 8*(5*p*npair+unpack_workspace+8*p*p)
-    preparation = cpu
+    hybrid = plan.integral_device == "cpu" and getattr(device, "platform", None) == "gpu"
+    unpack_after_transfer = False
     if device is not None and device.platform != "cpu":
         destination = workspace_bytes(max_memory, resident_bytes=resident, device=device)
         if 8*p*(npair if packed else n*n) > destination:
             raise ValueError("RI factors exceed the destination-device memory budget before transfer")
         if minimum <= destination:
             preparation = _ri_device(device, plan)
-    available = workspace_bytes(max_memory, resident_bytes=resident, device=cpu)
-    if (minimum if preparation == cpu else 8*8*p*p) > available:
-        raise ValueError("Known RI preparation workspace exceeds max_memory; full packed 3c data cannot fit")
+        elif strict:
+            raise ValueError("Strict GPU RI preparation exceeds the destination-device memory budget.")
+        # Send only the triangle when the GPU can expand it. The host
+        # whitening path is still usable when only the final array fits.
+        unpack_after_transfer = hybrid and not packed and 8*(p*npair + unpack_workspace) <= destination
+    if not strict:
+        host_limit = getattr(mean_field.execution_plan, "max_memory", max_memory) if hybrid else max_memory
+        available = workspace_bytes(host_limit, resident_bytes=resident, device=cpu)
+        needed = minimum - (8*unpack_workspace if unpack_after_transfer else 0)
+        if (needed if preparation == cpu else 8*8*p*p) > available:
+            raise ValueError("Known RI preparation workspace exceeds max_memory; full packed 3c data cannot fit")
     with jax.default_device(preparation):
         parameters, ap = jax.device_put((parameters, ap), preparation)
         factors = plan.factors(parameters, ap)
-        if not packed:
+        if not packed and not unpack_after_transfer:
             factors = unpack_factors(factors, n)
-    return factors if device is None else jax.device_put(factors, device)
+    if device is None:
+        return factors
+    factors = jax.device_put(factors, device)
+    if unpack_after_transfer:
+        with jax.default_device(device):
+            return unpack_factors(factors, n)
+    return factors
 
 
 def starting_potential(mean_field, density, fock, hcore, *, max_memory):
@@ -191,6 +216,8 @@ def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coef
     from ..integrals.molecular.density_fitting import _ri_device
     from ._memory import plan_gw
 
+    if auxiliary_plan.integral_device == "gpu":
+        raise NotImplementedError("Strict GPU GW cannot use streamed RI with host whitening.")
     coefficients, energy, v_mf = map(jnp.asarray, (coefficients, energy, v_mf))
     if any(jnp.iscomplexobj(x) for x in (coefficients, energy, v_mf)):
         raise NotImplementedError("Native streamed RI preparation requires real orbital data")

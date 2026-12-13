@@ -73,6 +73,71 @@ Its defaults match the existing `dft.RKS(mol, xc="hf")` object (including
 RKS HF configuration remains valid; examples use `scf.RHF` to identify the
 physical reference explicitly. Use RKS for configurable XC.
 
+## Molecular execution and storage
+
+The high-level SCF objects expose an immutable `mf.execution_plan` snapshot.
+Placement is per calculation. Changing it invalidates a previously solved
+reference. Use an FP64 JAX installation and build the
+[CUDA extensions](src/gradscf/integrals/_native/README.md#cuda-direct-jk)
+for the GPU cases.
+
+```python
+from gradscf import gto, scf, dft, mp
+
+mol = gto.M(atom="O 0 0 0; H 0 -.757 .587; H 0 .757 .587", basis="def2-svp")
+cpu = scf.RHF(mol, execution_device="cpu").direct_scf().run()
+gpu = dft.RKS(mol, xc="b3lyp", execution_device="gpu", strict_gpu=True,
+              jk_backend="direct", grids_level=1, max_gpu_memory=24000).run()
+mixed = scf.RHF(mol, execution_device="hybrid", max_memory=64000,
+                max_gpu_memory=24000, integral_storage="auto")
+mixed.density_fit("def2-universal-jkfit").run()
+post = mp.MP2(mixed, with_t2=False).run()
+```
+
+| Controls | Molecular integral evaluation | SCF computation |
+|---|---|---|
+| `execution_device="cpu"` | CPU | CPU. Set `JAX_PLATFORMS=cpu` before importing JAX for a CPU-only process. |
+| `execution_device="gpu", strict_gpu=True` | JAX device one-electron moments, native CUDA direct Coulomb or full-rank explicit RI | GPU. Unsupported SCF integral routes raise. |
+| `execution_device="hybrid"` | CPU libcint including direct shell contraction. Fixed explicit RI is generated and whitened on CPU. | GPU, including the XC grid and matrix contractions. Live RI geometry AD uses CPU integral products and a device-side differentiable metric solve. |
+| Existing `"auto"` or `"gpu"` without strict mode | Preserve automatic routing and permitted CPU bridges | Follow the existing device preference. |
+
+Strict routing covers molecular SCF integral evaluation, including s–g
+Cartesian and real spherical functions. Choose direct J/K or specify an
+auxiliary basis. Full ERI, range-separated exchange, the atomic UHF guess,
+local HFX features and external functional callbacks are outside this
+contract. The direct GPU path supports density and geometry response through
+second order. Use CPU or hybrid for differentiated direct basis parameters.
+Unsupported basis transposes raise and a nonzero dynamic basis tangent in
+strict direct J/K produces a nonfinite result. Strict RI requires squared
+Cholesky pivots above the configured threshold. A failed rank check raises
+in eager evaluation or yields NaNs under JIT.
+
+The scope is numerical integral placement. Python orchestration, basis and
+grid templates, scalar checks and some downstream method-specific
+preparation can still use the host. A strict SCF source does not certify an
+arbitrary post-HF method as GPU-only. Native AO-to-MO requests inherit the
+direct provider policy. Strict independent GW fitting requires an eligible
+device fit. The host-whitened streamed GW option is unavailable in strict
+mode.
+
+Both memory controls use decimal MB. `max_memory` budgets host work.
+`max_gpu_memory` budgets known device working arrays and defaults to
+`max_memory` on explicit GPU or hybrid runs. The planner reserves space for
+runtime work. Neither number limits driver, compilation or allocator RSS.
+In explicit auxiliary RI, `integral_storage` controls the whitened factors.
+
+- `"device"` keeps the full three-index array on the compute device.
+- `"packed"` retains triangular AO pairs and expands bounded auxiliary
+  tiles during contractions.
+- `"host"` streams fixed packed factors from CPU memory for hybrid RHF/RKS
+  or UHF/UKS. Restricted RI-MP2 can project occupied–virtual factors in
+  tiles. Its Qov output must fit on the device. General reference export,
+  moving-basis derivatives and unrestricted host-factor MP2 are unsupported.
+- `"auto"` chooses a fitting layout in that order under managed budgets.
+  Host residency is only considered for eligible fixed hybrid inputs.
+  Explicit storage choices that exceed the budget fail without changing
+  the requested physical model.
+
 ## Explicit molecular density fitting
 
 ```python
@@ -86,7 +151,7 @@ explicit auxiliary fits in RHF/RKS, UHF/UKS and GHF/GKS can generate
 two- and three-center Coulomb integrals on the GPU. Use
 `.density_fit("def2-universal-jkfit", only_dfj=True)` for fitted J and
 direct exact exchange. The metric rank decision and factorization stay
-on the CPU for ordinary eager SCF. Set `execution_device="cpu"` to run
+on the CPU for ordinary eager SCF without strict GPU mode. Set `execution_device="cpu"` to run
 on the CPU.
 
 For coordinate AD, `ri.evaluate_geometry(p, aux)` returns the raw metric

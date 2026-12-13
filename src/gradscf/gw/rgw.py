@@ -28,6 +28,7 @@ import numpy as np
 from gradscf.integrals.molecular.factorization import eri_pair_matrix_to_df_factors
 from .g0w0 import g0w0_cd_restricted, _run_g0w0_numerics, _mo_factors, _requested_orbitals, _window_indices
 from .evgw import evgw_cd_restricted
+from .integrals import _integral_device
 from ..scf.reference import reference_state_signature, _array_signature
 from .._memory import DEFAULT_MAX_MEMORY_MB
 
@@ -154,11 +155,15 @@ class GW:
         self._dipole_ao = None
 
     def _source_signature(self):
+        from ..integrals.molecular.host_ri import HostRIFactors
+
         mf = self._scf
         result = getattr(mf, "scf_result", None)
         inputs = getattr(mf, "_scf_inputs", None)
         if result is None or inputs is None or not mf.converged:
             raise RuntimeError("Run and converge the restricted SCF before GW")
+        if isinstance(getattr(inputs, "df_factors", None), HostRIFactors):
+            raise NotImplementedError("Host-resident RI supports SCF only. Use packed device factors for GW.")
         if mf._cached_scf_key != mf._scf_signature():
             raise RuntimeError("SCF inputs changed; run SCF and GW again")
         arrays = [
@@ -260,7 +265,8 @@ class GW:
             from ..scf.builders import complete_restricted_response_inputs
 
             completed = complete_restricted_response_inputs(
-                mf._scf_inputs, mf._spec(), mf.mol.basis, cart=mf.mol.cart
+                mf._scf_inputs, mf._spec(), mf.mol.basis, cart=mf.mol.cart,
+                config=mf._config() if hasattr(mf, "_config") else None,
             )
             self._dipole_ao = completed.dipole_integrals
         ao_factors = self._ao_factors
@@ -312,6 +318,9 @@ class GW:
         factors = getattr(inputs, "df_factors", None) if inputs is not None else None
         if factors is not None:
             return factors
+        if _integral_device(self._scf) == "gpu":
+            raise NotImplementedError("Strict GPU GW does not support host ERI factorization. "
+                                      "Use an explicit auxiliary basis or conventional GW.")
         pair = getattr(inputs, "eri_pair_matrix", None) if inputs is not None else None
         if pair is None:
             eri = getattr(inputs, "eri", None) if inputs is not None else None
@@ -322,7 +331,7 @@ class GW:
                 "GW requires low-rank ERI factors or the packed ERI pair "
                 "matrix on the mean-field object; neither was found."
             )
-        nao = int(np.asarray(self._scf.mo_coeff).shape[0])
+        nao = int(self._scf.mo_coeff.shape[0])
         return eri_pair_matrix_to_df_factors(pair, nao=nao, tol=1e-12)
 
     def conventional(self):
@@ -346,19 +355,23 @@ class GW:
             if value is not None:
                 return {name: value}
         mol = getattr(mean_field, "mol", None)
+        route = _integral_device(mean_field)
         if not getattr(mol, "cart", True):
             from ..integrals import make_plan, prepare_basis
             from ..integrals.backends.native.jk import NativeDirectBasis
 
             topology, parameters = prepare_basis(mean_field._spec(), mol.basis, cart=mol.cart)
-            return {"direct_basis": NativeDirectBasis(make_plan(topology), parameters)}
+            return {"direct_basis": NativeDirectBasis(make_plan(topology), parameters,
+                                                      integral_device=route)}
         # Keep learned contraction/exponent values and their AO normalization;
         # a named molecular basis need not describe the actual SCF basis.
         from ..integrals.libcint import bind_cartesian
         basis = getattr(inputs, "basis", None)
         if basis is None:
             raise RuntimeError("Conventional GW requires the actual AO basis or a native/packed Coulomb source")
-        return {"direct_basis": bind_cartesian(basis).direct()}
+        provider = bind_cartesian(basis).direct()
+        primitive = replace(provider.primitive_basis, integral_device=route)
+        return {"direct_basis": replace(provider, primitive_basis=primitive)}
 
     def density_fit(self, auxbasis="def2-universal-jkfit", *, packed=False, streamed=False):
         """Use independent fixed-geometry RI of the converged SCF reference.
@@ -373,6 +386,8 @@ class GW:
             raise ValueError("packed and streamed must be booleans")
         if packed and streamed:
             raise ValueError("Select one representation with packed or streamed")
+        if streamed and _integral_device(self._scf) == "gpu":
+            raise NotImplementedError("Strict GPU GW cannot use streamed RI with host whitening.")
         self._conventional = False
         self.auxbasis = auxbasis
         self._packed_ri, self._streamed_ri = packed, streamed

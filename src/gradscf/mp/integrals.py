@@ -1,10 +1,12 @@
 """Canonical MP blocks; frozen cores still contribute to the HF Fock and energy."""
+from contextlib import nullcontext
 from numbers import Integral
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 
+from ..integrals.molecular.host_ri import HostRIFactors
 from gradscf._memory import (DEFAULT_MAX_MEMORY_MB, resolve_memory_mb, tree_storage_bytes,
                              validate_reserved_bytes, workspace_bytes)
 from gradscf.ao2mo import (MOIntegralProvider, validate_integrals, validate_unrestricted_integrals,
@@ -193,11 +195,14 @@ def from_orbitals(coefficients, focks, nocc, reference_energy, *, frozen=None,
         fr = (frozen_indices(nmo, nocc, frozen),)
     if sum(x is not None for x in (eri, eri_pair_matrix, df_factors, direct_basis)) != 1:
         raise ValueError("Supply exactly one of eri, eri_pair_matrix, df_factors, direct_basis")
-    eri, eri_pair_matrix, df_factors = (None if x is None else jnp.asarray(x)
-                                      for x in (eri, eri_pair_matrix, df_factors))
+    host = isinstance(df_factors, HostRIFactors)
+    if host and unrestricted:
+        raise NotImplementedError("Host RI supports restricted MP2 only")
+    eri, eri_pair_matrix, df_factors = (
+        x if x is None or isinstance(x, HostRIFactors) else jnp.asarray(x)
+        for x in (eri, eri_pair_matrix, df_factors))
     integral_dtype = (jnp.float64 if direct_basis is not None else
-                      jnp.asarray(next(x for x in (eri, eri_pair_matrix, df_factors)
-                                       if x is not None)).dtype)
+                      next(x.dtype for x in (eri, eri_pair_matrix, df_factors) if x is not None))
     dtype = jnp.result_type(*cs, *focks, integral_dtype)
     if jnp.issubdtype(dtype, jnp.complexfloating):
         raise NotImplementedError("MP requires real integral data")
@@ -205,7 +210,7 @@ def from_orbitals(coefficients, focks, nocc, reference_energy, *, frozen=None,
     # of the transformed interaction; native direct integrals are float64.
     original_focks = focks
     counts = tuple(tuple(map(len, _active_orbitals(nmo, no, f))) for no, f in zip(ns, fr))
-    source = (eri, eri_pair_matrix, df_factors, direct_basis)
+    source = (eri, eri_pair_matrix, None if host else df_factors, direct_basis)
     frames = sum(c.shape[0]*(o+v)+(o+v)**2+(o+v) for c, (o, v) in zip(cs, counts))
     promotions = sum(f.size for f in focks if f.dtype != dtype)
     workspace_bytes(max_memory, resident_bytes=reserved+tree_storage_bytes(cs, focks, reference_energy, source)
@@ -225,7 +230,8 @@ def from_orbitals(coefficients, focks, nocc, reference_energy, *, frozen=None,
         requests = ("Qov", "QOV") if unrestricted else ("Qov",)
         ov_factors = provider.request_many(*requests)
         blocks = None
-        finite_data = (df_factors, *ov_factors)
+        # HostRIFactors validates the fixed input once before its first tile.
+        finite_data = ov_factors if host else (df_factors, *ov_factors)
     else:
         pairs = ((0, 0), (0, 1), (1, 1)) if unrestricted else ((0, 0),)
         requests = tuple((2*a, 2*a+1, 2*b, 2*b+1) for a, b in pairs)
@@ -242,6 +248,11 @@ def from_orbitals(coefficients, focks, nocc, reference_energy, *, frozen=None,
                            orbital_basis="noncanonical", frozen_gap_tol=frozen_gap_tol))
 
 
+def _host_table(source):
+    table = getattr(getattr(source, "_scf_inputs", None), "df_factors", None)
+    return table if isinstance(table, HostRIFactors) else None
+
+
 def from_scf(source, *, frozen=None, frozen_gap_tol=1e-10, max_memory=None, reserved_bytes=0):
     """Reuse current converged HF Focks and AO data without rebuilding J/K.
 
@@ -251,12 +262,22 @@ def from_scf(source, *, frozen=None, frozen_gap_tol=1e-10, max_memory=None, rese
     UKS already owns a solved reference payload; it is read directly without
     invoking a reference builder. Legacy restricted JAX direct inputs retain
     their small-system packed AO reference path after a construction preflight.
+    Fixed RHF host factors stream through AO-to-MO on the orbital device.
+    The resulting occupied-virtual panel must fit the device budget.
     """
     max_memory = resolve_memory_mb(max_memory, source)
     reserved_bytes = validate_reserved_bytes(reserved_bytes)
-    data = prepare_scf_source(source, max_memory=max_memory, reserved_bytes=reserved_bytes)
-    caller = reserved_bytes+tree_storage_bytes(source, exclude=(data.coefficients, data.focks,
-                                                               data.reference_energy, data.ao_kwargs))
-    return from_orbitals(data.coefficients, data.focks, data.nocc, data.reference_energy,
-                         frozen=frozen, frozen_gap_tol=frozen_gap_tol,
-                         max_memory=max_memory, reserved_bytes=caller, **data.ao_kwargs)
+    host = _host_table(source)
+    context = jax.default_device(source.mo_coeff.device) if host is not None else nullcontext()
+    with context:
+        data = prepare_scf_source(source, max_memory=max_memory, reserved_bytes=reserved_bytes,
+                                  allow_host_ri=host is not None)
+        caller = reserved_bytes+tree_storage_bytes(source, exclude=(data.coefficients, data.focks,
+                                                                   data.reference_energy, data.ao_kwargs))
+        result = from_orbitals(data.coefficients, data.focks, data.nocc, data.reference_energy,
+                               frozen=frozen, frozen_gap_tol=frozen_gap_tol,
+                               max_memory=max_memory, reserved_bytes=caller, **data.ao_kwargs)
+        if host is not None:
+            # A temporary SCF source may release the weak callback owner on return.
+            jax.block_until_ready(result.factors)
+        return result

@@ -91,6 +91,33 @@ point's owner. Set `GRADSCF_NATIVE_THREADS=4` to let up to four XLA CPU
 workers process disjoint tiles. Each worker reuses tile-local distances
 and products. Both native partitions evaluate every atom pair.
 
+## Molecular device selection
+
+See [the execution and storage API](../../../../API.md#molecular-execution-and-storage).
+The low-level `integral_device` policy is static PyTree metadata. `auto`
+retains the established lowering choices. `cpu` permits an explicit host
+bridge for a GPU consumer. `gpu` rejects unavailable routes instead of
+executing the host branch. The policy is carried by direct providers and
+auxiliary plans, including their derivative and supported AO-to-MO routes.
+
+In strict molecular SCF, `backends/native/one_electron.py` evaluates
+overlap, kinetic, point-nucleus attraction and dipole matrices on device.
+The kernel works on triangular primitive pairs, batches nuclei, and uses
+Hermite moments with FP64 Boys functions. It descends from a positive
+series at small arguments and uses upward recursion in the upper tail.
+The Boys JVP uses the next order. Recomputing the pair tiles under AD
+bounds the saved recurrence data. The kernel reuses the existing normalized
+basis representation and the Cartesian-to-real-spherical transformation
+through g. The CPU FFI described below remains the default for the raw
+operator API.
+
+The storage design draws on the distinction between resident and staged
+three-center factors in [GPU4PySCF DF](https://github.com/pyscf/gpu4pyscf/blob/9cb9973888d5316653806d6926cc83067490a7ea/gpu4pyscf/df/df.py#L188-L285)
+and the grouped work buffers of [LibintX's J engine](https://github.com/ValeevGroup/libintx/blob/dd5bb8b9536c913afea3260a1ef68dae4ce1dc0e/src/libintx/gpu/jengine/md/jengine.cc#L306-L391).
+GradSCF uses JAX tile reductions and synchronous host-panel reads. Those
+references add no runtime dependencies. The native build still uses the
+pinned LibintX revision below.
+
 ## One-electron geometry pullbacks
 
 For overlap, kinetic energy, nuclear attraction, dipole and Rinv,
@@ -188,8 +215,9 @@ compute `metric = plan.metric_factor(p, aux)` once, then differentiate
 basis. The three-center products support coefficient JVPs, VJPs and
 Hessian actions, and first-order exponent JVPs and VJPs. Auxiliary
 primitive parameters and higher exponent products remain unsupported.
-The host selects the metric rank and computes its Cholesky or spectral
-factor. The ordinary CUDA path whitens packed three-center values on
+The default fixed-geometry path selects the metric rank and computes its
+Cholesky or spectral factor on the host. Strict GPU uses the full-rank
+device Cholesky contract below. The ordinary CUDA path whitens packed three-center values on
 device. [Streamed GW](../../gw/README.md#streamed-native-ri) projects
 each raw block first.
 
@@ -437,7 +465,7 @@ remains unsupported.
 
 CPU kernels provide the default integral products. The optional CUDA kernels
 above cover specific J/K, RI and slab products. Selected bounded and
-one-electron calls still use a CPU callback from CUDA. Periodic FFT/GTH
+raw one-electron calls still use a CPU callback from CUDA outside strict molecular SCF. Periodic FFT/GTH
 and spinor methods have separate interfaces.
 An explicitly requested full-s1 ERI output still requires O(nao^4) storage.
 
