@@ -59,7 +59,9 @@ def normalized_shell_coefficients(l, exponents, coefficients):
     a, c = jnp.asarray(exponents), jnp.asarray(coefficients)
     weighted = c * radial_primitive_norm(l, a)[:, None]
     metric = math.gamma(l + 1.5) / (2 * (a[:, None] + a[None, :])**(l + 1.5))
-    norm2 = jnp.einsum("pi,pq,qi->i", weighted, metric, weighted)
+    # Contract the metric first to avoid a batched outer product of
+    # coefficient columns, even for a one-primitive shell.
+    norm2 = jnp.einsum("pi,pq,qi->i", weighted, metric, weighted, optimize=[(0, 1), (0, 1)])
     return weighted / jnp.sqrt(norm2)[None, :]
 
 __all__ = ["radial_primitive_norm", "normalized_shell_coefficients"]
