@@ -53,6 +53,27 @@ Native integrals use float64. MO-coefficient and first/second coordinate product
 remain live; unsupported primitive basis-parameter and third coordinate products
 raise explicitly.
 
+## Early contraction of small MO pairs
+
+For ordinary Coulomb blocks, the CUDA planner checks whether all nonempty
+requests share two MO spaces after ERI symmetry permutations. For each
+pair of columns it forms a rank-one density `D = C_i[:, a] ⊗ C_j[:, b]`.
+Contracting legs on the same electron uses direct J. Contracting across
+electrons uses direct K. A single batch can supply both channels. JAX
+projects the remaining two legs and restores the requested axis order.
+
+The batch uses AO matrices of size `O(B * ncart**2)` for `B` pairs, plus
+the shared J/K workspace, MO intermediates and requested outputs. This
+avoids materializing a four-index AO tile for these requests. The current
+heuristic requires the CUDA v4 J/K kernel, s through g shells, 24 to 65535
+Cartesian AOs, at most 25 column pairs and sufficient workspace. Larger
+or disjoint requests use the slab planner. These limits reflect V100
+measurements and can give different tradeoffs on other hardware.
+
+The public block API is unchanged. Coefficient, projection and coordinate
+products through second order follow the same conventions as the slab
+path. Primitive basis coefficients and exponents remain fixed here.
+
 ## CUDA native-direct blocks
 
 The [optional LibintX build](../integrals/_native/README.md#cuda-direct-jk)

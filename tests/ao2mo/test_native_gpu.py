@@ -20,7 +20,10 @@ from gradscf.integrals.backends.native.jk import NativeDirectBasis
 
 
 @pytest.mark.parametrize("high,cart", [(False, False), (True, False), (True, True)])
-def test_native_ao2mo_cuda_coefficient_and_coordinate_hvp(high, cart):
+def test_native_ao2mo_cuda_coefficient_and_coordinate_hvp(high, cart, monkeypatch):
+    # Exercise the bounded slab itself even when narrow MO pairs are eligible.
+    from gradscf.ao2mo import native
+    monkeypatch.setattr(native, "_EARLY_PAIR_LIMIT", 0)
     cpu, gpu = jax.devices('cpu')[0], jax.devices('gpu')[0]
     with jax.default_device(cpu):
         # Distinct g centers, multiple contractions, and all angular momenta.
