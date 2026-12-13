@@ -205,3 +205,29 @@ def test_restricted_gga_grid_response_uses_shell_values_and_spatial_gradients(mo
     for candidate, oracle in zip(jax.tree_util.tree_leaves(actual),
                                  jax.tree_util.tree_leaves(expected)):
         np.testing.assert_allclose(candidate, oracle, rtol=5e-10, atol=5e-10)
+
+
+def test_checkpointed_grid_second_response_preserves_ffi_jvp():
+    """Nested AD of a streamed response must retain the native shell rule."""
+    basis, inputs, _, transform = _shell_fixture(dtype=jnp.float64)
+    coords = inputs[0]
+    grid = AOGrid.from_basis(basis, coords, jnp.linspace(.1, .2, len(coords)),
+                             block_size=3, ao_transform=transform, shell_projection=True)
+
+    def response(provider):
+        def energy(t):
+            moving = replace(provider, coords=provider.coords + t*jnp.array([.2, -.1, .3]))
+
+            def local(total, ao, deriv, lap, points, weights):
+                rho = jnp.sum(ao**2 + .1*deriv[1]**2, axis=-1)
+                return total + jnp.dot(weights, jnp.sin(rho))
+
+            return moving.reduce(local, jnp.asarray(0.), deriv=1)
+
+        first = lambda x: jax.jvp(energy, (x,), (1.,))[1]
+        return tuple(jax.jvp(fn, (.01,), (1.,))[1] for fn in (first, jax.grad(energy)))
+
+    actual = jax.jit(response)(grid)
+    expected = jax.jit(response)(replace(grid, shell_layout=None))
+    np.testing.assert_allclose(actual, expected, rtol=1.e-9, atol=1.e-10)
+    np.testing.assert_allclose(actual[0], actual[1], rtol=1.e-9, atol=1.e-10)

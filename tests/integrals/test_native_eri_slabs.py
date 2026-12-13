@@ -325,3 +325,24 @@ def test_native_dynamic_eri_slab_basis_environment_derivative_is_explicitly_unsu
     loss = lambda e: geometry.evaluate_eri_slab(atm, bas, e, coords, bounds, shape).sum()
     with pytest.raises(NotImplementedError, match="(?i)(basis|exponent|coefficient)"):
         jax.grad(loss)(env)
+
+
+@pytest.mark.parametrize("leading_pad", [0, 2])
+def test_slab_unmodified_inner_strides(leading_pad):
+    top, coords, _, value, reference, _ = _problem(basis=D_BASIS)
+    bounds = jnp.asarray(GENERAL, dtype=jnp.int32)
+    sizes = _axis_sizes(top, GENERAL)
+    shape = (sizes[0]+leading_pad, *sizes[1:])
+    expected = reference(coords, GENERAL)[tuple(slice(n) for n in sizes)]
+    actual = jax.jit(lambda r: value(r, bounds, shape))(coords)
+    np.testing.assert_allclose(actual[:sizes[0]], expected, atol=3e-12, rtol=3e-11)
+    np.testing.assert_array_equal(actual[sizes[0]:], 0.)
+
+
+def test_cuda_window_plan_limits_metadata_and_repeated_scans():
+    from gradscf.integrals.backends.native.autodiff.libintx_slab import supports_slab
+
+    assert supports_slab(40, (40, 10, 10, 40))
+    assert not supports_slab(40, (40, 1, 1, 40))
+    assert not supports_slab(2, (2, 2, 1, 2))
+    assert not supports_slab(65536, (65536, 32768, 32768, 65536))

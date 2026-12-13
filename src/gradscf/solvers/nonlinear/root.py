@@ -1,5 +1,9 @@
 """Implicit differentiation of a converged root supplied by a caller."""
+from functools import partial
+
 import jax
+from jax.custom_derivatives import SymbolicZero
+
 from ..diagnostics import require_converged_derivative
 from ..linear.implicit import checked_linear_solve
 from ..types import LinearSolverConfig
@@ -29,6 +33,23 @@ def attach_root(residual, solution, *, config=None, tangent_solve=None, converge
         solve=lambda _residual, _initial: seed, tangent_solve=tangent_solve)
 
 
+def _parameter_jvp(function, inputs, tangents):
+    """Keep inactive parameters as live primals, including under outer AD."""
+    leaves, tree = jax.tree.flatten(inputs)
+    directions = tree.flatten_up_to(tangents)
+    active = [i for i, direction in enumerate(directions)
+              if not isinstance(direction, SymbolicZero)]
+
+    def evaluate(*values):
+        current = leaves.copy()
+        for i, value in zip(active, values):
+            current[i] = value
+        return function(jax.tree.unflatten(tree, current))
+
+    return jax.jvp(evaluate, tuple(leaves[i] for i in active),
+                   tuple(directions[i] for i in active))[1]
+
+
 def stationary_value(function, solution, parameters, *, converged=True):
     """Evaluate a scalar stationary objective with its envelope differential.
 
@@ -46,11 +67,13 @@ def stationary_value(function, solution, parameters, *, converged=True):
     def value(state, inputs):
         return function(state, inputs)
 
-    @value.defjvp
+    @partial(value.defjvp, symbolic_zeros=True)
     def value_jvp(primals, tangents):
         state, inputs = primals
         _, dinputs = tangents
-        tangent = jax.jvp(lambda p: function(state, p), (inputs,), (dinputs,))[1]
+        # Passing materialized zeros into jvp would schedule derivatives of
+        # fixed basis parameters when saving a geometry pullback.
+        tangent = _parameter_jvp(lambda p: function(state, p), inputs, dinputs)
         return value(state, inputs), tangent
 
     return require_converged_derivative(value(solution, parameters), converged)

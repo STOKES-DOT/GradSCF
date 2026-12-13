@@ -1,16 +1,18 @@
-"""Small independent native direct/dense SCF parity for all six facades."""
+"""Small independent native direct/dense SCF parity for all eight facades."""
 import numpy as np
 import pytest
 from gradscf import gto,scf,dft
 
-@pytest.mark.parametrize('method',['RHF','UHF','GHF','RKS','UKS','GKS'])
+@pytest.mark.parametrize('method',['RHF','UHF','GHF','ROHF','RKS','UKS','GKS','ROKS'])
 def test_direct_dense_scf(method):
-    opened=method[0] in 'UG'
+    opened=method.startswith(('U','G','RO'))
     mol=gto.M(atom='Li 0 0 0; H 0 0 1.6',basis='sto-3g',cart=True,
               charge=1 if opened else 0,spin=1 if opened else 0)
     constructor=getattr(dft if method.endswith('KS') else scf,method)
     options=dict(conv_tol=1e-10,max_cycle=100,max_memory=1024.)
-    if method.endswith('KS'):options['xc']='pbe'
+    if method.endswith('KS'):
+        pytest.importorskip("jax_xc")
+        options['xc']='pbe'
     dense=constructor(mol,**options)
     direct=constructor(mol,**options).direct_scf()
     direct.direct_scf_tol=1e-12;direct.direct_scf_workers=2

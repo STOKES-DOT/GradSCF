@@ -94,12 +94,11 @@ def test_spherical_pbe_facade_matches_pyscf_on_shared_grid(method, charge, spin,
     mol = _pyscf_molecule(charge=charge, spin=spin)
     from pyscf import dft as pdft
 
-    options = {"jk_backend": "direct"} if method != "ROKS" else {}
     mf = getattr(dft, method)(
         gto.M(atom=ATOM, basis=BASIS, charge=charge, spin=spin),
         xc="pbe", grids_level=0, grid_block_size=block_size, max_cycle=100,
         init_guess="hcore", conv_tol=1e-10, conv_tol_density=1e-8,
-        conv_tol_grad=1e-7, **options,
+        conv_tol_grad=1e-7, jk_backend="direct",
     ).run()
     assert mf.converged
     inputs = mf._scf_inputs

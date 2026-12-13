@@ -248,11 +248,11 @@ def _minimize(*, method, overlap, hcore, eri, nuclear_repulsion, ao, ao_deriv1,
               gradient_tolerance, gradient_mode, differentiation, orthonormalize_initial,
               eri_lr=None, dispersion_energy=None, grid_ao=None,
               direct_basis=None, direct_scf_tol=0.0, direct_scf_workers=1,
-              max_memory=None, reserved_bytes=0):
+              max_memory=None, reserved_bytes=0, orbital_cholesky=None):
     maximum = None if max_memory is None else validate_memory_mb(max_memory)
     reserved = validate_reserved_bytes(reserved_bytes)
     sources = (overlap, hcore, eri, nuclear_repulsion, ao, ao_deriv1, grid_weights,
-               mo_coeff, mo_occ, eri_lr, dispersion_energy, grid_ao, direct_basis)
+               mo_coeff, mo_occ, eri_lr, dispersion_energy, grid_ao, direct_basis, orbital_cholesky)
     jk_backend = 'direct' if direct_basis is not None else 'full'
     if direct_basis is not None:
         if method == 'gks':
@@ -335,6 +335,12 @@ def _minimize(*, method, overlap, hcore, eri, nuclear_repulsion, ao, ao_deriv1,
         type(direct_basis) in (NativeDirectBasis, ProjectedNativeDirectBasis))
     dimension, rotate, density_from, evaluate, energy = _problem_functions(
         method, xc_spec, collinear, topology, uks_config=uks_config)
+    if orbital_cholesky is not None:
+        if (method != "roks" or not preserve_seed or topology[0] != topology[1]
+                or direct_scf_tol != 0 or not known_variational or dimension == 0):
+            raise ValueError("Orbital factors require unscreened closed-shell direct reference response.")
+        if orbital_cholesky.shape != (dimension, dimension) or orbital_cholesky.dtype != coeff.dtype:
+            raise ValueError("Orbital factor shape or dtype does not match the rotation space.")
     diagonal = (_gap_function(method, topology, density_from, evaluate)
         if dimension > 32 and method in {'uks', 'roks'}
         and xc_type(local_xc_spec(xc_spec)) == 'HF' else None)
@@ -401,8 +407,24 @@ def _minimize(*, method, overlap, hcore, eri, nuclear_repulsion, ao, ao_deriv1,
         memory = ({} if maximum is None else dict(max_memory=maximum,
             reserved_bytes=reserved+tree_storage_bytes(sources, coeff, metric, initial, initial_energy, forward,
                 exclude=(args, anchor, origin, reference_metric)), operator_min_bytes=native))
-        angles = attach_scf_backward(root_inputs, solution=origin, residual=residual,
-                                     config=config, converged=stationary, **memory)
+        if orbital_cholesky is None:
+            angles = attach_scf_backward(root_inputs, solution=origin, residual=residual,
+                                         config=config, converged=stationary, **memory)
+        else:
+            from ..solvers.nonlinear import attach_root
+            from ..solvers.linear.implicit import checked_linear_solve
+            from ..solvers.types import LinearSolverConfig
+
+            # A stopped factor only accelerates numerical solves. The live
+            # Jacobian remains responsible for residual checks and higher AD.
+            linear = LinearSolverConfig(method="direct", rtol=config.tolerance,
+                                        max_dense=dimension)
+
+            def solve(operator, rhs):
+                return checked_linear_solve(operator, rhs, config=linear,
+                    cholesky=orbital_cholesky, converged=stationary, **memory)[0]
+
+            angles = attach_root(lambda x: residual(x, root_inputs), origin, tangent_solve=solve)
         final = rotate(angles, _orthonormalize(anchor, metric, reference_metric=reference_metric))
     elif config.mode == 'implicit':
         final = _orthonormalize(jax.lax.stop_gradient(final), metric,
@@ -466,8 +488,13 @@ def minimize_roks_from_integrals(*, overlap, hcore, eri, nuclear_repulsion, ao, 
     gradient_mode=None, differentiation=None, orthonormalize_initial=False,
     eri_lr=None, dispersion_energy=None, grid_ao=None,
     direct_basis=None, direct_scf_tol=0.0, direct_scf_workers=1,
-    max_memory=None, reserved_bytes=0):
-    """ROHF/ROKS shared spatial orbitals; see ``minimize_uks_from_integrals``."""
+    max_memory=None, reserved_bytes=0, orbital_cholesky=None):
+    """ROHF/ROKS shared spatial orbitals; see ``minimize_uks_from_integrals``.
+
+    A lower Cholesky factor of the energy-angle Hessian may be supplied
+    for a stationary unscreened direct closed-shell reference. It is used
+    only at this anchor. Both linear solves check the original operator.
+    """
     return _minimize(method='roks', collinear='col', **locals())
 
 

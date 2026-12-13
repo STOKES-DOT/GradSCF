@@ -71,6 +71,8 @@ def unrestricted_reference_from_source(source, *, max_memory=None, reserved_byte
         raise ValueError("Post-HF requires integer occupations, occupied orbitals first in each spin channel")
     if factors is not None:
         kwargs = {"df_factors": factors}
+    elif isinstance(source, ROKS) and inputs.direct_basis is not None:
+        kwargs = {"direct_basis": inputs.direct_basis}
     elif eri is not None:
         kwargs = {"eri" if jnp.ndim(eri) == 4 else "eri_pair_matrix": eri}
     else:

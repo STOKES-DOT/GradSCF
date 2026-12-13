@@ -26,7 +26,7 @@ Molecular `gto.M` defaults to real spherical AOs (`cart=False`). Set
 `cart=True` to use the Cartesian basis convention, including when supplying
 Cartesian AO tensors or using legacy local HFX grid features. Local AO
 screening on a basis with d or higher shells currently requires `cart=True`.
-The molecular spherical XC grid supports s, p, d and f shells.
+The molecular spherical XC grid supports s, p, d, f and g shells.
 
 ## Ownership and naming
 
@@ -73,6 +73,80 @@ Its defaults match the existing `dft.RKS(mol, xc="hf")` object (including
 RKS HF configuration remains valid; examples use `scf.RHF` to identify the
 physical reference explicitly. Use RKS for configurable XC.
 
+## Explicit molecular density fitting
+
+```python
+from gradscf import scf
+
+mf = scf.RHF(mol, execution_device="gpu").density_fit("def2-universal-jkfit").run()
+```
+
+With the [optional CUDA build](src/gradscf/integrals/_native/README.md#cuda-auxiliary-ri),
+explicit auxiliary fits in RHF/RKS, UHF/UKS and GHF/GKS can generate
+two- and three-center Coulomb integrals on the GPU. Use
+`.density_fit("def2-universal-jkfit", only_dfj=True)` for fitted J and
+direct exact exchange. The metric rank decision and factorization stay
+on the CPU for ordinary eager SCF. Set `execution_device="cpu"` to run
+on the CPU.
+
+For coordinate AD, `ri.evaluate_geometry(p, aux)` returns the raw metric
+and packed 3c values. `ri.geometry_factors(p, aux)` propagates both
+through a differentiable Cholesky solve. These are methods of
+`integrals.make_auxiliary_plan(orbital, auxiliary)`. The SCF input
+builders use the latter when coordinates are traced with analytic
+geometry enabled. This requires full auxiliary rank and fixed primitive
+parameters. The stateful SCF `.run()` and `.nuc_grad_method()` APIs
+retain their existing restrictions. See the [RI derivative
+contract](src/gradscf/integrals/_native/README.md#ri-coordinate-products).
+
+For a selected pair of real MO spaces with live shell centers and
+coefficients, use the projected integral interface.
+
+```python
+qov = ri.geometry_mo_factors(p, aux, c_occ, c_vir)
+```
+
+This returns whitened `(naux, nocc, nvir)` factors. Both orbital and
+auxiliary centers must follow the geometry supplied by the caller.
+Rebuild the [native extension](src/gradscf/integrals/_native/README.md#ri-coordinate-products)
+for the new derivative kernels. The full-rank condition also applies here.
+
+## Named MO blocks
+
+```python
+from gradscf import ao2mo
+
+mo = ao2mo.MOIntegralProvider({"o": c_occ, "v": c_vir}, df_factors=factors)
+qov, ovov = mo.request_many("Qov", "ovov")
+```
+
+Use metric-whitened AO factors for `df_factors`. A single `mo.request("Qov")`
+returns one array. Use `request_many` to reuse work in a JAX trace.
+Each provider belongs to one orbital frame. See the
+[AO2MO guide](src/gradscf/ao2mo/README.md#named-integral-requests)
+for supported representations and cache lifetimes.
+
+## Direct restricted open-shell SCF
+
+ROHF and high-spin ROKS use a common set of real spatial orbitals. The
+default is `jk_backend="full"`. Set `jk_backend="direct"` or call
+`.direct_scf()` before running to use shell-direct J/K without storing
+a full or packed AO ERI tensor.
+
+```python
+from gradscf import dft, gto, scf
+
+mol = gto.M(atom="Li 0 0 0; H 0 0 3", unit="Bohr", charge=1, spin=1, basis="sto-3g")
+hf = scf.ROHF(mol, jk_backend="direct", direct_scf_workers=4).run()
+ks = dft.ROKS(mol, xc="b3lyp", direct_scf_tol=1e-12).direct_scf().run()
+```
+
+The direct build uses the current spin densities in each iteration.
+ROHF and global hybrids batch both spin blocks. Semilocal ROKS requests
+only Coulomb for the total density. The screening threshold defaults to
+zero. The restricted open-shell solver does not support RI, range-separated
+exchange or the closed-shell excited-state response interface.
+
 ## Solved references
 
 `mf.to_reference()` reuses the converged RHF/UHF or RKS/UKS solution and integral inputs,
@@ -117,6 +191,54 @@ External periodic `dft.Functional` models may supply `q_energy_fn` to define a
 real per-cell energy for `D + Z_q + Z_q†`. `dfpt.DFPT(mf, q=q)` then derives the
 finite-q kernel by AD and retains model/reference derivatives. A diagonal-k
 energy alone is insufficient. See [the finite-q contract](src/gradscf/dfpt/FINITE_Q.md#external-energy-functionals).
+
+## Local full TDDFT energy derivatives
+
+For a converged, real, closed-shell RHF or RKS calculation, use the bounded
+dense response helper for nuclear gradients and second derivatives. It
+requires an unscreened direct J/K response (`direct_scf_tol=0.`), FP64,
+and a stable reference. The current geometry adapter accepts HF, LDA and
+GGA including global hybrids. Rebuild it after changing the reference.
+
+```python
+import numpy as np
+from gradscf_tools.tddft_response import TDDFTGeometry
+
+td = TDDFTGeometry(mf)
+weights = np.eye(3)  # Three isolated singlet roots in energy order
+values, gradients = td.derivatives(weights)   # E0 followed by three gaps
+s1_gradient = gradients[0] + gradients[1]
+hessians = td.total_hessians(weights)         # (3, 3*natoms, 3*natoms)
+s1_hv = td.total_hessian_vector([1.], direction)  # direction has shape (natoms, 3)
+```
+
+`derivatives(weights, batch_size=4)` shares direct J/K and one-electron
+integral blocks across groups of output gradients. Set `batch_size=1` to minimize memory.
+For an existing JAX pullback, `jax.vmap(pull)(cotangents)` uses the same
+fusion when the basis, density and screening reference are shared.
+[Optional CUDA direct J/K](src/gradscf/integrals/_native/README.md#cuda-direct-jk)
+supports screened values and first and second geometry products in Cartesian
+and real spherical AOs through g. The dense orbital factor in this particular
+geometry helper still requires a zero screening threshold.
+
+For an isolated molecule with a co-moving basis and grid, pass
+`use_translation=True` to `total_hessians` to reconstruct the final atom's
+rows and columns by translational invariance. The default evaluates every
+upper triangular element independently.
+
+Energies use Hartree and distances use bohr. Each row of the weight matrix
+defines a fixed linear combination of excitation gaps. Total-energy products
+apply the same weights to the corresponding excited-state total energies.
+For a single downstream loss, `values, pull = td.linearize(weights)` allows
+`pull(cotangent)[0]` to contract all outputs in one reverse pass.
+
+An unresolved cluster must receive equal weights within each row. For an
+isolated S1/S2 cluster, use `[[0.5, 0.5]]` for the centroid. An omitted
+column has zero weight, so a truncated cluster is rejected. The lower-level
+`gradscf.tddft.RPAEnergyResponse` also accepts a complete stable RPA spectrum
+and a differentiable TDHF row action. Its local expansion is valid through
+second order at the supplied reference only. The usual matrix-free energy
+solver retains its existing interface and derivative semantics.
 
 ## Migration scope
 

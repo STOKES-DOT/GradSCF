@@ -114,17 +114,19 @@ def _implicit_frame(apply, basis, *, config, valid, isolated=False, budget=None)
         def tangent_solve(operator, rhs):
             # The root's Jacobian has independent n-dimensional column blocks.
             # Keep the existing checked solve and max_dense bound per root.
-            def column(index, value):
+            def column(operator, index, value):
                 def action(vector):
                     block = jnp.zeros_like(rhs).at[:, index].set(vector)
                     return operator(block)[:, index]
                 return checked_linear_solve(action, value, config=planned,
                                             converged=valid, **memory)[0]
             if budget is None:
-                return jax.vmap(column, in_axes=(0, 1), out_axes=1)(jnp.arange(k), rhs)
-            # Keep this loop inside the original single custom_root tangent
-            # solve: moving spectral roots into a scan loses higher response.
-            return jax.lax.map(lambda i: column(i, rhs[:, i]), jnp.arange(k)).T
+                return jax.vmap(partial(column, operator), in_axes=(0, 1), out_axes=1)(jnp.arange(k), rhs)
+            # Keep the serial column loop inside the implicit solve. Reverse
+            # mode then solves the transposed operator one column at a time.
+            def solve(op, values):
+                return jax.lax.map(lambda i: column(op, i, values[:, i]), jnp.arange(k)).T
+            return jax.lax.custom_linear_solve(operator, rhs, solve=solve, transpose_solve=solve)
 
         correction = attach_root(residual, seed, config=planned,
             tangent_solve=tangent_solve, converged=valid, **memory)

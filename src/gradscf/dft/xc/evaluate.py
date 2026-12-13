@@ -309,6 +309,19 @@ def grid_hessian(spec, kind):
     return _checked_grid_kernel(spec, kind, jax.hessian)
 
 
+def _projected_grid_hessian(spec, kind, response_variables, omega=None, *, active=None):
+    # Equal-spin projection is a linear feature map, not a second local XC
+    # graph. Its Hessian is T.T @ H_spin @ T at every quadrature point.
+    indices = {"LDA": (0, 0), "GGA": (0, 0, 1, 2, 3, 1, 2, 3),
+               "MGGA": (0, 0, 1, 2, 3, 1, 2, 3, 4, 4)}[kind]
+    projection = .5*jnp.eye(response_variables.shape[-1], dtype=response_variables.dtype)[jnp.asarray(indices)]
+    spin_variables = response_variables @ projection.T
+    if active is not None:
+        spin_variables = jnp.where(active[:, None], spin_variables, 1.)
+    spin_tensor = grid_hessian(spec, kind)(spin_variables, omega)
+    return jnp.einsum("ia,pij,jb->abp", projection, spin_tensor, projection)
+
+
 def eval_xc_response_tensor(
     spec: str,
     rho: Array,
@@ -347,13 +360,6 @@ def eval_xc_response_tensor(
         raise ValueError(f"Unsupported XC response kind {kind!r}.")
 
     recipe, _, _ = _local_recipe(spec, omega, allow_experimental_jax_xc)
-    # Equal-spin projection is a linear feature map, not a second local XC
-    # graph. Its Hessian is T.T @ H_spin @ T at every quadrature point.
-    indices = {"LDA": (0, 0), "GGA": (0, 0, 1, 2, 3, 1, 2, 3),
-               "MGGA": (0, 0, 1, 2, 3, 1, 2, 3, 4, 4)}[kind]
-    projection = .5*jnp.eye(response_variables.shape[-1], dtype=dtype)[jnp.asarray(indices)]
-    spin_variables = response_variables @ projection.T
-    spin_tensor = grid_hessian(recipe, kind)(spin_variables, omega)
-    tensor = jnp.einsum("ia,pij,jb->abp", projection, spin_tensor, projection)
+    tensor = _projected_grid_hessian(recipe, kind, response_variables, omega)
     tensor = ensure_finite(tensor, context="local XC Hessian")
     return kind, tensor

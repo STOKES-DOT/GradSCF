@@ -24,12 +24,12 @@ def direct_reference(request):
     direct = factory(molecule, jk_backend="direct", direct_scf_tol=0., **options).run()
     assert full.converged and direct.converged
     np.testing.assert_allclose(direct.e_tot, full.e_tot, atol=2e-10, rtol=0)
-    inputs = direct.reference if unrestricted else direct._scf_inputs
+    inputs = direct.to_reference() if unrestricted else direct._scf_inputs
     assert inputs.direct_basis is not None and inputs.df_factors is None
     ao_data = inputs.rep_tensor if unrestricted else inputs.eri
     assert ao_data is None or ao_data.size == 0
     if unrestricted:
-        assert direct._scf_inputs is None
+        assert direct.reference is inputs
     else:
         assert inputs.eri_pair_matrix is None
     # Tiny full AO/MO arrays are independent test oracles only. Use the direct

@@ -204,6 +204,7 @@ def test_array_batch_reuses_normalized_source_for_every_request(
     keyword = {'dense': 'eri', 'packed': 'eri_pair_matrix', 'df': 'df_factors'}[representation]
     requests = ((0, 1, 0, 1), (1, 0, 0, 1), (0, 1, 0, 1))
     original_source, original_single = blocks._array_source, blocks.transform_eri_block
+    original_df = blocks._transform_df_blocks
     normalized, forwarded = [], []
 
     def normalize(*args):
@@ -215,10 +216,15 @@ def test_array_batch_reuses_normalized_source_for_every_request(
         forwarded.append(kwargs[keyword])
         return original_single(cs, **kwargs)
 
+    def shared_df(source, *args):
+        forwarded.append(source)
+        return original_df(source, *args)
+
     monkeypatch.setattr(blocks, '_array_source', normalize)
     monkeypatch.setattr(blocks, 'transform_eri_block', single)
+    monkeypatch.setattr(blocks, '_transform_df_blocks', shared_df)
     actual = _batch(coefficients, requests, **{keyword: source}, max_memory=.5)
-    assert len(forwarded) == 2
+    assert len(forwarded) == (1 if representation == 'df' else 2)
     assert all(value is normalized[0] for value in forwarded)
     expected = tuple(original_single(tuple(coefficients[i] for i in request),
         **{keyword: normalized[0]}, max_memory=.5) for request in requests)
@@ -410,3 +416,20 @@ def test_native_batch_gpu_device_parity_and_pyscf_values():
                       coefficients),
                   jax.jvp(jax.grad(reference_loss), (coefficients,), (direction,))[1],
                   atol=3e-10, rtol=3e-9)
+
+
+def test_native_does_not_project_unused_spaces():
+    basis, _ = _problem()
+    rng = np.random.default_rng(820)
+    t = jnp.asarray(rng.normal(scale=.2, size=(basis.nao, 3)))
+    c = jnp.asarray(rng.normal(scale=.2, size=(3, 2)))
+    unused = jnp.zeros((3, 4000))
+    # The caller-owned 96 kB input is resident. Also projecting it would
+    # exceed this 240 kB usable budget before the first AO tile.
+    plan = ProjectedNativeDirectBasis(basis, t)
+    choices = ((1, 1, 1, 1),)
+    result, = _batch((unused, c), choices, direct_basis=plan, max_memory=.30)
+    expected, = _dense(basis.plan.evaluate("eri", basis.parameters), (t@c,), ((0, 0, 0, 0),))
+    _assert_trees((result,), (expected,))
+    with pytest.raises(ValueError, match="resident|budget"):
+        _batch((unused, c), choices, direct_basis=plan, max_memory=.10)

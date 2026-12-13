@@ -3,6 +3,7 @@
 Nuclear atoms and floating basis-center atoms have independent storage.
 """
 from dataclasses import replace
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -12,6 +13,27 @@ from ...basis.types import check_parameter_shapes
 from ...basis.normalization import normalized_shell_coefficients
 
 
+@partial(jax.jit, static_argnums=0)
+def _normalized_data(topology, parameters, origin):
+    """Batch equal shell shapes, then restore the static libcint shell order."""
+    groups = {}
+    for i, key in enumerate(zip(topology.angular_momenta, topology.primitive_counts,
+                                topology.contraction_counts)):
+        groups.setdefault(key, []).append(i)
+    chunks = []
+    offsets = [None] * len(parameters.exponents)
+    start = 0
+    for (l, nprim, nctr), indices in groups.items():
+        alpha = jnp.stack([parameters.exponents[i] for i in indices])
+        raw = jnp.stack([parameters.coefficients[i] for i in indices])
+        normalized = jax.vmap(normalized_shell_coefficients, in_axes=(None, 0, 0))(l, alpha, raw)
+        chunks.append(jnp.concatenate((alpha[:, None, :], normalized.swapaxes(1, 2)), axis=1).ravel())
+        width = nprim*(1+nctr)
+        for i in indices:
+            offsets[i] = np.arange(start, start+width, dtype=np.int32)
+            start += width
+    shells = jnp.concatenate(chunks)[np.concatenate(offsets)]
+    return _environment(parameters, (shells,), origin)
 
 
 def pack(plan, parameters, *, origin=None):
@@ -21,30 +43,29 @@ def pack(plan, parameters, *, origin=None):
     permits floating centers without spuriously moving nuclear potentials.
     """
     check_parameter_shapes(plan.topology, parameters)
-    coefficients = tuple(normalized_shell_coefficients(l, a, c)
-                         for l, a, c in zip(plan.topology.angular_momenta,
-                                           parameters.exponents, parameters.coefficients))
-    return pack_environment(plan, parameters, coefficients, origin=origin)
+    return plan.atm, plan.bas, _normalized_data(plan.topology, parameters, origin)
 
-def pack_environment(plan, parameters, coefficients, *, origin=None):
-    check_parameter_shapes(plan.topology, parameters)
+
+def _environment(parameters, shells, origin):
+    # build_tables lays out header, all coordinates, then consecutive
+    # (exponents, contraction-major coefficients) pairs without padding.
     if not jax.config.x64_enabled:
         raise ValueError("The native integral backend requires JAX float64 enabled.")
-    env = jnp.zeros(plan.env_size, dtype=jnp.float64)
+    env = jnp.zeros(20, dtype=jnp.float64)
     if origin is not None:
         origin = jnp.asarray(origin)
         if origin.shape != (3,):
             raise ValueError("Integral origin must have shape (3,).")
         env = env.at[1:4].set(origin)
-    coords = jnp.concatenate([parameters.nuclear_coords, parameters.centers], axis=0)
-    for i in range(len(plan.atm)):
-        offset = int(plan.atm[i, 1])
-        env = env.at[offset:offset+3].set(coords[i])
-    for i, (a, c) in enumerate(zip(parameters.exponents, coefficients)):
-        ae, ce = int(plan.bas[i, 5]), int(plan.bas[i, 6])
-        env = env.at[ae:ae+a.size].set(a)
-        env = env.at[ce:ce+c.size].set(c.T.ravel())
-    return plan.atm, plan.bas, env
+    return jnp.concatenate((env, parameters.nuclear_coords.ravel(), parameters.centers.ravel(),
+                            *shells), dtype=jnp.float64)
+
+
+def pack_environment(plan, parameters, coefficients, *, origin=None):
+    check_parameter_shapes(plan.topology, parameters)
+    shells = (v for a, c in zip(parameters.exponents, coefficients) for v in (a, c.T.ravel()))
+    return plan.atm, plan.bas, _environment(parameters, shells, origin)
+
 
 def coefficient_data(plan, parameters, *, active_shells=None, separate_exponents=False):
     """Separate active normalized coefficients and optionally exponents.

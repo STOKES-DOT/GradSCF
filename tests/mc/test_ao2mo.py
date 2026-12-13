@@ -75,6 +75,29 @@ def test_a01_ordered_active_block_core_folding(synthetic):
     np.testing.assert_allclose(expected[2] - electronic, enuc, atol=2e-11, rtol=0.)
 
 
+def test_active_blocks_preserve_repeated_and_aliased_requests(synthetic):
+    from gradscf.mc.integrals import transform_active_blocks
+
+    s, h, eri, rotation, enuc, _ = synthetic
+    c = _frame(s, rotation)
+    _, aaaa, _, (paaa, ppaa) = _oracle(h, eri, c, enuc, CORE, ACTIVE)
+    _, _, _, blocks = transform_active_blocks(
+        h, c, core=CORE, active=ACTIVE, ecore=enuc, eri=eri,
+        blocks=("qaaa", "aaaa", "paaa", "pqaa", "ppaa"),
+    )
+    _check_tree(blocks, (paaa, aaaa, paaa, ppaa, ppaa), 2e-11)
+
+
+def test_core_folding_rejects_packed_df_before_projection(synthetic):
+    from gradscf.mc.integrals import transform_active_blocks
+
+    s, h, _, rotation, _, factors = synthetic
+    i, j = np.tril_indices(h.shape[0])
+    with pytest.raises(ValueError, match="core folding"):
+        transform_active_blocks(h, _frame(s, rotation), core=CORE, active=ACTIVE,
+                                blocks=BLOCKS, df_factors=factors[:, i, j])
+
+
 @pytest.fixture(scope="module")
 def lih():
     pyscf = pytest.importorskip("pyscf")

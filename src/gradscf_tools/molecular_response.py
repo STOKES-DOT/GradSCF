@@ -264,7 +264,8 @@ class MolecularEnergy:
             coefficients = coefficients[:, jnp.asarray(self.scf_inverse)]
         return jax.lax.stop_gradient(coefficients)
 
-    def solve_with_inputs(self, coordinates, field=None, *, potential=None, solution=None):
+    def solve_with_inputs(self, coordinates, field=None, *, potential=None, solution=None,
+                          orbital_cholesky=None):
         """Return ``(state, inputs)`` from one assembly for downstream response."""
         if solution is not None and self.forward != "reference":
             raise ValueError("A supplied solution requires forward='reference'.")
@@ -281,6 +282,10 @@ class MolecularEnergy:
                 reserved_bytes=self.reserved_bytes+tree_storage_bytes(
                     self._memory_inputs(), coordinates, field, potential, solution,
                     exclude=(inputs, coefficients, self.occupations)))
+        if orbital_cholesky is not None:
+            if self.unrestricted or self.forward != "reference":
+                raise ValueError("An orbital factor requires a restricted stationary reference.")
+            options["orbital_cholesky"] = orbital_cholesky
         state = minimize(
             **inputs, xc_spec=self.xc,
             mo_coeff=coefficients, mo_occ=self.occupations,
@@ -311,3 +316,27 @@ class MolecularEnergy:
         value = (jnp.asarray(self.spec.charges) @ coordinates
                  - jnp.einsum("pq,xqp->x", density, position))
         return jnp.where(state.stationary, value, jnp.nan)
+
+
+def _restricted_reference(model, state, inputs, nocc, position=None):
+    """Share one relaxed, noncanonical AO reference across TD observables."""
+    from gradscf.scf.molecules import QuadratureGrid, RestrictedMolecule
+
+    c = state.mo_coeff
+    fock = state.fock_matrix[0]
+    eri = inputs['eri']
+    extra = {}
+    if model.rsh is not None:
+        extra.update(eri_lr=inputs['eri_lr'], dispersion_energy=inputs['dispersion_energy'],
+                     range_separated_coefficients=model.rsh.to_range_separated_hybrid_coefficients())
+    if model.max_memory is not None:
+        extra["max_memory"] = model.max_memory
+    return RestrictedMolecule(
+        ao=inputs['ao'], ao_deriv1=inputs['ao_deriv1'], grid_ao=inputs.get('grid_ao'),
+        grid=QuadratureGrid(inputs['grid_weights']), dipole_integrals=position,
+        rep_tensor=eri if eri is not None and eri.ndim == 4 else jnp.zeros(0, dtype=c.dtype),
+        eri_pair_matrix=eri if eri is not None and eri.ndim == 2 else None,
+        direct_basis=inputs.get('direct_basis'), mo_coeff=c, mo_occ=state.mo_occ[0]*2,
+        mo_energy=jnp.diag(c.T@fock@c), rdm1=state.density_matrix, h1e=inputs['hcore'],
+        nuclear_repulsion=inputs['nuclear_repulsion'], overlap_matrix=inputs['overlap'],
+        nocc=nocc, fock_matrix=fock, **extra)

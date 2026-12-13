@@ -16,7 +16,7 @@ def test_cuda_sources_are_packaged_by_the_native_backend():
     pyproject = tomllib.loads(Path("pyproject.toml").read_text())
     package_data = pyproject["tool"]["setuptools"]["package-data"]
 
-    assert "csrc/*.cu" in package_data["gradscf.integrals._native"]
+    assert {"csrc/*.cu", "csrc/*.cuh"} <= set(package_data["gradscf.integrals._native"])
     assert "gradscf.integrals.backends.jax_reference" not in package_data
 
 

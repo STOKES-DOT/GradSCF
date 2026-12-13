@@ -6,6 +6,7 @@ from .response import (
     gen_tda_vind,
     gen_tdhf_vind,
 )
+from .spectral import RPAEnergyResponse
 from .types import TDDFTResult, TDAResult
 from .unrestricted import (
     UnrestrictedCasidaTDDFT,
@@ -17,6 +18,7 @@ from .unrestricted import (
 __all__ = [
     "TDAResult",
     "TDDFTResult",
+    "RPAEnergyResponse",
     "gen_tda_vind",
     "gen_tdhf_vind",
     "restricted_cisd_second_order_correction",

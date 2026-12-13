@@ -4,7 +4,8 @@ import jax
 import numpy as np
 
 from .._memory import DEFAULT_MAX_MEMORY_MB, array_storage_bytes
-from ..ao2mo.df import transform_df_factors
+from ..ao2mo import MOIntegralProvider
+from ..ao2mo.df import project_ri_windows
 
 
 def _auxiliary_plan(mean_field, auxiliary_basis):
@@ -19,28 +20,33 @@ def _auxiliary_plan(mean_field, auxiliary_basis):
 def auxiliary_factors(mean_field, auxiliary_basis, *, max_memory, packed=False):
     """Independent, fixed-geometry libcint RI; never rerun/change the SCF.
 
-    Native 2c/3c preparation is on CPU. The present integral supplier returns
-    full packed 3c data; bound its known simultaneous owners before invoking
-    it. This is not an out-of-core RI provider or a full RI geometry AD map.
+    Bound simultaneous owners before generating the packed 3c tensor.
+    Prefer the orbital device when its RI backend and workspace permit it.
     """
     from .._memory import tree_storage_bytes, workspace_bytes, array_device
-    from ..integrals.molecular.density_fitting import unpack_factors
+    from ..integrals.molecular.density_fitting import _ri_device, unpack_factors
     resident = tree_storage_bytes(getattr(mean_field, "_scf_inputs", None),
         getattr(mean_field, "scf_result", None), getattr(mean_field, "reference", None))
     device = array_device(mean_field.mo_energy)
-    with jax.default_device(jax.devices("cpu")[0]):
+    cpu = jax.devices("cpu")[0]
+    with jax.default_device(cpu):
         plan, parameters, ap = _auxiliary_plan(mean_field, auxiliary_basis)
-        n, p = plan.orbital.nao, plan.auxiliary.nao
-        npair = n*(n+1)//2
-        if device is not None and device.platform != "cpu":
-            destination = workspace_bytes(max_memory, resident_bytes=resident, device=device)
-            if 8*p*(npair if packed else n*n) > destination:
-                raise ValueError("RI factors exceed the destination-device memory budget before transfer")
-        unpack_workspace = 0 if packed else 2*p*n*n
-        minimum = 8*(5*p*npair+unpack_workspace+8*p*p)
-        available = workspace_bytes(max_memory, resident_bytes=resident, device=jax.devices("cpu")[0])
-        if minimum > available:
-            raise ValueError("Known RI preparation workspace exceeds max_memory; full packed 3c data cannot fit")
+    n, p = plan.orbital.nao, plan.auxiliary.nao
+    npair = n*(n+1)//2
+    unpack_workspace = 0 if packed else 2*p*n*n
+    minimum = 8*(5*p*npair+unpack_workspace+8*p*p)
+    preparation = cpu
+    if device is not None and device.platform != "cpu":
+        destination = workspace_bytes(max_memory, resident_bytes=resident, device=device)
+        if 8*p*(npair if packed else n*n) > destination:
+            raise ValueError("RI factors exceed the destination-device memory budget before transfer")
+        if minimum <= destination:
+            preparation = _ri_device(device, plan)
+    available = workspace_bytes(max_memory, resident_bytes=resident, device=cpu)
+    if (minimum if preparation == cpu else 8*8*p*p) > available:
+        raise ValueError("Known RI preparation workspace exceeds max_memory; full packed 3c data cannot fit")
+    with jax.default_device(preparation):
+        parameters, ap = jax.device_put((parameters, ap), preparation)
         factors = plan.factors(parameters, ap)
         if not packed:
             factors = unpack_factors(factors, n)
@@ -80,45 +86,59 @@ def starting_potential(mean_field, density, fock, hcore, *, max_memory):
 def prepare_selected_factors(factors, coefficients, *, nocc, orbs, g_orbitals,
                              screening_occupied, screening_virtual,
                              max_memory=DEFAULT_MAX_MEMORY_MB, reserved_bytes=0):
-    """Prepare distinct ordered vertices without the full Qmn array.
-
-    Windows are validated original-MO indices from the driver. Raw AO factors
-    need not be symmetric, so the two vertices are transformed independently.
-    Each AO2MO call reserves already prepared outputs under the same budget.
-    """
+    """Share ordered G, W and bare exchange vertices in one AO2MO pass."""
     coefficients = jnp.asarray(coefficients)
-    output = {}
-    reservation = reserved_bytes+array_storage_bytes(coefficients)
-    def transform(left, right):
-        c_left = coefficients[:, jnp.asarray(left, dtype=jnp.int32)]
-        c_right = coefficients[:, jnp.asarray(right, dtype=jnp.int32)]
-        return transform_df_factors(factors, c_left, c_right,
-            max_memory=max_memory,
-            reserved_bytes=reservation+array_storage_bytes(*output.values()))
-    output["b_ov"] = transform(screening_occupied, screening_virtual)
-    output["b_pm"] = transform(orbs, g_orbitals)
-    if factors.ndim == 2:
-        # Packing certifies AO symmetry. Reuse the same ordered vertex for
-        # the transpose and for exchange if G covers the occupied orbitals.
-        output["b_mp"] = output["b_pm"]
-        positions = {orbital: index for index, orbital in enumerate(g_orbitals)}
-        occupied = tuple(range(nocc))
-        left = (output["b_pm"][:, :, jnp.asarray([positions[i] for i in occupied], dtype=jnp.int32)]
-                if all(i in positions for i in occupied) else transform(orbs, occupied))
-        output["exchange"] = -jnp.einsum("Qpi,Qpi->p", left, left, precision="highest")
-        return output
-
-    output["b_mp"] = transform(g_orbitals, orbs).transpose(0, 2, 1)
-    # Bare exchange uses ALL reference occupied orbitals, independently of
-    # the G/W correlation windows. Its output is only the requested diagonal.
+    packed = factors.ndim == 2
+    # Exchange includes all occupied orbitals even if the Green window does not.
     occupied = tuple(range(nocc))
-    left = transform(orbs, occupied)
-    right = transform_df_factors(factors,
-        coefficients[:, :nocc], coefficients[:, jnp.asarray(orbs, dtype=jnp.int32)],
-        max_memory=max_memory, reserved_bytes=reservation+
-        array_storage_bytes(*output.values(), left)).transpose(0, 2, 1)
-    output["exchange"] = -jnp.einsum("Qpi,Qpi->p", left, right, precision="highest")
-    return output
+    extended = tuple(dict.fromkeys((*g_orbitals, *occupied)))
+    square = set(extended) == set(orbs)
+    if square:
+        extended = tuple(orbs)
+    p = {i: k for k, i in enumerate(orbs)}
+    m = {i: k for k, i in enumerate(extended)}
+
+    def panel(indices):
+        if tuple(indices) == tuple(range(coefficients.shape[1])):
+            return coefficients
+        return coefficients[:, jnp.asarray(indices, dtype=jnp.int32)]
+
+    def indices(space, subset):
+        return jnp.asarray([space[i] for i in subset], dtype=jnp.int32)
+
+    spaces = {"p": panel(orbs)}
+    requests = ["Qpp"] if square else ["Qpm"]
+    if not square:
+        spaces["m"] = panel(extended)
+        if not packed:
+            requests.append("Qmp")
+    from_pm = p.keys() >= set(screening_occupied) and m.keys() >= set(screening_virtual)
+    from_mp = p.keys() >= set(screening_virtual)  # m always includes every occupied orbital
+    if not (from_pm or from_mp):
+        spaces.update(o=panel(screening_occupied), v=panel(screening_virtual))
+        requests.append("Qov")
+    if all(c is not coefficients for c in spaces.values()):
+        reserved_bytes += array_storage_bytes(coefficients)
+    provider = MOIntegralProvider(spaces, df_factors=factors, max_memory=max_memory,
+                                  reserved_bytes=reserved_bytes)
+    blocks = provider.request_many(*requests)
+    pm = blocks[0]
+    # Dense raw factors are ordered. Only a packed source certifies symmetry.
+    mp = pm if packed else (pm if square else blocks[1]).swapaxes(1, 2)
+    if from_pm:
+        ov = pm[:, indices(p, screening_occupied)[:, None], indices(m, screening_virtual)]
+    elif from_mp:
+        ov = mp[:, indices(p, screening_virtual), indices(m, screening_occupied)[:, None]]
+    else:
+        ov = blocks[-1]
+    occ = indices(m, occupied)
+    left = pm[:, :, occ]
+    exchange = -jnp.einsum("Qpi,Qpi->p", left, left if packed else mp[:, :, occ], precision="highest")
+    if tuple(g_orbitals) != extended:
+        green = indices(m, g_orbitals)
+        pm = pm[:, :, green]
+        mp = pm if packed else mp[:, :, green]
+    return dict(b_ov=ov, b_pm=pm, b_mp=mp, exchange=exchange)
 
 
 def prepare_restricted(factors, coefficients, energy, *, nocc, orbs, g_orbitals,
@@ -146,14 +166,15 @@ def prepare_restricted(factors, coefficients, energy, *, nocc, orbs, g_orbitals,
                 delta_v=jnp.zeros_like(energy).at[jnp.asarray(orbs)].set(delta))
 
 
-@jax.jit
-def _project_raw_ri_block(packed, occupied, virtual, targets, green):
-    from ..integrals.molecular.density_fitting import unpack_factors
+def _projection_columns(device, nao, occupied, targets):
+    """Bound the atomic updates per 3c pair and avoid expanding full MO spaces."""
+    from ..integrals.backends.native.density_fitting import cuda_projection_available
 
-    dense = unpack_factors(packed, occupied.shape[0])
-    ov = jnp.einsum("Qij,ip,ja->Qpa", dense, occupied, virtual, precision="highest")
-    pg = jnp.einsum("Qij,ip,jm->Qpm", dense, targets, green, precision="highest")
-    return jnp.concatenate((ov.reshape(packed.shape[0], -1), pg.reshape(packed.shape[0], -1)), axis=1)
+    columns = tuple(dict.fromkeys((*occupied, *targets)))
+    if (device.platform == "gpu" and 0 < len(columns) <= min(32, nao//2)
+            and cuda_projection_available()):
+        return columns
+    return ()
 
 
 def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coefficients, energy, *,
@@ -163,10 +184,11 @@ def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coef
     """Project native value blocks before applying the complete Coulomb metric.
 
     This eager preparation uses the actual SCF potential supplied by the
-    caller. Raw AO-pair tiles are consumed on CPU; only whitened selected
-    vertices enter the differentiable CD solver.
+    caller. Project each raw AO tile on its generation device. Only selected
+    MO panels are staged for host whitening with the complete metric.
     """
     from .._memory import array_device, workspace_bytes
+    from ..integrals.molecular.density_fitting import _ri_device
     from ._memory import plan_gw
 
     coefficients, energy, v_mf = map(jnp.asarray, (coefficients, energy, v_mf))
@@ -196,25 +218,56 @@ def prepare_streamed_restricted(auxiliary_plan, parameters, aux_parameters, coef
     available = workspace_bytes(max_memory, resident_bytes=resident, device=cpu)
     per_row = 8*(2*npair + 3*nao**2 + 2*nao*max(no, nv, nq, len(extended_g)) + 2*width)
     largest_shell = max(auxiliary_plan._auxiliary_shell_widths())
-    max_rows = min(max(64, largest_shell), available//per_row)
+    preparation = _ri_device(destination, auxiliary_plan)
+    columns = _projection_columns(preparation, nao, screening_occupied, orbs)
+    tile_limit = 64
+    if preparation != cpu:
+        # The raw and whitened MO panels stay on the host. Charge only
+        # the metric and coefficient panels against the device tile budget.
+        panels = reserved + array_storage_bytes(coefficients) + 8*(8*raw_aux**2 + 4*nao**2)
+        space = workspace_bytes(max_memory, device=preparation)
+        # A shared half transform, two gathers and both ordered output panels.
+        tile_bytes = 8*(3*nao*len(columns) + 3*width) if columns else per_row
+        if space < panels + largest_shell*tile_bytes:
+            preparation, columns = cpu, ()
+        else:
+            available = min(available, space-panels)
+            # Spend at most the previous 64-row workspace on a wider tile.
+            if columns:
+                tile_limit = max(64, min(512, 64*per_row//tile_bytes))
+            per_row = tile_bytes
+    max_rows = min(max(tile_limit, largest_shell), available//per_row)
     if max_rows < largest_shell:
         raise ValueError("Streamed RI workspace exceeds the memory budget for one auxiliary shell")
 
-    with jax.default_device(cpu):
-        metric = auxiliary_plan.metric_factor(parameters, aux_parameters)
+    with jax.default_device(preparation):
+        parameters, aux_parameters = jax.device_put((parameters, aux_parameters), preparation)
+        c = jax.device_put(coefficients, preparation)
+
+        def panel(indices):
+            return c[:, jnp.asarray(indices, dtype=jnp.int32)]
+
+        left = panel(columns) if columns else None
+        metric, blocks = auxiliary_plan.metric_and_blocks(
+            parameters, aux_parameters, max_rows=max_rows, left=left)
         execution = plan_gw(None, coefficients, naux=metric.matrix.shape[0], nocc=nocc,
             n_targets=nq, n_g=len(g_orbitals), screening_shape=(no, nv), nw=nw,
             max_memory=max_memory, reserved_bytes=reserved, screening_config=screening_config,
             retarded_config=retarded_config)
-        c = jax.device_put(coefficients, cpu)
-        windows = tuple(c[:, jnp.asarray(indices, dtype=jnp.int32)] for indices in
-                        (screening_occupied, screening_virtual, orbs, extended_g))
+        lookup = {orb: i for i, orb in enumerate(columns)}
+
+        def window(rows, cols):
+            selected = (jnp.asarray([lookup[i] for i in rows], dtype=jnp.int32)
+                        if columns else panel(rows))
+            return selected, panel(cols)
+
+        windows = (window(screening_occupied, screening_virtual), window(orbs, extended_g))
         raw = np.empty((raw_aux, width), dtype=np.float64)
         offset = 0
-        for block in auxiliary_plan.three_center_blocks(parameters, aux_parameters, max_rows=max_rows):
+        for block in blocks:
             end = offset + block.shape[0]
             # Conversion synchronizes before the producer can allocate its next tile.
-            raw[offset:end] = np.asarray(_project_raw_ri_block(block, *windows))
+            raw[offset:end] = np.asarray(project_ri_windows(block, windows))
             offset = end
             del block
         white = metric.whiten(raw)

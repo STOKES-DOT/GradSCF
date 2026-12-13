@@ -46,6 +46,14 @@ the fixed-W variant without another iteration implementation. These additions
 currently target the real closed-shell molecular route; unrestricted/periodic
 window controls and new self-consistency methods are not implied.
 
+Restricted array preparation groups the ordered MO panels in one
+[provider request](../ao2mo/README.md#named-integral-requests).
+It extends the internal G window with reference occupied orbitals
+for exchange, then restores the requested order and size. Screening
+draws from the same transformed panel when its indices are covered.
+With a packed source, BSE export reuses the dense AO factors produced
+for that export. The GW owner keeps the original packed data.
+
 ## Packed molecular RI
 
 For restricted CD GW with an independent auxiliary basis, retain lower
@@ -68,6 +76,19 @@ fixed-geometry preparation. The prepared vertices and CD solver keep the
 usual array response rules. BSE export requires selecting the dense or
 packed independent RI representation so the full AO/MO factors are
 available.
+
+With the [CUDA RI kernels](../integrals/_native/README.md#cuda-auxiliary-ri)
+and sufficient workspace, the independent fit builds its metric and
+three-center values on the orbital device. The streamed path binds
+the basis once for the metric and all 3c blocks. When the union of the
+screening occupied and target orbitals has at most 32 columns and at
+most half the AO count, the CUDA projection kernel contracts those
+columns as each integral is generated. Both windows reuse this result.
+Wider windows and CPU preparation project packed tiles. The streamed
+path sends only selected MO panels to the host for whitening. The host also handles the metric rank decision. Dense
+and packed fits whiten on device. If the GPU cannot hold the preparation
+workspace, the planner checks the CPU budget and the size of the final
+device arrays before proceeding.
 
 ## Fixed-grid imaginary-time screening prototype
 

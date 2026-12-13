@@ -10,6 +10,7 @@ from jaxtyping import Array
 from gradscf._memory import (DEFAULT_MAX_MEMORY_MB, array_device, array_storage_bytes,
                              validate_memory_mb, validate_reserved_bytes, workspace_bytes)
 from gradscf.integrals.molecular.eri import _metadata_arrays
+from .df import _df_pairs, _transform_df_blocks
 
 
 def transform_eri_block(
@@ -77,7 +78,8 @@ def transform_eri_block(
         return jnp.einsum(
             "pqP,PQ,rsQ->pqrs", products, source, other, precision="highest"
         )
-    return _transform_df_eri_block(source, coefficients, shape, dtype, block_size)
+    request = (0, 1, 0, 1) if c is e and d is f else (0, 1, 2, 3)
+    return _transform_df_blocks(source, coefficients, (request,), block_size)[0]
 
 
 def transform_eri_blocks(
@@ -90,7 +92,8 @@ def transform_eri_blocks(
     four static integer IDs per output, returned in the supplied order. Native
     integrals share shell traversal and first/second/half contractions locally;
     physical ERI symmetry is used only in that branch. Array inputs preserve
-    their raw input/AD chart and reuse only identical ordered requests.
+    their raw input/AD chart. DF blocks share identical ordered MO pairs
+    within each auxiliary tile, without assuming symmetric AO factors.
 
     ``reserved_bytes`` charges other caller-owned live arrays against the same
     ``max_memory`` after its single 20% reserve. Forward outputs and scratch are
@@ -126,6 +129,22 @@ def transform_eri_blocks(
                 jnp.result_type(source, *selected[r]).itemsize for r in unique}
     output_buffers = 3 if representation == 'df' else 2
     resident = array_storage_bytes(source, *cs)
+    if representation == 'df' and source.shape[0]:
+        active = tuple(r for r in unique if sizes[r])
+        pairs = _df_pairs(active)
+        if len(pairs) < 2 * len(active):
+            available = workspace_bytes(max_memory, resident_bytes=reserved_bytes + resident,
+                                        device=array_device(source, *cs))
+            block_size = _df_tile_size(source, tuple((cs[i], cs[j]) for i, j in pairs),
+                                       available - output_buffers * sum(sizes.values()))
+            # If a joint row is too large, preflight and tile each block separately.
+            if block_size:
+                values = dict(zip(active, _transform_df_blocks(source, cs, active, block_size)))
+                for r in unique:
+                    if not sizes[r]:
+                        values[r] = jnp.zeros(tuple(c.shape[1] for c in selected[r]),
+                                              dtype=jnp.result_type(source, *selected[r]))
+                return tuple(values[r] for r in requests)
     reservations = {r: reserved_bytes + resident - array_storage_bytes(source, *selected[r])
                        + output_buffers * (sum(sizes.values()) - sizes[r]) for r in unique}
     # Preflight every request before the first contraction. Passing the original
@@ -216,8 +235,12 @@ def _eri_block_size(source, coefficients, representation, max_memory, *, reserve
         raise ValueError("AO->MO output buffers exceed the working-memory budget")
     if not prod(shape) or (representation == "df" and source.shape[0] == 0):
         return 0
-    # Promotion may create coefficient copies inside contractions. In the DF
-    # branch the AO factors themselves are promoted only after taking a tile.
+    if representation == "df":
+        tile = _df_tile_size(source, (coefficients[:2], coefficients[2:]), available)
+        if not tile:
+            raise ValueError("Minimum DF AO->MO tile exceeds the working-memory budget")
+        return tile
+    # Promotion may create coefficient copies inside contractions.
     coefficient_copies = sum(x.size * itemsize for x in coefficients
                              if x.dtype != dtype)
     available -= coefficient_copies
@@ -254,52 +277,21 @@ def _eri_block_size(source, coefficients, representation, max_memory, *, reserve
         if available < scratch:
             raise ValueError("Packed AO->MO scratch exceeds the working-memory budget")
         return None
-    per_aux = itemsize * (
-        nao ** 2 + nao * (min(shape[:2]) + min(shape[2:]))
-        + shape[0] * shape[1] + shape[2] * shape[3]
-    )
+
+
+def _df_tile_size(source, pairs, available):
+    """Charge a single AO slice plus every live half and ordered pair."""
+    arrays = (source, *(c for pair in pairs for c in pair))
+    dtype = jnp.result_type(*arrays)
+    available -= sum(c.size * dtype.itemsize for c in arrays[1:] if c.dtype != dtype)
+    nao = source.shape[1]
+    widths = ((left.shape[1], right.shape[1]) for left, right in pairs)
+    per_aux = dtype.itemsize * (nao**2 + sum(nao*min(i, j) + i*j for i, j in widths))
     if any(x.dtype != dtype for x in arrays):
         # Retain room for original and promoted versions of tile-local
         # arrays without casting the full resident factor tensor.
         per_aux *= 2
-    if available < per_aux:
-        raise ValueError("Minimum DF AO->MO tile exceeds the working-memory budget")
-    return min(source.shape[0], available // per_aux)
-
-
-def _transform_df_eri_block(source, coefficients, shape, dtype, block_size):
-    """Accumulate exact MO blocks using bounded, recomputed DF intermediates."""
-    c, d, e, f = coefficients
-
-    def pair_transform(block, left, right):
-        if left.shape[1] <= right.shape[1]:
-            half = jnp.einsum("Lpq,pP->LPq", block, left, precision="highest")
-            return jnp.einsum("LPq,qQ->LPQ", half, right, precision="highest")
-        half = jnp.einsum("Lpq,qQ->LpQ", block, right, precision="highest")
-        return jnp.einsum("LpQ,pP->LPQ", half, left, precision="highest")
-
-    def contribution(block, c, d, e, f):
-        left = pair_transform(block, c, d)
-        right = pair_transform(block, e, f)
-        return jnp.einsum("Lpq,Lrs->pqrs", left, right, precision="highest")
-
-    @jax.checkpoint
-    def accumulate(index, value, factors, c, d, e, f):
-        block = jax.lax.dynamic_slice_in_dim(
-            factors, index * block_size, block_size, axis=0,
-        )
-        return value + contribution(block, c, d, e, f)
-
-    nblocks, tail = divmod(source.shape[0], block_size)
-    g = jax.lax.fori_loop(
-        0, nblocks, lambda i, value: accumulate(i, value, source, c, d, e, f),
-        jnp.zeros(shape, dtype=dtype),
-    )
-    if tail:
-        g = g + jax.checkpoint(contribution)(
-            source[nblocks * block_size:], c, d, e, f,
-        )
-    return g
+    return min(source.shape[0], max(0, available // per_aux))
 
 
 def _mo_pair_products(left: Array, right: Array, rows: Array, cols: Array) -> Array:

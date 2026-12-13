@@ -143,16 +143,26 @@ def test_public_eigen_does_not_silently_symmetrize_invalid_inputs():
 def test_solver_layer_has_no_electronic_structure_or_private_jax_dependencies():
     import ast
     from pathlib import Path
+    from importlib.util import resolve_name
     import gradscf.solvers as solvers
     root = Path(solvers.__file__).parent
     for path in root.rglob('*.py'):
         source = path.read_text()
         assert 'jax._src' not in source, path
         tree = ast.parse(source)
+        package = '.'.join((solvers.__name__, *path.parent.relative_to(root).parts))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
-                assert not any(part in {'ci','tddft','scf','gw','pbc'}
-                               for part in (node.module or '').split('.')), path
+                module = resolve_name('.' * node.level + (node.module or ''), package)
+                names = [module + '.' + item.name for item in node.names]
+            elif isinstance(node, ast.Import):
+                names = [item.name for item in node.names]
+            else:
+                continue
+            # The numerical gradscf.solvers.scf package is local to this layer.
+            for name in names:
+                parts = name.removeprefix('gradscf.').split('.')
+                assert parts[0] not in {'ci', 'tddft', 'scf', 'gw', 'pbc'}, (path, name)
 
 
 def test_failed_roots_use_shared_invalid_derivative_policy():

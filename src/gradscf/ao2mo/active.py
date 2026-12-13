@@ -11,7 +11,7 @@ from gradscf._memory import (
     DEFAULT_MAX_MEMORY_MB, array_device, array_storage_bytes, resolve_memory_mb,
     tree_storage_bytes, validate_reserved_bytes, workspace_bytes,
 )
-from gradscf.ao2mo.blocks import transform_eri_blocks
+from gradscf.ao2mo import MOIntegralProvider
 from gradscf.ao2mo.reference import transform_integrals, validate_integrals
 from gradscf.integrals.molecular.jk import (
     build_jk_from_df, build_jk_from_packed, exchange_matrix,
@@ -131,6 +131,8 @@ def _active_inputs(hcore, coefficients, core, active, ecore, max_memory,
     representation = {key: value for key, value in sources.items() if value is not None}
     if len(representation) != 1:
         raise ValueError("Supply exactly one of eri, eri_pair_matrix, df_factors, direct_basis")
+    if core and "df_factors" in representation and np.ndim(representation["df_factors"]) != 3:
+        raise ValueError("Closed-core folding requires df_factors of shape (naux, nao, nao)")
     return hcore, coefficients, constant, core, active, max_memory, reserved_bytes, representation
 
 
@@ -232,33 +234,33 @@ def transform_active_blocks(
     if any(not isinstance(block, str) or len(block) != 4 or set(block) - set("pqacv")
            for block in blocks):
         raise ValueError('Blocks must name four static MO spaces using "pqacv"')
-    labels = tuple(dict.fromkeys("a" + "".join(blocks).replace("q", "p")))
+    requests = ("aaaa", *(block.replace("q", "p") for block in blocks))
+    labels = dict.fromkeys("".join(requests))
     external = tuple(i for i in range(coefficients.shape[1]) if i not in core and i not in active)
     indices = {"a": active, "c": core, "v": external}
-    requests = tuple(tuple(labels.index(i) for i in block.replace("q", "p"))
-                     for block in ("aaaa", *blocks))
     if direct_basis is not None:
-        widths = tuple(coefficients.shape[1] if label == "p" else len(indices[label])
-                       for label in labels)
+        widths = {label: coefficients.shape[1] if label == "p" else len(indices[label])
+                  for label in labels}
         retained = 8 * sum(prod(widths[i] for i in request)
-                           for request in set(requests[1:]) - {requests[0]})
+                           for request in set(requests) - {"aaaa"})
         _check_native_active_memory(
             hcore, coefficients, constant, direct_basis, len(core), len(active),
             max_memory, reserved_bytes, retained_bytes=retained,
         )
-    spaces = tuple(coefficients if label == "p" else
-                   coefficients[:, jnp.asarray(indices[label], dtype=jnp.int32)]
-                   for label in labels)
-    ca = spaces[0]
+    spaces = {label: coefficients if label == "p" else
+              coefficients[:, jnp.asarray(indices[label], dtype=jnp.int32)]
+              for label in labels}
+    ca = spaces["a"]
     resident = tree_storage_bytes(hcore, coefficients, constant, exclude=spaces)
     one_body = jnp.result_type(hcore, coefficients).itemsize * (ca.size + ca.shape[1] ** 2)
-    g, *extra = transform_eri_blocks(
-        spaces, requests, max_memory=max_memory,
+    provider = MOIntegralProvider(
+        spaces, max_memory=max_memory,
         reserved_bytes=reserved_bytes + resident + one_body, **representation,
     )
+    g, *extra = provider.request_many(*requests)
     effective = hcore
     if core:
-        cc = spaces[labels.index("c")] if "c" in labels else coefficients[:, jnp.asarray(core)]
+        cc = spaces["c"] if "c" in spaces else coefficients[:, jnp.asarray(core)]
         density = 2 * cc @ cc.T
         potential = core_potential(density, representation)
         constant += jnp.sum(density * (hcore + .5 * potential).T)

@@ -27,7 +27,7 @@ struct LocalOptimizer {
   ~LocalOptimizer() { if (owns) CINTdel_optimizer(&value); }
 };
 
-using ERICacheSizes = std::map<std::array<int,17>,int>;
+using ERICacheSizes = std::map<std::array<int,17>,int,ShellShapeLess>;
 
 static void block(IntegralTables& t, Intor f, CINTOpt* opt, int* shells,
                   size_t count, std::vector<double>& data, std::vector<double>& cache,

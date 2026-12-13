@@ -6,7 +6,8 @@ import jax.numpy as jnp
 
 from gradscf.tools.features import _contains_tracer, restricted_grid_response_variables
 from gradscf.dft.xc import parse_recipe
-from gradscf.dft.xc.evaluate import grid_hessian
+from gradscf.dft.xc.evaluate import _projected_grid_hessian
+from gradscf.dft.xc._restricted import restricted_kernels
 
 
 _GRID_RESPONSE_TENSOR_CACHE: dict[
@@ -51,26 +52,20 @@ class SemilocalResponseFunctional:
             molecule,
             feature_kind=self.response_feature_kind,
         )
-        # A restricted singlet perturbs equal alpha/beta fields. Project the
-        # same spin Hessian used by UKS, including both kinetic densities.
         kind = self.response_feature_kind
-        width = {"LDA": 1, "GGA": 4, "MGGA": 5}[kind]
-        spin_width = {"LDA": 2, "GGA": 8, "MGGA": 10}[kind]
-        projection = jnp.zeros((spin_width, width), dtype=rho.dtype)
-        projection = projection.at[:2, 0].set(.5)
         blocks = [rho[:, None]]
         if kind in {"GGA", "MGGA"}:
             blocks.append(grad_rho)
-            projection = projection.at[2:5, 1:4].set(.5*jnp.eye(3, dtype=rho.dtype))
-            projection = projection.at[5:8, 1:4].set(.5*jnp.eye(3, dtype=rho.dtype))
         if kind == "MGGA":
             blocks.append(tau[:, None])
-            projection = projection.at[8:10, 4].set(.5)
-        fields = jnp.concatenate(blocks, axis=-1)@projection.T
+        fields = jnp.concatenate(blocks, axis=-1)
         active = rho > getattr(molecule, "xc_density_floor", 1e-12)
-        fields = jnp.where(active[:, None], fields, jnp.ones_like(fields))
-        spin_hessian = grid_hessian(self.xc_spec, kind)(fields)
-        tensor = jnp.einsum("ai,gab,bj->ijg", projection, spin_hessian, projection)
+        restricted = restricted_kernels(self.xc_spec, kind)
+        if restricted is not None:
+            fields = jnp.where(active[:, None], fields, jnp.ones_like(fields))
+            tensor = restricted[1](fields).transpose(1, 2, 0)
+        else:
+            tensor = _projected_grid_hessian(self.xc_spec, kind, fields, active=active)
         tensor = jnp.where(active[None, None, :], tensor, 0.)
         if not _contains_tracer(tensor):
             reference = weakref.ref(molecule, lambda _: _GRID_RESPONSE_TENSOR_CACHE.pop(cache_key, None))

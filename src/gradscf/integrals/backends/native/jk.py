@@ -1,6 +1,6 @@
 """Native direct and packed J/K operators and bound direct-SCF providers."""
 
-from functools import lru_cache
+from functools import lru_cache, partial
 from dataclasses import dataclass, field, replace
 from numbers import Integral
 import jax
@@ -9,6 +9,7 @@ import numpy as np
 from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 from ..._native import register_integrals
+from .autodiff.common import MAX_GEOMETRY_TARGETS, batch_density
 
 
 _DIRECT_JK_PRIVATE_MAX_BYTES = 64 * 1024**2
@@ -36,6 +37,15 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     reserve both J and K at that batch limit;
     larger batches keep the original output-row ownership and worker count.
     """
+    return _native_workspace_bytes(provider, workers, cutoff, private_output_bytes, slab=False)
+
+
+def native_eri_slab_workspace_bytes(provider):
+    """One ERI slab and its coordinate kernels have no J/K basis products."""
+    return _native_workspace_bytes(provider, 1, 0., 0, slab=True)
+
+
+def _native_workspace_bytes(provider, workers, cutoff, private_output_bytes, *, slab):
     topology = provider.plan.topology
     names = ("angular_momenta", "primitive_counts", "contraction_counts",
              "nuclear_charges", "cart")
@@ -51,7 +61,9 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     max_l, max_p = max(angular), max(primitive)
     cart_dims = tuple((l+1)*(l+2)//2 for l in angular)
     max_cart = max(f*c for f, c in zip(cart_dims, contractions))
-    max_output = max(c*(f if topology.cart else 2*l+1)
+    # A spherical MO transform can lift its coefficients and request a
+    # Cartesian slab. Budget the wider native shell even for that input.
+    max_output = max(c*(f if slab or topology.cart else 2*l+1)
                      for l, f, c in zip(angular, cart_dims, contractions))
     nf, nc = max(cart_dims)**4, max_cart**4
     g_size = (2*max_l+1)**3 * (max_l+1)**2
@@ -61,7 +73,9 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     # Retained vector capacities can exceed the current shell's logical size.
     shapes = len(set(zip(angular, primitive, contractions)))
     scratch = 16*(max_output**4 + cache) + 128*shapes**4
-    # The shared geometry family has up to nine output components. Derivative
+    targets = 1 if slab else MAX_GEOMETRY_TARGETS
+    # The geometry family has nine components and up to eight arrays of
+    # contracted directions or adjoint weights per worker. Derivative
     # angular increments total two: either +2 on one leg or +1 on two legs.
     # Include that shell/cache envelope as well as the ordinary value kernel.
     cart0 = max(cart_dims)
@@ -70,7 +84,30 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     derivative_g = (2*max_l+3)**3*(max_l+2)**2
     derivative_cache = max(6*derivative_g+9*derivative_nf+3*nc+pair_scratch,
                            nc+4*derivative_nf)
-    scratch = max(scratch, 16*(9*max_output**4+derivative_cache)+128*shapes**4)
+    scratch = max(scratch, 16*((9+targets)*max_output**4+derivative_cache)+128*shapes**4+8*9*targets)
+    allowed_l = min(max_l, 6)
+    cumulative_cart = (allowed_l+1)*(allowed_l+2)*(allowed_l+3)//6
+    optimizer = (48 + 12*cumulative_cart**4 + 8*(max_l+1)*16**3
+                 + 24*shells + 12*total_primitive + 4*total_coefficients)
+    if total_primitive <= 2048:
+        optimizer += 40*total_primitive**2 + 8*shells**2
+    atoms = len(topology.nuclear_charges) + shells
+    tables = (4*(6*atoms + 8*shells + shells+1)
+              + 8*(20 + 3*atoms + total_primitive + total_coefficients))
+    # ERICanonicalQuartets owns Pair{int,int,unsigned} and two size_t index
+    # arrays. Full direct windows reserve each array exactly, with no map or
+    # growth/copy peak. Budget 16 bytes per Pair (12 on the pinned LP64 ABI),
+    # two 8-byte indices, plus vector/control-block/allocation overhead. Basis
+    # and coordinate VJP workers share this immutable schedule once per call.
+    shell_pairs = shells*(shells+1)//2
+    schedule = 32*shell_pairs + 256
+    if slab:
+        # Slabs stage their own integral buffers in the AO2MO planner. The
+        # host evaluator uses one integral table and no J/K private outputs,
+        # shadow basis, or grouped adjoints. Include coordinate derivatives.
+        # Partial windows also build an ordered map of shell memberships
+        # before the three vectors, whose capacities can grow geometrically.
+        return optimizer + tables + 2*schedule + 96*shell_pairs + scratch
     # A coefficient pull uncontracts one leg to nprim functions; exponent
     # raising retains one l+2 Cartesian leg plus reduced/transform buffers.
     basis_block = max(max_p*cart0, max(contractions)*cart2)*max_cart**3
@@ -84,25 +121,10 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     scratch = max(scratch, 16*(13*basis_block+basis_cache)+128*shapes**4)
     shadow_capacity = max(p*max(p, c) for p, c in zip(primitive, contractions))
     basis_tables = 8*(total_coefficients+4*shadow_capacity)+4*4*8
-    allowed_l = min(max_l, 6)
-    cumulative_cart = (allowed_l+1)*(allowed_l+2)*(allowed_l+3)//6
-    optimizer = (48 + 12*cumulative_cart**4 + 8*(max_l+1)*16**3
-                 + 24*shells + 12*total_primitive + 4*total_coefficients)
-    if total_primitive <= 2048:
-        optimizer += 40*total_primitive**2 + 8*shells**2
-    atoms = len(topology.nuclear_charges) + shells
-    tables = (4*(6*atoms + 8*shells + shells+1)
-              + 8*(20 + 3*atoms + total_primitive + total_coefficients))
     bounds = 16*shells**2 if cutoff > 0 else 0  # Schwarz plus optional density bounds
-    # ERICanonicalQuartets owns Pair{int,int,unsigned} and two size_t index
-    # arrays. Full direct windows reserve each array exactly, with no map or
-    # growth/copy peak. Budget 16 bytes per Pair (12 on the pinned LP64 ABI),
-    # two 8-byte indices, plus vector/control-block/allocation overhead. Basis
-    # and coordinate VJP workers share this immutable schedule once per call.
-    shell_pairs = shells*(shells+1)//2
-    schedule = 32*shell_pairs + 256
-    # Coordinate VJPs reduce one ENV-sized vector per worker. Private value
-    # outputs have a separate native cap and are absent for one worker.
+    # Each additional VJP target reduces one more ENV vector per worker.
+    scratch += (targets-1)*8*(20+3*atoms+total_primitive+total_coefficients)
+    # Private value outputs have a separate native cap and are absent for one worker.
     nao = sum(c*(f if topology.cart else 2*l+1)
               for l, f, c in zip(angular, cart_dims, contractions))
     limit = _private_output_limit(getattr(provider, 'private_output_bytes', None)
@@ -236,8 +258,8 @@ class NativeDirectBasis:
 
         evaluate.defjvp(jvp, symbolic_zeros=True)
         eri = evaluate(self.parameters)
-        # If a prepared CPU action is later moved to CUDA, retain the bounded
-        # CPU shell callback instead of the generic packed GPU row gather.
+        # A prepared CPU action on another device uses the direct engine
+        # there, avoiding a transfer of the packed four-index cache.
         return lambda density: jax.lax.platform_dependent(
             density, cpu=lambda d: packed_jk(eri, d, with_j=with_j, with_k=with_k),
             default=lambda d: bound.get_jk(d, screening_threshold=screening_threshold,
@@ -364,6 +386,8 @@ def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k
     nops = int(with_j) + int(with_k)
 
     def apply(env, density, *reference):
+        if density.ndim == 4:
+            return _density_transpose(lambda d: apply(env, d, *reference), density)
         handle = register_integrals()
         if screened and not hasattr(handle, "GradSCFDirectJKScreened"):
             raise RuntimeError("Density-screened direct J/K requires rebuilding with "
@@ -387,9 +411,10 @@ def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k
             private_output_bytes=np.int64(private_output_bytes),
         )
 
-    # Keep the shell engine on CPU when response arrays live on CUDA. Only
-    # bounded density/J/K batches cross devices, never an AO ERI tensor.
-    register_cpu_product(primitive, apply, lambda env, d, *s: (nops, *d.shape))
+    from .autodiff.libintx_jk import cuda_jk_rule
+    cuda_rule = cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k)
+    register_cpu_product(primitive, apply, lambda env, d, *s: _jk_shape(d, nops),
+                         cuda_rule=partial(cuda_rule, False))
 
     def jvp(primals, tangents):
         env, d, *reference = primals
@@ -405,38 +430,19 @@ def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k
             tangent = (jnp.zeros_like(value) if isinstance(tangent, ad.Zero) else tangent) + basis_zero
         return value, tangent
 
-    def transpose(cot, env, d, *reference):
-        if ad.is_undefined_primal(env) or any(ad.is_undefined_primal(s) for s in reference):
-            raise NotImplementedError(
-                "Direct J/K basis/geometry VJP is not implemented."
-            )
-        if not ad.is_undefined_primal(d):
-            return (None, None, *([None] * len(reference)))
-        result = (ad.Zero(d.aval) if isinstance(cot, ad.Zero) else
-                  _density_transpose(lambda d: primitive.bind(env, d, *reference), cot))
-        return (None, result, *([None] * len(reference)))
-
-    def batch(args, axes):
-        size = next(x.shape[a] for x, a in zip(args, axes) if a is not None)
-        arrays = tuple(batching.bdim_at_front(x, a, size) for x, a in zip(args, axes))
-        return jax.lax.map(lambda xs: primitive.bind(*xs), arrays), 0
-
-    ad.primitive_jvps[primitive] = jvp
-    ad.primitive_transposes[primitive] = transpose
-    batching.primitive_batchers[primitive] = batch
+    _register_density_rules(primitive, 1, nops, jvp)
     return primitive
 
 
 @lru_cache(maxsize=32)
 def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k, private_output_bytes, screened=False):
-    from functools import partial
-    from .autodiff.common import batch_product
     from .autodiff.direct_jk import geometry_products
 
     atoms = np.asarray(atoms_key, dtype=np.int32)
     offsets = atoms[:, 1, None] + np.arange(3)[None, :]
     operator = _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k, private_output_bytes, screened)
-    geometry = geometry_products(atoms_key, basis_key, cart, with_j, with_k, workers=workers, cutoff=cutoff)
+    geometry, _ = geometry_products(atoms_key, basis_key, cart, with_j, with_k, workers=workers,
+                                 cutoff=cutoff, private_output_bytes=private_output_bytes)
 
     def pack(env, coordinates):
         return env.at[offsets].set(coordinates, unique_indices=True)
@@ -448,7 +454,7 @@ def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, 
 
     value.def_impl(apply)
     value.def_abstract_eval(lambda env, coordinates, density, *s:
-        jax.core.ShapedArray((int(with_j)+int(with_k), *density.shape), jnp.float64))
+        jax.core.ShapedArray(_jk_shape(density, int(with_j)+int(with_k)), jnp.float64))
     mlir.register_lowering(value, mlir.lower_fun(apply, multiple_results=False))
 
     def value_jvp(primals, tangents):
@@ -469,33 +475,70 @@ def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, 
             # The absent-reference sentinel requests basis-only screening. Keep
             # the primal reference even when payloads become tangents/cotangents.
             screen = reference[0] if reference else jnp.zeros((0, *density.shape[-2:]), dtype=env.dtype)
-            terms.append(geometry.bind(pack(env, coordinates), density, screen, direction))
+            terms.append(geometry[1].bind(pack(env, coordinates), density, screen, direction))
         return primal, sum(terms) if terms else ad.Zero.from_primal_value(primal)
 
-    def transpose(cotangent, env, coordinates, density, *reference):
-        if (ad.is_undefined_primal(env) or ad.is_undefined_primal(coordinates)
-                or any(ad.is_undefined_primal(s) for s in reference)):
-            raise NotImplementedError("A direct J/K density transpose requires its primal basis and coordinates")
-        if not ad.is_undefined_primal(density):
-            return (None, None, None, *([None] * len(reference)))
-        # Keep coordinates and the primal reference explicit in the transpose.
-        result = (ad.Zero(density.aval) if isinstance(cotangent, ad.Zero) else
-                  _density_transpose(lambda d: value.bind(env, coordinates, d, *reference), cotangent))
-        return (None, None, result, *([None] * len(reference)))
-
-    ad.primitive_jvps[value] = value_jvp
-    ad.primitive_transposes[value] = transpose
-    batching.primitive_batchers[value] = partial(batch_product, value)
+    _register_density_rules(value, 2, int(with_j)+int(with_k), value_jvp)
     return value.bind
+
+
+def _jk_shape(density, nops):
+    # Only the internal joint adjoint has a leading J/K axis.
+    return density.shape[1:] if density.ndim == 4 else (nops, *density.shape)
+
+
+def _register_density_rules(primitive, index, nops, forward_jvp):
+    """Transpose J/K with every physical operand and screen reference intact.
+
+    The ordinary map D -> (J(D), K(D)) and its adjoint (A,B) -> J(A)+K(B)
+    use the same primitive. A second transpose returns the ordinary map.
+    """
+    def transpose(cot, *args):
+        if any(ad.is_undefined_primal(x) for i, x in enumerate(args) if i != index):
+            raise NotImplementedError("Direct J/K density transpose requires its physical inputs")
+        result = [None] * len(args)
+        d = args[index]
+        if ad.is_undefined_primal(d):
+            if isinstance(cot, ad.Zero):
+                result[index] = ad.Zero(d.aval)
+            else:
+                payload = cot if nops == 2 else cot[0]
+                value = primitive.bind(*args[:index], payload, *args[index+1:])
+                result[index] = value if nops == 2 else value[0]
+        return tuple(result)
+
+    def jvp(primals, tangents):
+        d = primals[index]
+        if d.ndim == 3:
+            return forward_jvp(primals, tangents)
+        # Reuse the existing physical JVP for mixed derivatives. Preserve
+        # symbolic zeros so inactive geometry/basis work stays inactive.
+        def flatten(args):
+            x = args[index]
+            flat = (ad.Zero(jax.core.ShapedArray((2*d.shape[1], *d.shape[2:]), d.dtype))
+                    if isinstance(x, ad.Zero) else x.reshape(-1, *x.shape[-2:]))
+            return (*args[:index], flat, *args[index+1:])
+
+        primal, tangent = forward_jvp(flatten(primals), flatten(tangents))
+        value = _sum_density_blocks(primal)
+        return value, (ad.Zero.from_primal_value(value) if isinstance(tangent, ad.Zero)
+                       else _sum_density_blocks(tangent))
+
+    ad.primitive_jvps[primitive] = jvp
+    ad.primitive_transposes[primitive] = transpose
+    batching.primitive_batchers[primitive] = partial(batch_density, primitive, index)
+
+
+def _sum_density_blocks(value):
+    count = value.shape[1] // 2
+    return value[0, :count] + value[1, count:]
 
 
 def _density_transpose(apply, cotangent):
     """J and K are self-adjoint linear maps on nonsymmetric AO densities."""
     if cotangent.shape[0] == 1:
         return apply(cotangent[0])[0]
-    count = cotangent.shape[1]
-    value = apply(jnp.concatenate((cotangent[0], cotangent[1]), axis=0))
-    return value[0, :count] + value[1, count:]
+    return _sum_density_blocks(apply(cotangent.reshape(-1, *cotangent.shape[-2:])))
 
 
 def _validate_selection(with_j, with_k):

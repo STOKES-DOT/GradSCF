@@ -15,6 +15,19 @@ from gradscf.integrals.basis import BasisTopology, BasisParameters
 from gradscf.integrals.plan import make_plan
 
 
+def _ri_device(destination, plan=None):
+    """Choose a preparation device without initializing CUDA on a CPU call."""
+    if getattr(destination, "platform", None) == "gpu":
+        from ..backends.native.density_fitting import cuda_ri_available, supports_cuda_ri
+        if plan is not None:
+            top = plan.combined.topology
+            if not supports_cuda_ri(top.angular_momenta, top.contraction_counts):
+                return jax.devices("cpu")[0]
+        if cuda_ri_available() and "rocm" not in destination.client.platform_version.lower():
+            return destination
+    return jax.devices("cpu")[0]
+
+
 def _check_lindep(lindep):
     if not np.isfinite(lindep) or lindep <= 0:
         raise ValueError("lindep must be finite and positive.")
@@ -64,13 +77,15 @@ class AuxiliaryMetricFactor:
         three = jnp.asarray(three)
         if three.ndim != 2 or three.shape[0] != self.matrix.shape[1]:
             raise ValueError("Three-center shape differs from the auxiliary metric.")
-        matrix = jnp.asarray(self.matrix)
+        matrix = jax.device_put(self.matrix, getattr(three, "device", None))
         factors = (solve_triangular(matrix, three, lower=True)
                    if self.method == "cholesky" else matrix @ three)
         finite = jnp.all(jnp.isfinite(three)) & jnp.all(jnp.isfinite(factors))
-        if not isinstance(finite, jax.core.Tracer) and not bool(finite):
+        if isinstance(finite, jax.core.Tracer):
+            return jnp.where(finite, factors, jnp.nan)
+        if not bool(finite):
             raise ValueError("Whitened auxiliary factors must be finite.")
-        return jnp.where(finite, factors, jnp.nan)
+        return factors
 
 
 @dataclass(frozen=True)
@@ -152,19 +167,107 @@ class AuxiliaryPlan:
         three = evaluate(atm, bas, env, (m, n * (n + 1) // 2), layout=3, **kwargs)
         return metric, three
 
+    def _projector(self, left):
+        left = jnp.asarray(left)
+        if jnp.iscomplexobj(left):
+            raise NotImplementedError("Three-center MO projection requires real coefficients.")
+        if left.ndim != 2 or left.shape[0] != self.orbital.nao or not left.shape[1]:
+            raise ValueError("Expected a nonempty coefficient matrix of shape (nao, nleft).")
+        return left.astype(jnp.float64)
+
+    def project_three_center(self, parameters, auxiliary_parameters, left, *, ad_cache_bytes=64 << 20):
+        """Return raw (P, a, j) integrals, contracting the first AO with left[:, a].
+
+        The fixed-basis map is linear in real MO coefficients. CUDA accumulates
+        both images of each AO pair without storing the packed 3c tensor
+        for value-only calls. During MO AD, retain packed values up to
+        ad_cache_bytes (64 MiB by default). Zero forces recomputation.
+        """
+        from ..backends.native.density_fitting import project
+
+        return project(*self._pack(parameters, auxiliary_parameters), self._projector(left),
+                       naux=self.auxiliary.nao, cart=self.orbital.cart, ad_cache_bytes=ad_cache_bytes,
+                       split=len(self.orbital.angular_momenta))
+
     def _auxiliary_shell_widths(self):
         return tuple(nc * ((l+1)*(l+2)//2 if self.orbital.cart else 2*l+1)
                      for l, nc in zip(self.auxiliary.angular_momenta,
                                       self.auxiliary.contraction_counts))
 
-    def three_center_blocks(self, parameters, auxiliary_parameters, *, max_rows):
+    def evaluate_geometry(self, parameters, auxiliary_parameters):
+        """Return the Coulomb metric and packed 3c values with geometry AD.
+
+        Orbital and auxiliary shell centers move independently in Bohr.
+        Tie them to nuclei in the calling graph for molecular gradients.
+        Both bases' exponents and coefficients must remain fixed.
+        """
+        return self._geometry_integrals(parameters, auxiliary_parameters)
+
+    def _geometry_integrals(self, parameters, auxiliary_parameters, left=None):
+        from dataclasses import replace
+        from ..backends.native.autodiff.geometry import evaluate_ri_geometry
+
+        p, a = parameters, auxiliary_parameters
+        atm, bas, env = self._pack(
+            replace(p, centers=jnp.zeros_like(p.centers), nuclear_coords=jnp.zeros_like(p.nuclear_coords)),
+            replace(a, centers=jnp.zeros_like(a.centers)))
+        coords = jnp.concatenate((p.nuclear_coords, p.centers, a.centers))
+        return evaluate_ri_geometry(atm, bas, env, coords, self.orbital.nao, self.auxiliary.nao,
+                                    len(self.orbital.angular_momenta), self.orbital.cart, left=left)
+
+    def geometry_factors(self, parameters, auxiliary_parameters, *, lindep=1e-12):
+        """Whiten with live metric and 3c derivatives through second order.
+
+        Require a full-rank positive metric with squared Cholesky pivots
+        above lindep. Rank failure raises eagerly and produces NaNs under
+        tracing. Use factors() for a fixed-geometry rank-truncated fit.
+        """
+        _check_lindep(lindep)
+        metric, three = self.evaluate_geometry(parameters, auxiliary_parameters)
+        return self._whiten_geometry(metric, three, lindep)
+
+    def geometry_mo_factors(self, parameters, auxiliary_parameters, left, right, *, lindep=1e-12):
+        """Return whitened (Q,i,j) factors with joint MO and center response.
+
+        Project the narrower space while generating the three-center
+        products. Both coefficient matrices are live, real and in AO order.
+        The rank and primitive-parameter restrictions of geometry_factors apply.
+        """
+        _check_lindep(lindep)
+        left, right = self._projector(left), self._projector(right)
+        swap = left.shape[1] > right.shape[1]
+        if swap:
+            left, right = right, left
+        metric, half = self._geometry_integrals(parameters, auxiliary_parameters, left)
+        raw = jnp.einsum("Pij,jb->Pib", half, right, precision="highest")
+        result = self._whiten_geometry(metric, raw, lindep)
+        return result.swapaxes(1, 2) if swap else result
+
+    @staticmethod
+    def _whiten_geometry(metric, three, lindep):
+        from jax.scipy.linalg import solve_triangular
+
+        lower = jnp.linalg.cholesky(metric)
+        valid = jnp.all(jnp.isfinite(lower)) & jnp.all(jnp.diag(lower)**2 > lindep)
+        if not isinstance(valid, jax.core.Tracer) and not bool(valid):
+            raise ValueError("RI geometry AD requires a full-rank auxiliary Coulomb metric.")
+        flat = three.reshape(three.shape[0], -1)
+        return solve_triangular(jnp.where(valid, lower, jnp.nan), flat, lower=True).reshape(three.shape)
+
+    def three_center_blocks(self, parameters, auxiliary_parameters, *, max_rows, left=None):
         """Yield unwhitened packed AO-pair blocks in auxiliary shell order.
 
         Use the complete ATM/ENV tables and restrict only the BAS rows
-        of the auxiliary shells. This is a fixed-basis native value path.
+        of the auxiliary shells. Supply left to generate projected (P,a,j)
+        tiles at fixed basis, otherwise return packed (P,ij) values.
         """
-        from gradscf.integrals.backends.native.density_fitting import evaluate
+        yield from self._blocks(self._pack(parameters, auxiliary_parameters), max_rows, left)
 
+    def _blocks(self, tables, max_rows, left):
+        from ..backends.native.density_fitting import evaluate, project
+
+        if left is not None:
+            left = self._projector(left)
         if isinstance(max_rows, bool) or not isinstance(max_rows, Integral) or max_rows < 1:
             raise ValueError("max_rows must be a positive integer")
         cart = self.orbital.cart
@@ -172,7 +275,7 @@ class AuxiliaryPlan:
         if max(widths) > max_rows:
             raise ValueError("Three-center workspace must fit one complete auxiliary shell")
         offsets = np.concatenate(([0], np.cumsum(widths)))
-        atm, bas, env = self._pack(parameters, auxiliary_parameters)
+        atm, bas, env = tables
         bas = np.asarray(bas)
         split = len(self.orbital.angular_momenta)
         n = self.orbital.nao
@@ -182,8 +285,11 @@ class AuxiliaryPlan:
             last = int(np.searchsorted(offsets, offsets[first]+max_rows, side="right")-1)
             block_basis = np.concatenate((bas[:split], bas[split+first:split+last]), axis=0)
             rows = int(offsets[last]-offsets[first])
-            yield evaluate(atm, block_basis, env, (rows, npair), layout=3,
-                           cart=cart, split=split)
+            if left is None:
+                yield evaluate(atm, block_basis, env, (rows, npair), layout=3, cart=cart, split=split)
+            else:
+                yield project(atm, block_basis, env, left, naux=rows, cart=cart, split=split,
+                              ad_cache_bytes=0)
             first = last
 
     def metric_factor(self, parameters, auxiliary_parameters, *, lindep=1e-12):
@@ -193,13 +299,22 @@ class AuxiliaryPlan:
         when their physical centers and the complete auxiliary basis are fixed.
         This host factorization provides no exponent or geometry AD rule.
         """
-        from gradscf.integrals.backends.native.density_fitting import evaluate
-
         _check_lindep(lindep)
         signature = self._signature(parameters, auxiliary_parameters)
-        atm, bas, env = self._pack(parameters, auxiliary_parameters)
+        return self._metric(self._pack(parameters, auxiliary_parameters), signature, lindep)
+
+    def metric_and_blocks(self, parameters, auxiliary_parameters, *, max_rows, left=None, lindep=1e-12):
+        """Bind the current basis once for both the metric and a single block stream."""
+        _check_lindep(lindep)
+        signature = self._signature(parameters, auxiliary_parameters)
+        tables = self._pack(parameters, auxiliary_parameters)
+        return self._metric(tables, signature, lindep), self._blocks(tables, max_rows, left)
+
+    def _metric(self, tables, signature, lindep):
+        from ..backends.native.density_fitting import evaluate
+
         m = self.auxiliary.nao
-        metric = evaluate(atm, bas, env, (m, m), layout=2,
+        metric = evaluate(*tables, (m, m), layout=2,
                           cart=self.orbital.cart, split=len(self.orbital.angular_momenta))
         return self._factor_metric(metric, signature, lindep)
 
@@ -225,7 +340,8 @@ class AuxiliaryPlan:
     def factors(self, parameters, auxiliary_parameters, *, lindep=1e-12, metric_factor=None):
         """Whiten packed three-center integrals by the auxiliary Coulomb metric.
 
-        A host Cholesky factorization is used for this fixed-basis cache. If
+        The small metric is factored on the host. CUDA three-center arrays
+        remain on device for the triangular solve or eigenspace projection. If
         the auxiliary metric is numerically dependent, discard eigenmodes
         below ``lindep``. This rank choice is not a basis/geometry AD rule.
         Orbital coefficient AD requires a precomputed ``metric_factor``; its
@@ -237,14 +353,15 @@ class AuxiliaryPlan:
         if metric_factor is None:
             metric, three = self.evaluate(parameters, auxiliary_parameters)
             metric_factor = self._factor_metric(metric, signature, lindep)
+            if three.device.platform == "cpu":
+                return jnp.asarray(metric_factor.whiten(three))
         else:
             if (not isinstance(metric_factor, AuxiliaryMetricFactor)
                     or metric_factor.signature != signature or metric_factor.lindep != lindep
                     or metric_factor.matrix.shape[1] != self.auxiliary.nao):
                 raise ValueError("Cached auxiliary metric signature, geometry or lindep differs.")
             three = self._three_center(parameters, auxiliary_parameters)
-            return metric_factor.whiten_differentiable(three)
-        return jnp.asarray(metric_factor.whiten(three))
+        return metric_factor.whiten_differentiable(three)
 
 
 def make_auxiliary_plan(orbital, auxiliary):
@@ -265,10 +382,12 @@ def unpack_factors(packed, nao):
     packed = jnp.asarray(packed)
     if packed.ndim != 2 or packed.shape[1] != nao * (nao + 1) // 2:
         raise ValueError("Packed RI factor shape mismatch.")
-    i, j = np.tril_indices(nao)
-    out = jnp.zeros((packed.shape[0], nao, nao), dtype=packed.dtype)
-    out = out.at[:, i, j].set(packed)
-    return out.at[:, j, i].set(packed)
+    # One gather touches the diagonal once. Its transpose accumulates
+    # both off-diagonal cotangents into their shared packed element.
+    ids = jnp.arange(nao, dtype=jnp.int32 if nao <= 46340 else jnp.int64)
+    hi = jnp.maximum(ids[:, None], ids)
+    index = hi*(hi+1)//2 + jnp.minimum(ids[:, None], ids)
+    return packed[:, index]
 
 
 def project_factors(packed_primitive, transform, *, block_size=64):

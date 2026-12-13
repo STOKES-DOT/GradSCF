@@ -66,12 +66,14 @@ Implemented product families have separate limits:
 | Packed s4/s8 ERIs and bounded slabs | First/second coordinate products without a full-ERI gather |
 | Static ordinary Cartesian shell windows | Coordinate products through order four; spherical/range-separated higher products are separate unsupported cases |
 | One-electron matrices and ordinary full-s1 ERIs | Raw coefficient first/second products and exponent first products, including the JAX normalization chain |
+| RI metric and packed 3c | First and second coordinate products for orbital and auxiliary centers. Differentiable whitening requires a full-rank metric |
+| Projected 3c | Linear MO coefficient map and transpose for a fixed basis and geometry |
 | Fixed-auxiliary RI | Orbital coefficient first/second and exponent first products with a precomputed, signature-checked metric |
 | Shell-direct J/K | Density response and first/second coordinate response; coordinate AD requires zero screening cutoff |
 
 Exponent Hessians, true higher coefficient products beyond the implemented
-families, mixed coefficient/exponent/geometry derivatives, RI geometry/auxiliary
-AD, and primitive basis-parameter AD of the direct J/K provider remain explicit
+families, mixed coefficient/exponent/geometry derivatives, auxiliary primitive
+parameter AD, and primitive basis-parameter AD of the direct J/K provider remain explicit
 limitations. A projected contraction matrix keeps its own JAX dependence; it
 does not create missing primitive-basis rules. Limits also depend on layout,
 angular momentum and range parameter. No arbitrary-order claim follows from

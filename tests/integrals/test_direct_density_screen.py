@@ -180,7 +180,7 @@ def test_rsh_uses_each_operator_mask_with_one_screen_reference(system):
     compare(actual, expected)
 
 
-def test_positive_cutoff_retains_translation_response_and_primitive_basis_guard(system):
+def test_positive_cutoff_retains_translation_and_exponent_response(system):
     def moved(t):
         parameters = replace(system.parameters, centers=system.parameters.centers + t)
         return NativeDirectBasis(system.plan, parameters).get_jk(system.density,
@@ -191,8 +191,11 @@ def test_positive_cutoff_retains_translation_response_and_primitive_basis_guard(
         parameters = replace(system.parameters, exponents=tuple(a*jnp.exp(t) for a in system.parameters.exponents))
         return NativeDirectBasis(system.plan, parameters).get_jk(system.density,
             screen_density=system.screen, screening_threshold=CUTOFF)
-    with pytest.raises((NotImplementedError, RuntimeError), match='(?i)(basis|exponent|coefficient)'):
-        jax.block_until_ready(jax.jit(lambda t: jax.jvp(changed, (t,), (jnp.ones_like(t),))[1])(jnp.asarray(0.)))
+    tangent = jax.jit(lambda t: jax.jvp(changed, (t,), (jnp.ones_like(t),))[1])(jnp.asarray(0.))
+    step = 1.e-5
+    finite = jax.tree.map(lambda x, y: (x-y)/(2*step), changed(step), changed(-step))
+    assert any(np.linalg.norm(x)>1.e-6 for x in finite)
+    compare(tangent, finite, 2.e-8)
 
 
 def test_opaque_provider_cannot_silently_ignore_screen_reference():

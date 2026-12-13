@@ -60,9 +60,15 @@ def coefficient_products(operator, atoms, basis, ncoeff, shape, cart, split, ope
             check_workspace(identity=suffix.endswith("vjp"))
             return jax.core.ShapedArray(output_shape, jnp.float64)
 
-        primitive.def_impl(product)
+        if operator == "three_center":
+            from ..density_fitting import cuda_ri_rule
+            from .common import register_cpu_product
+            register_cpu_product(primitive, product, lambda *args, out=output_shape: out,
+                cuda_rule=cuda_ri_rule(atoms, basis, cart, split, 3, shape, derivative=1, suffix=suffix))
+        else:
+            primitive.def_impl(product)
+            mlir.register_lowering(primitive, mlir.lower_fun(product, multiple_results=False), platform="cpu")
         primitive.def_abstract_eval(abstract_eval)
-        mlir.register_lowering(primitive, mlir.lower_fun(product, multiple_results=False), platform="cpu")
 
     def derivative(primitive, primals, tangents):
         env, coefficients, vector = primals

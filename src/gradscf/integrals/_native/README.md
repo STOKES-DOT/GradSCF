@@ -20,6 +20,8 @@ remain unmodified; adaptations belong in `patches/`.
 - `csrc/ao_grid.cc`, `csrc/ao_grid_cuda.cu`, `csrc/ao_grid.h`: molecular AO grid collocation.
 - `csrc/becke_grid.cc`, `csrc/becke_grid_cuda.cu`: Becke quadrature weight partitioning.
 - `csrc/geometry.cc`: streaming analytic coordinate JVP/VJP drivers.
+- `csrc/libintx_eri.cuh`, `csrc/libintx_quartets.cuh`: CUDA integral recurrence and traversal.
+- `csrc/libintx_jk.cu`: J/K screening and contraction.
 - `csrc/geometry_hessian.cc`: analytic bilinear coordinate Hessian products and adjoints.
 - `csrc/geometry_contraction.h`: shared second-coordinate contraction and nuclear-center terms.
 - `csrc/geometry_higher.cc`: Cartesian cubic/quartic products by exact Gaussian center recurrence.
@@ -88,6 +90,162 @@ partition processes point tiles and writes the normalized weight for each
 point's owner. Set `GRADSCF_NATIVE_THREADS=4` to let up to four XLA CPU
 workers process disjoint tiles. Each worker reuses tile-local distances
 and products. Both native partitions evaluate every atom pair.
+
+## One-electron geometry pullbacks
+
+For overlap, kinetic energy, nuclear attraction, dipole and Rinv,
+`jax.vmap(pull)(weights)` contracts up to eight independent cotangents
+per traversal when geometry and any fixed Hessian direction are shared.
+Larger batches are tiled. Each worker accumulates one coordinate vector
+per target. Set `GRADSCF_NATIVE_THREADS` to parallelize the outer shells
+on the CPU. A CUDA program transfers each group through the host bridge.
+
+For point nuclei the derivative of each Rinv term contributes opposite
+signs to its nuclear position and AO center. The first derivative reuses
+that term for both contributions. Independent floating centers and
+explicit dipole and Rinv origins retain their own derivatives. Rebuild
+the native library to use the additional leading cotangent dimension.
+
+## CUDA direct J/K
+
+On Linux, supply a local [LibintX 098ffa5 source tree](https://github.com/ValeevGroup/libintx/tree/098ffa5e5df425ae78e4ed1302e3b4ec2735fe45)
+including its headers. This optional target uses the upstream Boys function
+and interpolation tables (LGPL-3.0-or-later). GradSCF implements the Cartesian
+Hermite recurrence, its directional derivatives and the direct contractions.
+The CPU build has no LibintX dependency. The V100 tests used CUDA 12.9, a
+C++20-capable CUDA host compiler and JAX FP64.
+
+```sh
+PYTHONPATH=src python -m gradscf.integrals._native.build --cuda --cuda-architectures 70 --libintx-source "$LIBINTX_SOURCE"
+PYTHONPATH=src JAX_PLATFORMS=cuda,cpu JAX_ENABLE_X64=1 python -m pytest -q tests/integrals/test_libintx_geometry_gpu.py
+```
+
+Restart Python after rebuilding. On a CUDA device this enables direct
+Coulomb and exchange values, density response, and first and second
+geometry products for Cartesian and real spherical s–g shells. The existing
+`plan.get_jk` and SCF interfaces select the kernels. Long-range ERIs,
+basis-parameter products and higher angular momenta retain the CPU path.
+GPU atomic sums can differ in the last few bits.
+
+The device recurrence in `libintx_eri.cuh` is independent of the
+contraction. `libintx_quartets.cuh` prepares pair expansions and streams
+unscaled canonical quartets to the consumer supplied to `launch_quartets`.
+The consumer selects quartets with `keep`, reports invalid inputs and
+reduces values or gradients. It owns the symmetry weights and must honor
+the lane mask during warp reductions. `libintx_jk.cu` provides the
+J/K consumer. The Python and CUDA v4 calling conventions are unchanged.
+
+Each unordered AO pair appears once in the schedule. Pairs with the same
+Cartesian powers, primitive counts and contraction counts are grouped.
+With a positive cutoff, a single radix key groups similar Schwarz bounds
+within each class. The key drops low bits only for ordering. Screening uses
+the original FP64 bounds in the requested AO representation, before
+transforming densities to Cartesian components.
+
+Only topology persists across calls. Each call can reuse the Gaussian
+product centers, exponent sums, weights and Hermite coefficients of its
+primitive pairs across quartets. Geometry products also store the required
+derivatives for the current direction. XLA owns the temporary table, capped
+at 256 MiB per call. Larger tables use the same recurrence on demand on
+the GPU. Rebuild older CUDA extensions for the v4 J/K interface.
+
+For a joint density pullback the private primitive accepts two blocks
+of weights, one for J and one for K. The CUDA kernel accumulates
+`J(A) + K(B)` into one output per density in a single traversal of the
+joint primal mask. Only Coulomb contributions exploit matrix symmetry.
+Exchange supports nonsymmetric densities and weights. Outer derivatives
+reuse the ordinary J/K response rules with explicit physical operands.
+
+A positive `screening_threshold` retains a shell quartet when the product
+of its Schwarz bounds reaches the threshold. With `screen_density`, the
+same local contribution test as libcint also applies. An absent reference
+disables this second test. An explicit zero reference screens every quartet.
+JVPs and VJPs use the primal selection away from its discontinuities.
+A batch of up to eight independent cotangents can reuse each selected
+integral block. Larger batches are tiled. The pair schedule and screening
+tables require quadratic storage. There is no four-index ERI buffer.
+
+## CUDA auxiliary RI
+
+The [CUDA build](#cuda-direct-jk) exports `gradscf_libintx_ri_cuda_v1`.
+GradSCF's `csrc/libintx_ri.cu` uses the common Hermite recurrence and
+LibintX Boys tables for ordinary Coulomb integrals in FP64. A single
+auxiliary Gaussian is expanded against the constant function with no
+extra s normalization. The two-center metric is symmetric. Three-center
+values have shape `(naux, nao * (nao + 1) // 2)` with the lower triangle
+in libcint order and a full-weight diagonal. Sorting work by contraction
+length leaves that order unchanged.
+
+Both orbital and auxiliary bases support Cartesian and real spherical
+s through g shells, including multiple contractions. The CUDA call
+accepts up to 65535 Cartesian functions in its combined table. Unsupported
+tables and CPU builds use the native CPU implementation. Only shell maps
+and schedules can be reused across geometries.
+
+`plan.evaluate` returns values. For fixed geometry and auxiliary parameters,
+compute `metric = plan.metric_factor(p, aux)` once, then differentiate
+`plan.factors(p, aux, metric_factor=metric)` with respect to the orbital
+basis. The three-center products support coefficient JVPs, VJPs and
+Hessian actions, and first-order exponent JVPs and VJPs. Auxiliary
+primitive parameters and higher exponent products remain unsupported.
+The host selects the metric rank and computes its Cholesky or spectral
+factor. The ordinary CUDA path whitens packed three-center values on
+device. [Streamed GW](../../gw/README.md#streamed-native-ri) projects
+each raw block first.
+
+## RI coordinate products
+
+`plan.evaluate_geometry(p, aux)` treats orbital and auxiliary centers as
+independent coordinates in Bohr. Bind both sets of centers to the nuclear
+positions in the caller for molecular derivatives. The molecular SCF input
+builders do this when tracing an explicit auxiliary fit. Fixed basis
+exponents and contraction coefficients are required.
+
+`plan.geometry_factors(p, aux, lindep=1e-12)` computes `V = L @ L.T`
+and solves `L @ factors = three` with JAX. Both `V` and `three` respond
+to center displacements. Every squared Cholesky pivot must exceed
+`lindep`. A failed rank check raises a value error in eager execution
+and produces NaNs under JIT. The fixed-geometry cache retains its host
+rank reduction and rejects differentiated coordinates.
+
+The CPU driver contracts libcint derivatives with displacements or
+cotangents shell by shell. Relative coordinates account for the auxiliary
+center by translation invariance. CUDA uses the same Hermite gradient and
+directional derivative as direct J/K, with one constant leg per auxiliary
+Gaussian. Both implementations provide JVPs, VJPs and Hessian products
+without storing an integral-coordinate Jacobian. Third derivatives and
+mixed basis and geometry derivatives are unsupported. Rebuild the native
+library before using these products.
+
+### Projected 3c response
+
+For `plan.geometry_mo_factors`, a single half transform has the form
+`H = B C` with a symmetric AO matrix B for each auxiliary row.
+CUDA evaluates `dH = dB C + B dC` in one pass when centers and the
+projected MO coefficients both move. A second direction also contributes
+the two cross terms. The joint derivative uses a concatenated direction
+or cotangent for the packed environment and the MO coefficient matrix.
+No full 3c AO cotangent is needed. The separate CPU driver contracts
+libcint derivatives directly with MO weights and composes the joint
+response with the existing coefficient products.
+
+On the CUDA projected geometry target, derivative codes 3 and 4
+use one and two center directions. The transpose flag selects
+forward (0), MO adjoint (1) or center adjoint (2). Codes 5 and 6
+take joint directions and select forward (0) or joint adjoint (2).
+The projected response requires rebuilding the native library and
+restarting Python. The ordinary fixed-basis projection and raw 2c/3c
+interfaces retain their previous calling conventions.
+
+## CUDA ERI slabs for MO blocks
+
+The same optional build exports `gradscf_libintx_slab_cuda_v1`.
+`csrc/libintx_slab.cu` consumes the shared canonical quartet traversal
+for padded Cartesian windows, with all distinct AO permutations and
+their coordinate pullbacks. See [AO-to-MO transformations](../../ao2mo/README.md)
+for the spherical projection, memory limits and selection conditions.
+The CPU s1 driver writes directly into exact-size or leading-padded
+buffers and repacks when an inner-axis stride changes.
 
 ## Parameter VJP threading and reuse
 
@@ -274,13 +432,13 @@ Cartesian ERI shell windows retain coordinate products through order four;
 spherical windows, packed s4/s8 buffers and bounded slabs retain the separate
 first/second-order boundary. Packed values and coordinate products are produced
 in their requested layout, without gathering a full ERI tensor. Shell-direct J/K
-has its own density/coordinate rules, described below. ECP geometry and
-auxiliary RI geometry/parameter AD remain unsupported.
+has its own density/coordinate rules, described below. ECP geometry AD
+remains unsupported.
 
-Integral products execute on CPU. Selected bounded/one-electron calls can use
-a CPU callback when their JAX caller is on CUDA; this does not introduce a GPU
-Gaussian engine. GPU model/SCF workflows explicitly transfer physical inputs
-and cotangents. Periodic FFT/GTH and spinor methods are separate interfaces.
+CPU kernels provide the default integral products. The optional CUDA kernels
+above cover specific J/K, RI and slab products. Selected bounded and
+one-electron calls still use a CPU callback from CUDA. Periodic FFT/GTH
+and spinor methods have separate interfaces.
 An explicitly requested full-s1 ERI output still requires O(nao^4) storage.
 
 ### Fixed long-range ERIs
@@ -363,13 +521,13 @@ gradient = jax.jit(jax.grad(lambda c: (factors(c)**2).sum()))(params.coefficient
 ```
 
 The cached RI path supports orbital coefficient JVP/VJP/HVP at fixed auxiliary
-basis and geometry. Auxiliary-parameter and RI geometry AD remain
-explicitly unsupported; a cached host metric cannot stand in for their
-derivatives. Packed/generic-window ERIs, direct ECP and primitive basis parameters
+basis and geometry. Use [RI coordinate products](#ri-coordinate-products)
+for derivatives through a moving metric. Auxiliary primitive parameters
+remain fixed. Packed/generic-window ERIs, direct ECP and primitive basis parameters
 of shell-direct J/K retain their explicit basis-AD limits. An explicit projected
 contraction matrix retains JAX dependence without creating missing primitive
-rules. The FFI remains CPU/float64; GPU SCF
-requires an explicit transfer of contracted physical inputs/cotangents.
+rules. The [CUDA RI kernels](#cuda-auxiliary-ri) support the corresponding
+fixed-metric orbital products in FP64.
 
 The 1e/RI coefficient tests compare libcint products with fourth-order finite
 differences and JAX contraction of fixed libcint primitive values, using s/p/d general

@@ -18,7 +18,7 @@ def verify_vendor(native):
 
 
 def build_native(*, build_dir, output_dir, jobs=2, blas_library=None, diagnostics=False,
-                 cuda=False, cuda_architectures=None):
+                 cuda=False, cuda_architectures=None, libintx_source=None):
     """Build the bundled integral sources against the available XLA FFI headers."""
     import jaxlib
 
@@ -34,6 +34,12 @@ def build_native(*, build_dir, output_dir, jobs=2, blas_library=None, diagnostic
         blas_args = [f"-DGRADSCF_BLAS_LIBRARY={blas_library.resolve()}"]
     if cuda_architectures is not None and not cuda:
         raise ValueError("cuda_architectures requires a CUDA build")
+    if libintx_source is not None:
+        if not cuda:
+            raise ValueError("libintx_source requires a CUDA build")
+        libintx_source = Path(libintx_source).resolve()
+        if not (libintx_source / "src/libintx/cuda/boys.cc").is_file():
+            raise ValueError("libintx_source must point to the LibintX 098ffa5 source tree")
     cuda_args = ([f"-DCMAKE_CUDA_ARCHITECTURES={cuda_architectures}"]
                  if cuda_architectures is not None else [])
     subprocess.run([
@@ -41,6 +47,7 @@ def build_native(*, build_dir, output_dir, jobs=2, blas_library=None, diagnostic
         "-DCMAKE_BUILD_TYPE=Release", f"-DJAX_INCLUDE_DIR={include}",
         f"-DGRADSCF_OUTPUT_DIR={output_dir.resolve()}", *blas_args,
         f"-DGRADSCF_LIBCINT_DIAGNOSTICS={'ON' if diagnostics else 'OFF'}",
+        f"-DGRADSCF_LIBINTX_SOURCE={libintx_source or ''}",
         f"-DGRADSCF_CUDA={'ON' if cuda else 'OFF'}", *cuda_args,
     ], check=True)
     subprocess.run(["cmake", "--build", str(build_dir.resolve()), "--parallel", str(jobs)], check=True)
@@ -56,17 +63,22 @@ def main():
     parser.add_argument("--cuda", action="store_true", help="Build the CUDA AO and Becke grid evaluators.")
     parser.add_argument("--cuda-architectures",
                         help="CMake CUDA architectures, e.g. 120 or '70;120'.")
+    parser.add_argument("--libintx-source", type=Path,
+                        help="Enable CUDA direct J/K and derivatives with a local LibintX 098ffa5 tree.")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     if args.cuda_architectures is not None and not args.cuda:
         parser.error("--cuda-architectures requires --cuda")
+    if args.libintx_source is not None and not args.cuda:
+        parser.error("--libintx-source requires --cuda")
     native = Path(__file__).resolve().parent
     if args.blas_library is not None and not args.blas_library.is_file():
         parser.error("--blas-library must point to an existing LP64 BLAS library")
     build_native(build_dir=args.build_dir or native / "build", output_dir=native / "lib",
                  jobs=args.jobs, blas_library=args.blas_library, diagnostics=args.diagnostics,
-                 cuda=args.cuda, cuda_architectures=args.cuda_architectures)
+                 cuda=args.cuda, cuda_architectures=args.cuda_architectures,
+                 libintx_source=args.libintx_source)
 
 
 if __name__ == "__main__":

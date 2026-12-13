@@ -147,24 +147,22 @@ static ffi::Error ERISliceImpl(ffi::BufferR2<ffi::S32> atoms,
     }
     std::vector<double> scratch(size_t(maxblock)+maxcache);
     double* output=result->typed_data();
-    std::fill(output,output+result->element_count(),0.);
-    // The vendor driver uses actual local AO strides. A dynamic slab owns at
-    // most one additional actual-sized buffer before copying into its padding.
+    // The s1 driver writes every selected element, including screened zeros.
+    // Leading-axis padding leaves the row-major strides unchanged.
+    const auto& shape=window.shape;
+    const auto& storage=window.storage;
+    const bool repack=!std::equal(shape.begin()+1,shape.end(),storage.begin()+1);
+    const size_t size=size_t(shape[0])*shape[1]*shape[2]*shape[3];
+    std::fill(output+(repack ? 0:size),output+result->element_count(),0.);
     std::vector<double> actual;
-    if (padded) {
-      size_t size=1;
-      for (int dimension:window.shape) size*=dimension;
-      actual.assign(size,0.);
-    }
-    double* values=padded ? actual.data() : output;
+    if (repack) actual.resize(size);
+    double* values=repack ? actual.data() : output;
     for (int i=0;i<window.shells[1]-window.shells[0];++i)
       for (int j=0;j<window.shells[3]-window.shells[2];++j)
         GTOnr2e_fill_s1(reinterpret_cast<LegacyIntor>(intor),NoPrescreen,
                         values,scratch.data(),1,i,j,window.shells.data(),t.ao.data(),
                         optimizer.value,t.atm.data(),t.natm,t.bas.data(),t.nbas,t.env.data());
-    if (padded) {
-      const auto& shape=window.shape;
-      const auto& storage=window.storage;
+    if (repack) {
       for (int i=0;i<shape[0];++i) for (int j=0;j<shape[1];++j)
         for (int k=0;k<shape[2];++k) {
           const size_t source=((size_t(i)*shape[1]+j)*shape[2]+k)*shape[3];
