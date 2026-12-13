@@ -190,13 +190,13 @@ def _strides(shape):
     return tuple(prod(shape[i+1:]) for i in range(len(shape)))
 
 
-def _map_indices(maps, rows, spectators, strides):
+def _map_indices(maps, rows, spectators, strides, xp=jnp):
     shape = (rows[0].size, spectators[0].size)
-    indices, signs = jnp.zeros(shape, dtype=jnp.int32), jnp.ones(shape, dtype=jnp.int8)
+    indices, signs = xp.zeros(shape, dtype=jnp.int32), xp.ones(shape, dtype=jnp.int8)
     for g, ((source, phase), stride) in enumerate(zip(maps, strides)):
         index = (rows[g][:, None], spectators[g][None, :])
-        indices += stride*jnp.asarray(source)[index]
-        signs *= jnp.asarray(phase)[index]
+        indices += stride*xp.asarray(source)[index]
+        signs *= xp.asarray(phase)[index]
     return indices, signs
 
 
@@ -302,13 +302,8 @@ def _action_payload(_function, space, block_size, keys, max_input_rank,
     return _action_layout(space, keys, max_input_rank, max_output_rank)[3]
 
 
-@array_cache(maxsize=16, max_bytes=64_000_000, payload_bytes=_action_payload)
-def _action(space, block_size, keys, max_input_rank, max_output_rank,
-             rematerialize=False):
-    """Share the numerical sigma graph across Hamiltonians on one topology."""
-    topology = _topology(space)
+def _action_plans(topology, keys, max_input_rank, max_output_rank):
     lookup = {b.counts: i for i, b in enumerate(topology.blocks)}
-    dimensions = tuple(map(len, topology.orbitals))
     plans = []
     for source, block in enumerate(topology.blocks):
         if not _within(block.counts, max_input_rank):
@@ -318,6 +313,17 @@ def _action(space, block_size, keys, max_input_rank, max_output_rank,
             counts = tuple(r+a for r, a in zip(remaining, m))
             if min(remaining) >= 0 and counts in lookup and _within(counts, max_output_rank):
                 plans.append((source, lookup[counts], m, l, index))
+
+    return plans
+
+
+@array_cache(maxsize=16, max_bytes=64_000_000, payload_bytes=_action_payload)
+def _action(space, block_size, keys, max_input_rank, max_output_rank,
+             rematerialize=False):
+    """Share the numerical sigma graph across Hamiltonians on one topology."""
+    topology = _topology(space)
+    dimensions = tuple(map(len, topology.orbitals))
+    plans = _action_plans(topology, keys, max_input_rank, max_output_rank)
 
     @jax.jit
     def columns(kernels, constant, vectors):
@@ -383,6 +389,77 @@ def _action_layout(space, keys, max_input_rank=None, max_output_rank=None):
     return maximum_left,maximum_spectators,maximum_created,maps
 
 
+# The cost of compiling hundreds of tiny spectator loops can dominate
+# small CI calculations. Keep two factored string maps per block, never
+# determinant-pair links. Larger or tightly budgeted cases use _contract.
+_SMALL_MAP_BYTES = 1 << 20
+
+
+def _small_groups(topology, keys, dimensions):
+    """Group similarly sized contractions and forecast padding before allocation."""
+    buckets = {}
+    offsets = [0]
+    for m, l in keys:
+        rows = prod(comb(n, a) for n, a in zip(dimensions, m))
+        cols = prod(comb(n, a) for n, a in zip(dimensions, l))
+        offsets.append(offsets[-1] + rows*cols)
+    for src, dst, m, l, key in _action_plans(topology, keys, None, None):
+        rest = tuple(a-b for a, b in zip(topology.blocks[src].counts, l))
+        nr, nl, nt = (prod(comb(n, a) for n, a in zip(dimensions, group))
+                      for group in (m, l, rest))
+        # Bin both axes in powers of four to limit the number of XLA shapes.
+        bucket = ((max(nr, nl)-1).bit_length()//2, (nt-1).bit_length()//2)
+        buckets.setdefault(bucket, []).append((src, dst, m, l, rest, offsets[key], nr, nl, nt))
+    edges = slots = 0
+    groups = []
+    for items in buckets.values():
+        nr, nl, nt = map(max, zip(*(item[-3:] for item in items)))
+        edges += len(items)*(nr+nl)*nt
+        slots += len(items)*nr*nl
+        groups.append((nr, nl, nt, tuple(items)))
+    return tuple(groups), edges, slots
+
+
+def _string_map(block, dimensions, removed, spectators):
+    maps = tuple(_annihilation_map(n, r, a) for n, r, a in zip(dimensions, block.counts, removed))
+    shape = tuple(comb(n, a) for n, a in zip(dimensions, removed))
+    rows = np.unravel_index(np.arange(prod(shape)), shape)
+    index, sign = _map_indices(maps, rows, spectators, _strides(block.shape), xp=np)
+    return block.indices[index], block.signs[index]*sign
+
+
+@array_cache(maxsize=16, max_bytes=16 << 20, payload_bytes=lambda fn, space, groups, size: size)
+def _small_action(space, groups, size):
+    topology = _topology(space)
+    dimensions = tuple(map(len, topology.orbitals))
+    tables = []
+    for nr, nl, nt, items in groups:
+        def empty(width, height, dtype=np.int32):
+            return np.zeros((len(items), width, height), dtype=dtype)
+        left, right, kernel = empty(nl, nt), empty(nr, nt), empty(nr, nl)
+        lhs, rhs = empty(nl, nt, np.int8), empty(nr, nt, np.int8)
+        for i, (src, dst, m, l, rest, offset, r, c, t) in enumerate(items):
+            shape = tuple(comb(n, a) for n, a in zip(dimensions, rest))
+            spectators = np.unravel_index(np.arange(t), shape)
+            left[i, :c, :t], lhs[i, :c, :t] = _string_map(topology.blocks[src], dimensions, l, spectators)
+            right[i, :r, :t], rhs[i, :r, :t] = _string_map(topology.blocks[dst], dimensions, m, spectators)
+            rhs[i] *= (-1)**sum(rest[g]*(l[h]+m[h]) for g in range(4) for h in range(g+1, 4))
+            kernel[i, :r, :c] = offset + np.arange(r*c).reshape(r, c)
+        tables.append((left, lhs, right, rhs, kernel))
+
+    @jax.jit
+    def columns(kernels, constant, vectors):
+        vectors = vectors.astype(jnp.result_type(vectors, constant, *kernels))
+        flat = jnp.concatenate([k.ravel() for k in kernels])
+        result = constant * vectors
+        for left, lhs, right, rhs, idx in tables:
+            block = vectors[left] * lhs[..., None]
+            product = flat[idx] @ block.reshape(*left.shape[:2], -1)
+            result = result.at[right].add(product.reshape(*right.shape, -1) * rhs[..., None])
+        return result
+    return columns
+
+
 def _budgeted_columns(space, kernels, constant, vectors, block_size, max_memory,
                        reserved_bytes, max_input_rank=None, max_output_rank=None):
     """Select creator/spectator and RHS widths from one forward-array budget."""
@@ -395,6 +472,20 @@ def _budgeted_columns(space, kernels, constant, vectors, block_size, max_memory,
     resident = reserved_bytes+maps+array_storage_bytes(vectors,constant,*kernels.values())
     resident += 6*space.size*vectors.shape[1]*item
     available = workspace_bytes(max_memory,resident_bytes=resident,device=getattr(vectors,'device',None))
+    if (space.size <= 256 and kernels and max_input_rank is None and max_output_rank is None
+            and max(maximum_created, maximum_spectators) <= block_size):
+        topology = _topology(space)
+        groups, edges, slots = _small_groups(topology, tuple(kernels), tuple(map(len, topology.orbitals)))
+        size = 5*edges + 4*slots  # one int32 label and int8 phase per string
+        fixed = 2*size + item*(2*slots + sum(k.size for k in kernels.values()))
+        batch = min(vectors.shape[1], (min(available, 32 << 20)-fixed)//max(1, 3*item*edges))
+        if groups and size <= _SMALL_MAP_BYTES and batch > 0:
+            columns = _small_action(space, groups, size)
+            values = tuple(kernels.values())
+            op = LinearOperator((space.size,)*2, dtype,
+                lambda x: columns(values, constant, x[:, None])[:, 0],
+                matmat=lambda x: columns(values, constant, x))
+            return apply_columns(op, vectors, int(batch))
     best = None
     widths = [1]
     while widths[-1] < block_size:

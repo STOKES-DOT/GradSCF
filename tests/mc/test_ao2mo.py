@@ -88,14 +88,20 @@ def test_active_blocks_preserve_repeated_and_aliased_requests(synthetic):
     _check_tree(blocks, (paaa, aaaa, paaa, ppaa, ppaa), 2e-11)
 
 
-def test_core_folding_rejects_packed_df_before_projection(synthetic):
+def test_core_folding_accepts_packed_df_and_rejects_wrong_width(synthetic):
     from gradscf.mc.integrals import transform_active_blocks
 
-    s, h, _, rotation, _, factors = synthetic
+    s, h, eri, rotation, enuc, factors = synthetic
     i, j = np.tril_indices(h.shape[0])
+    c = _frame(s, rotation)
+    expected = _oracle(h, eri, c, enuc, CORE, ACTIVE)
+    packed = factors[:, i, j]
+    actual = transform_active_blocks(h, c, core=CORE, active=ACTIVE, ecore=enuc,
+                                     blocks=BLOCKS, df_factors=packed)
+    _check_tree(actual, expected, 2e-11)
     with pytest.raises(ValueError, match="core folding"):
-        transform_active_blocks(h, _frame(s, rotation), core=CORE, active=ACTIVE,
-                                blocks=BLOCKS, df_factors=factors[:, i, j])
+        transform_active_blocks(h, c, core=CORE, active=ACTIVE, blocks=BLOCKS,
+                                df_factors=packed[:, :-1])
 
 
 @pytest.fixture(scope="module")

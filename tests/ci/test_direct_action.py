@@ -286,3 +286,54 @@ def test_n2_sto3g_cisd_matches_pyscf():
     result = ci.CISD(native, conv_tol=1e-10, max_cycle=120, max_space=30).run()
     assert result.converged
     np.testing.assert_allclose(result.e_tot, reference.e_tot, atol=2e-9, rtol=0)
+
+
+@pytest.mark.parametrize("unrestricted", [False, True])
+def test_grouped_ci_string_maps_preserve_high_rank_response(unrestricted, monkeypatch):
+    """Test spin-specific signs, projected energies and derivatives against Slater–Condon."""
+    import gradscf.ci.direct as direct
+
+    n = 5 if unrestricted else 4
+    h, g = _integrals(n, unrestricted)
+    space = (make_uci_space(n, (3, 2), max_excitation=4) if unrestricted
+             else make_ci_space(n, 2, max_excitation=4))
+    x = jnp.asarray(np.random.default_rng(986).normal(size=(space.size, 3)))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Small CI unexpectedly fell back to separate contraction loops")
+
+    monkeypatch.setattr(direct, "_contract", forbidden)
+
+    def test_bundle(grouped):
+        def loss(t, vectors):
+            hh = jax.tree.map(lambda z: (1.+t)*z, h)
+            gg = jax.tree.map(lambda z: jnp.exp(-.1*t)*z, g)
+            if grouped:
+                sigma = direct.build_direct_hamiltonian(hh, gg, space, max_memory=32.).apply(vectors)
+            else:
+                sigma = hamiltonian.hamiltonian_action(hh, gg, space, vectors)
+            return jnp.sum(jnp.sin(sigma))
+
+        def response(t, v):
+            return jax.jvp(jax.value_and_grad(loss, argnums=(0, 1)), (t, v),
+                           (jnp.asarray(.01), .02*jnp.cos(v)))
+        return jax.jit(response)(.17, x)
+
+    actual, expected = test_bundle(True), test_bundle(False)
+    for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        np.testing.assert_allclose(a, b, atol=3.e-11, rtol=3.e-11)
+    assert direct._small_action.cache_bytes() <= 16 << 20
+
+
+def test_ci_string_maps_fall_back_before_host_allocation(monkeypatch):
+    import gradscf.ci.direct as direct
+    h, g = _integrals(3)
+    space = make_ci_space(3, 1)
+    x = jnp.arange(space.size, dtype=h.dtype)
+    expected = hamiltonian.hamiltonian_action(h, g, space, x)
+    monkeypatch.setattr(direct, "_SMALL_MAP_BYTES", 1)
+    def forbidden(*args, **kwargs):
+        pytest.fail("Allocated grouped string maps despite their byte ceiling")
+    monkeypatch.setattr(direct, "_small_action", forbidden)
+    actual = direct.build_direct_hamiltonian(h, g, space, max_memory=1.).apply(x)
+    np.testing.assert_allclose(actual, expected, atol=2.e-12, rtol=0.)
