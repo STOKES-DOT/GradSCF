@@ -75,25 +75,39 @@ def _df_rhf_orbital_curvature(hcore, factors, coeff, nocc):
     This equals the Cayley-energy Hessian at zero even away from stationarity;
     no canonical-orbital approximation or four-index ERI is needed.
     """
-    from ..integrals.molecular.jk import build_jk_from_df
+    from ..integrals.molecular.jk import _sum_packed_df, build_jk_from_df
     occupied = coeff[:, :nocc]
     density = 2*occupied@occupied.T
     j, k = build_jk_from_df(factors, density)
     fock = coeff.T@(hcore+j-.5*k)@coeff
     gradient = -4*fock[:nocc, nocc:].reshape(-1)
-    # Transform three-index factors once. Davidson then applies the response
-    # in occupied/virtual blocks instead of rebuilding full AO J/K per vector.
-    mo = jnp.einsum('pi,Qpq,qj->Qij', coeff, factors, coeff,
-                    precision=jax.lax.Precision.HIGHEST)
-    oo, ov, vv = mo[:, :nocc, :nocc], mo[:, :nocc, nocc:], mo[:, nocc:, nocc:]
+
+    precision = jax.lax.Precision.HIGHEST
+
+    def project(block):
+        return jnp.einsum('pi,Qpq,qj->Qij', coeff, block, coeff, precision=precision)
+
+    # Preserve the one-time dense transform. Packed factors instead stream
+    # through the Hessian action so Qvv does not recreate the dense footprint.
+    cached = None if factors.ndim == 2 else project(factors)
 
     def apply(vector):
         x = vector.reshape(nocc, coeff.shape[1]-nocc)
-        precision = jax.lax.Precision.HIGHEST
-        rho = jnp.einsum('Qia,ia->Q', ov, x, precision=precision)
-        response = -4*jnp.einsum('Qia,Q->ia', ov, rho, precision=precision)
-        response += jnp.einsum('Qij,jb,Qba->ia', oo, x, vv, precision=precision)
-        response += jnp.einsum('Qib,jb,Qja->ia', ov, x, ov, precision=precision)
+
+        def contract(mo):
+            oo, ov, vv = mo[:, :nocc, :nocc], mo[:, :nocc, nocc:], mo[:, nocc:, nocc:]
+            rho = jnp.einsum('Qia,ia->Q', ov, x, precision=precision)
+            response = -4*jnp.einsum('Qia,Q->ia', ov, rho, precision=precision)
+            response += jnp.einsum('Qij,jb,Qba->ia', oo, x, vv, precision=precision)
+            response += jnp.einsum('Qib,jb,Qja->ia', ov, x, ov, precision=precision)
+            return response
+
+        if cached is None:
+            initial = jnp.zeros_like(x, dtype=jnp.result_type(factors.dtype, coeff, x))
+            response = _sum_packed_df(factors, coeff.shape[0], initial,
+                                      lambda block: contract(project(block)))
+        else:
+            response = contract(cached)
         return (4*(x@fock[nocc:, nocc:]-fock[:nocc, :nocc]@x-response)).reshape(-1)
     return gradient, apply
 

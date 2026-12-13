@@ -101,6 +101,12 @@ def _budgeted_direct_basis(provider, cfg, context, *, needs_ao_laplacian,
     from gradscf.integrals.backends.native.workspace import bind_jk_workspace
     resident, ao_workspace = _grid_work_bytes(context, cfg,
         needs_ao_laplacian, scf_history_matrices)
+    policy = getattr(cfg, "execution_plan", None)
+    if policy is not None and policy.mode == "hybrid":
+        return bind_jk_workspace(provider, workers=cfg.direct_scf_workers,
+            max_memory=policy.max_memory, resident_bytes=0, cutoff=cfg.direct_scf_tol)
+    if policy is not None and policy.strict_gpu:
+        return provider
     return bind_jk_workspace(provider, workers=cfg.direct_scf_workers,
         max_memory=cfg.max_memory, resident_bytes=resident+ao_workspace+extra_resident_bytes,
         cutoff=cfg.direct_scf_tol)
@@ -114,6 +120,10 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
     mode = str(integral_backend).lower()
     if mode != "libcint":
         raise ValueError("Only the libcint integral interface is supported; remove the old integral_backend option.")
+    policy = getattr(cfg, "execution_plan", None)
+    integral_device = policy.integral_device if policy is not None else "auto"
+    if policy is not None:
+        policy.check_scf(cfg, init_guess)
     rsh = rsh_preset(xc_spec)
     recipe = parse_recipe(xc_spec)
     original_chg = recipe.dispersion is not None and rsh is not None and rsh.name == "wb97x-d"
@@ -155,21 +165,62 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
     if cfg.jk_backend == "df" and auxiliary is not None:
         aux_top, aux_params = prepare_basis(spec, auxiliary, cart=cart)
         auxiliary_nao = aux_top.nao
-    if cfg.jk_backend == "df":
+    # Plan the grid and RI together. A large AO cache must not crowd out
+    # device-resident RI factors or force an avoidable transfer per SCF step.
+    layout = "device"
+    managed_ri = auxiliary_nao is not None and policy is not None and (
+        policy.mode == "hybrid" or policy.strict_gpu or policy.integral_storage != "auto"
+        or policy.max_gpu_memory is not None)
+    if integral_device == "gpu":
+        from gradscf.integrals._native import register_integrals
+        if max(top.angular_momenta) > 4:
+            raise NotImplementedError("Strict GPU one-electron kernels support s through g")
+        if needs_grid:
+            from gradscf.integrals._native import register_ao_grid, register_becke_grid
+            if "cuda" not in register_ao_grid() or "cuda" not in register_becke_grid():
+                raise RuntimeError("Strict GPU DFT requires the CUDA AO and Becke grid library")
+        if (cfg.jk_backend == "direct" or only_dfj) and not hasattr(
+                register_integrals(), "GradSCFLibintXJKCUDAV4"):
+            raise RuntimeError("Strict direct J/K requires the CUDA v4 native library")
+    if managed_ri:
+        spinor = hasattr(cfg, "collinear")
+        allow_host = not spinor and not geometry_is_traced
+        itemsize = 16 if spinor else 8
+        channels = 2 if scf_history_matrices > 2 and not spinor else 1
+        if policy.mode == "hybrid":
+            pairs = top.nao*(top.nao+1)//2
+            host_work = 8*(3*auxiliary_nao**2 + 3*auxiliary_nao*pairs)
+            if host_work > workspace_bytes(policy.max_memory, device="cpu"):
+                raise ValueError("CPU RI preparation exceeds the host max_memory budget")
+        ri_options = dict(allow_host=allow_host, itemsize=itemsize, spin_channels=channels)
+        costs = policy.ri_costs(top.nao, auxiliary_nao, **ri_options)
+    elif cfg.jk_backend == "df":
         fixed_workspace = _eri_workspace_bytes(top.nao, cfg, mode=mode, rsh=rsh,
             geometry_is_traced=geometry_is_traced, auxiliary_nao=auxiliary_nao)
     needs_direct = cfg.jk_backend == "direct" or only_dfj
+    direct_work = 0
     if needs_direct:
         from gradscf.integrals.backends.native.jk import NativeDirectBasis, native_jk_workspace_bytes
 
-        estimate = native_jk_workspace_bytes(NativeDirectBasis(plan, None),
-                                             cfg.direct_scf_workers, cfg.direct_scf_tol)
-        if estimate is None:
-            raise ValueError("Native J/K workspace requires a complete basis topology.")
-        fixed_workspace += 3 * estimate
+        if integral_device == "gpu":
+            from gradscf.integrals.backends.native.autodiff.libintx_jk import cuda_jk_workspace_bytes
+            direct_work = cuda_jk_workspace_bytes(top, cfg.direct_scf_tol)
+        else:
+            estimate = native_jk_workspace_bytes(NativeDirectBasis(plan, None),
+                                                 cfg.direct_scf_workers, cfg.direct_scf_tol)
+            if estimate is None:
+                raise ValueError("Native J/K workspace requires a complete basis topology.")
+            direct_work = 3 * estimate
+            if policy is not None and policy.mode == "hybrid":
+                if direct_work > workspace_bytes(policy.max_memory, device="cpu"):
+                    raise ValueError("CPU direct J/K exceeds the host max_memory budget")
+                direct_work = 8*top.nao**2*3
+        fixed_workspace += direct_work
     elif cfg.jk_backend != "df":
         fixed_workspace = _eri_workspace_bytes(top.nao, cfg, mode=mode, rsh=rsh,
             geometry_is_traced=geometry_is_traced, auxiliary_nao=auxiliary_nao)
+    if managed_ri:
+        fixed_workspace = tuple(cost + direct_work for cost in costs.values())
     context = _prepare_basis_grid_context(spec=spec, basis=basis, max_l=max_l,
         grids_level=grids_level,
         needs_ao_laplacian=laplacian, needs_grid=needs_grid,
@@ -182,6 +233,12 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         ao_transform=ao_transform, nao=top.nao)
     if context.geometry_is_traced and geometry_grad_policy == "error":
         raise NotImplementedError("Geometry gradients are disabled by geometry_grad_policy='error'")
+    if managed_ri:
+        resident, ao_work = _grid_work_bytes(context, cfg, laplacian, scf_history_matrices)
+        remaining = workspace_bytes(cfg.max_memory, device=_grid._grid_device(context.coords),
+                                    resident_bytes=resident + ao_work + direct_work)
+        layout, ri_work = policy.ri_layout(top.nao, auxiliary_nao, remaining, **ri_options)
+        fixed_workspace = direct_work + ri_work
     _check_eri_memory(context, cfg, mode=mode, rsh=rsh,
                       needs_ao_laplacian=laplacian,
                       scf_history_matrices=scf_history_matrices,
@@ -192,25 +249,39 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         dispersion_energy = wb97xd_dispersion_energy(spec.symbols, spec.coords_bohr)
     # The direct action and one-electron calls consume the same live JAX operands.
     direct_inputs = plan._direct_inputs(params) if needs_direct else None
-    s, kinetic, nuclear, dipole = plan.evaluate_scf_one_electron(
-        params, include_dipole=include_dipole, _inputs=direct_inputs,
-    )
+    if integral_device == "gpu":
+        from gradscf.integrals.backends.native.one_electron import one_electron
+        s, kinetic, nuclear, dipole = one_electron(plan, params, include_dipole=include_dipole)
+    else:
+        s, kinetic, nuclear, dipole = plan.evaluate_scf_one_electron(
+            params, include_dipole=include_dipole, _inputs=direct_inputs,
+        )
     h = kinetic + nuclear
     del kinetic, nuclear
     full_eri = pair = factors = None
     if cfg.jk_backend == 'df' and auxiliary is not None:
         from gradscf.integrals.molecular.density_fitting import make_auxiliary_plan, unpack_factors
-        ri = make_auxiliary_plan(top, aux_top)
-        # Only moving geometries need the live, full-rank Coulomb metric.
-        # Eager SCF retains its existing rank-revealing host factorization.
-        fit = ri.geometry_factors if geometry_is_traced else ri.factors
-        packed_factors = fit(params, aux_params, lindep=cfg.df_tol)
-        factors = unpack_factors(packed_factors, top.nao)
-        del packed_factors, aux_params
+        ri = (make_auxiliary_plan(top, aux_top) if integral_device == "auto" else
+              make_auxiliary_plan(top, aux_top, integral_device=integral_device))
+        if layout == "host":
+            from gradscf.integrals.molecular.host_ri import HostRIFactors
+            factors = HostRIFactors(ri.host_factors(params, aux_params, lindep=cfg.df_tol), top.nao)
+        else:
+            fit = ri.geometry_factors if geometry_is_traced else ri.factors
+            packed_factors = fit(params, aux_params, lindep=cfg.df_tol)
+            factors = packed_factors if layout == "packed" else unpack_factors(packed_factors, top.nao)
+            del packed_factors
+        if (layout != "host" and policy is not None and policy.mode != "auto"
+                and not isinstance(factors, jax.core.Tracer)):
+            factors = jax.device_put(factors, factors.device)
+        del aux_params
     elif cfg.jk_backend != 'direct':
         if rsh is not None:
-            full_eri = plan.evaluate("eri", params)
-            eri_lr = plan.evaluate("eri", params, omega=rsh.default_omega)
+            # The static shell window has a differentiable CPU bridge. Bare
+            # uncompressed ERIs have only a CPU FFI registration.
+            window = (0, len(plan.bas))*4 if policy is not None and policy.mode == "hybrid" else None
+            full_eri = plan.evaluate("eri", params, shell_slice=window)
+            eri_lr = plan.evaluate("eri", params, omega=rsh.default_omega, shell_slice=window)
         else:
             pair = plan.evaluate('eri', params, aosym='s4')
     if cfg.jk_backend == "df" and factors is None:
@@ -230,7 +301,8 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
     direct = None
     if needs_direct:
         direct = _budgeted_direct_basis(
-            NativeDirectBasis(plan, params, _prepared=(plan, params, direct_inputs)),
+            NativeDirectBasis(plan, params, integral_device=integral_device,
+                              _prepared=(plan, params, direct_inputs)),
             cfg, context, needs_ao_laplacian=laplacian,
             scf_history_matrices=scf_history_matrices, extra_resident_bytes=tree_storage_bytes(factors),
         )
@@ -242,7 +314,7 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         molecule_charge=charge, geometry_is_traced=context.geometry_is_traced,
         integral_backend=mode, grid_ao_backend="jax", grid_ao=context.grid_ao, ao_transform=ao_transform,
         eri_lr=eri_lr, dispersion_energy=dispersion_energy)
-    return common, int(np.asarray(spec.charges).sum()) - charge, int(spec.spin), full_eri, pair, initial
+    return common, int(sum(top.nuclear_charges)) - charge, int(spec.spin), full_eri, pair, initial
 
 
 def build_rks_integral_inputs(*, atom, basis, config=None, xc_spec=None,

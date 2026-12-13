@@ -788,6 +788,9 @@ def _j_from_full_eri(eri: Array, density: Array) -> Array:
 
 
 def _jk_from_df_factors(df_factors: Array, density: Array) -> tuple[Array, Array]:
+    if df_factors.ndim == 2:
+        from ..integrals.molecular.jk import build_jk_from_df
+        return jax.lax.map(lambda d: build_jk_from_df(df_factors, d, symmetrize=False), density)
     rho_aux = jnp.einsum("Qpq,npq->nQ", df_factors, density, precision=Precision.HIGHEST)
     j_mat = jnp.einsum("nQ,Qpq->npq", rho_aux, df_factors, precision=Precision.HIGHEST)
     k_mat = jnp.einsum(
@@ -801,6 +804,9 @@ def _jk_from_df_factors(df_factors: Array, density: Array) -> tuple[Array, Array
 
 
 def _j_from_df_factors(df_factors: Array, density: Array) -> Array:
+    if df_factors.ndim == 2:
+        from ..integrals.molecular.jk import build_j_from_df
+        return jax.lax.map(lambda d: build_j_from_df(df_factors, d), density)
     rho_aux = jnp.einsum("Qpq,npq->nQ", df_factors, density, precision=Precision.HIGHEST)
     return jnp.einsum("nQ,Qpq->npq", rho_aux, df_factors, precision=Precision.HIGHEST)
 

@@ -99,7 +99,12 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
     source = None if eri is None else jnp.asarray(eri)
     factors = None if df_factors is None else jnp.asarray(df_factors)
     controls = dict(screening_threshold=direct_scf_tol, workers=direct_scf_workers)
-    if factors is not None:
+    if factors is not None and factors.ndim == 2:
+        from gradscf.integrals.molecular.jk import build_j_from_df, build_jk_from_df
+        if factors.shape[1] != n*(n+1)//2 or jnp.iscomplexobj(factors):
+            raise ValueError("Generalized packed RI requires real triangular AO factors")
+        coulomb = build_j_from_df(factors, total.T)
+    elif factors is not None:
         if factors.ndim != 3 or factors.shape[1:] != (n, n) or jnp.iscomplexobj(factors):
             raise ValueError("Generalized RI requires real factors of shape (naux, nao, nao).")
         auxiliary_density = jnp.einsum("Qpq,qp->Q", factors, total, precision=Precision.HIGHEST)
@@ -134,6 +139,8 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
         _, exchange = _selected_jk(direct_basis, blocks, with_j=False, with_k=True, **controls)
     elif factors is not None:
         def exchange_block(block):
+            if factors.ndim == 2:
+                return build_jk_from_df(factors, block, symmetrize=False)[1]
             projected = jnp.matmul(factors, block, precision=Precision.HIGHEST)
             return jnp.einsum("Qps,Qqs->pq", projected, factors, precision=Precision.HIGHEST)
         exchange = jax.lax.map(jax.checkpoint(exchange_block), blocks.reshape(4, n, n)).reshape(2, 2, n, n)
@@ -448,7 +455,8 @@ class GKS(_BaseKS):
         return GKSConfig(xc_spec=self.xc, collinear=self.collinear, max_cycle=self.max_cycle,
                          conv_tol=self.conv_tol, conv_tol_density=self.conv_tol_density,
                          conv_tol_grad=self.conv_tol_grad, damping=self.damp, level_shift=self.level_shift,
-                         max_memory=self.max_memory, jk_backend=self.jk_backend,
+                         max_memory=self.execution_plan.compute_memory, execution_plan=self.execution_plan,
+                         jk_backend=self.jk_backend,
                          auxbasis=self.auxbasis, only_dfj=self.only_dfj, df_tol=self.df_tol,
                          df_max_rank=self.df_max_rank, direct_scf_tol=self.direct_scf_tol,
                          direct_scf_workers=self.direct_scf_workers,
@@ -460,7 +468,7 @@ class GKS(_BaseKS):
         _validate_mode(cfg)
         self._configure_jax_cache()
         self._reset_scf_result()
-        with self._preparation_inputs(self._spec()) as (spec, mol, init_guess):
+        with self._preparation_inputs(self._spec(), cfg) as (spec, mol, init_guess):
             supplied = dm0 if dm0 is not None else (None if isinstance(init_guess, str) else init_guess)
             inputs = build_uks_integral_inputs(
                 atom=spec, basis=mol.basis, config=cfg,

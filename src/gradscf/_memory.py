@@ -31,7 +31,8 @@ def validate_memory_mb(value, *, name="max_memory") -> float:
 def resolve_memory_mb(max_memory, source=None) -> float:
     """Resolve an eager caller's override or inherited decimal-MB budget."""
     if max_memory is None:
-        max_memory = getattr(source, "max_memory", DEFAULT_MAX_MEMORY_MB)
+        plan = getattr(source, "execution_plan", None)
+        max_memory = getattr(plan, "compute_memory", getattr(source, "max_memory", DEFAULT_MAX_MEMORY_MB))
     return validate_memory_mb(max_memory)
 
 

@@ -9,6 +9,8 @@ from jax.lax import Precision
 from jaxtyping import Array
 
 from .._memory import DEFAULT_MAX_MEMORY_MB, validate_memory_mb
+from ..integrals.molecular.host_ri import HostRIFactors, as_df_factors
+from ..integrals.molecular.jk import _sum_packed_df, build_j_from_df
 from ..tools.features import (
     MoleculeLikeState,
     _spin_density_and_gradient,
@@ -22,6 +24,7 @@ from .core import (
     _host_float_unless_traced,
     _validate_density_matrix,
 )
+from .execution import ExecutionPlan
 from .energy import XCContribution, unrestricted_energy, unrestricted_fock
 from .rsh import local_xc_spec, validate_rsh_inputs
 from .iteration import orthonormal_diis_error, run_unrestricted_scf
@@ -72,6 +75,7 @@ class UKSConfig:
     grid_max_memory: float | None = None
     grid_screen_tol: float = 0.
     max_memory: float = field(default=DEFAULT_MAX_MEMORY_MB, kw_only=True)
+    execution_plan: ExecutionPlan | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         if not 0 <= self.grid_screen_tol < float('inf'):
@@ -260,15 +264,14 @@ def _spin_jk_matrices(
     if only_dfj and df_factors is None:
         raise ValueError("RI-J/direct-K requires explicit df_factors.")
     if df_factors is not None:
-        factors = jnp.asarray(df_factors)
-        rho_aux = jnp.einsum("Qpq,pq->Q", factors, density_tot, precision=Precision.HIGHEST)
-        j_tot = jnp.einsum("Q,Qpq->pq", rho_aux, factors, precision=Precision.HIGHEST)
-        j_tot = 0.5 * (j_tot + j_tot.T)
-        if not bool(with_k):
+        factors = as_df_factors(df_factors)
+        if not with_k or only_dfj:
+            j_tot = build_j_from_df(factors, density_tot)
+        if not with_k:
             zero_k = jnp.zeros_like(j_tot)
             return density_tot, j_tot, zero_k, zero_k
 
-        def _k_from_density_or_orbitals(density, coeff, occ, nocc):
+        def _k_from_density_or_orbitals(factors, density, coeff, occ, nocc):
             def from_density(_):
                 projected = jnp.matmul(factors, density, precision=Precision.HIGHEST)
                 return jnp.einsum("Qps,Qqs->pq", projected, factors, precision=Precision.HIGHEST)
@@ -286,9 +289,17 @@ def _spin_jk_matrices(
             return .5 * (k_mat + k_mat.T)
 
         if not only_dfj:
-            k_a = _k_from_density_or_orbitals(density_a, mo_coeff_a, mo_occ_a, nocc_a)
-            k_b = _k_from_density_or_orbitals(density_b, mo_coeff_b, mo_occ_b, nocc_b)
-            return density_tot, j_tot, k_a, k_b
+            def contract(block):
+                j = build_j_from_df(block, density_tot)
+                ka = _k_from_density_or_orbitals(block, density_a, mo_coeff_a, mo_occ_a, nocc_a)
+                kb = _k_from_density_or_orbitals(block, density_b, mo_coeff_b, mo_occ_b, nocc_b)
+                return j, ka, kb
+
+            if factors.ndim == 2:
+                # Unpack once per tile for both independent spin contractions.
+                zero = jnp.zeros_like(density_tot, dtype=jnp.result_type(factors.dtype, density_tot))
+                return density_tot, *_sum_packed_df(factors, len(density_tot), (zero,)*3, contract)
+            return density_tot, *contract(factors)
     if only_dfj and direct_basis is None:
         raise ValueError("RI-J/direct-K requires a direct exchange provider.")
     if direct_basis is not None:
@@ -625,7 +636,7 @@ def run_uks_from_integrals(
     if eri is None and cfg.jk_backend == "full":
         raise ValueError("Full-integral UKS requires an ERI array.")
     eri = jnp.zeros((0, 0, 0, 0), dtype=h.dtype) if eri is None else jnp.asarray(eri)
-    df_factors_arr = None if df_factors is None else jnp.asarray(df_factors)
+    df_factors_arr = None if df_factors is None else as_df_factors(df_factors)
     ao = jnp.asarray(ao)
     ao_deriv1 = jnp.asarray(ao_deriv1)
     weights = jnp.asarray(grid_weights)
@@ -694,7 +705,8 @@ def run_uks_from_integrals(
         from .inputs.grid import prepare_scf_grid, _scf_operator_reservation
 
         resident = tree_storage_bytes(s, h, eri, eri_lr, df_factors_arr,
-            ao, ao_deriv1, density_a, density_b, mo_coeff_a, mo_coeff_b)
+            ao, ao_deriv1, density_a, density_b, mo_coeff_a, mo_coeff_b,
+            exclude=(df_factors_arr,) if isinstance(df_factors_arr, HostRIFactors) else ())
         resident += 64 * s.size * max(8, h.dtype.itemsize)
         operator = _scf_operator_reservation(df_factors_arr, direct_basis,
             with_k=rsh is not None or abs(alpha_scalar) > 1e-14, only_dfj=cfg.only_dfj,
@@ -702,8 +714,11 @@ def run_uks_from_integrals(
         if operator is not None:
             device_work, host_work = operator
             if df_factors_arr is not None and not cfg.only_dfj and abs(alpha_scalar) > 1e-14:
-                # Independent spin contractions may keep both QNN products live.
-                device_work += df_factors_arr.size * jnp.result_type(df_factors_arr, density_a).itemsize
+                # Both spin channels can have a live exchange product.
+                if df_factors_arr.ndim == 2:
+                    device_work *= 2
+                else:
+                    device_work += df_factors_arr.size * jnp.result_type(df_factors_arr, density_a).itemsize
             grid_ao = prepare_scf_grid(grid_ao, max_memory=cfg.max_memory,
                 resident_bytes=resident + device_work, host_workspace_bytes=host_work,
                 deriv=0 if xc_kind == "LDA" else 1, screen_tol=cfg.grid_screen_tol)

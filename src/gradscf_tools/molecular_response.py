@@ -65,7 +65,8 @@ class MolecularEnergy:
         if jk_backend not in ("full", "direct"):
             raise ValueError("jk_backend must be 'full' or 'direct'.")
         if max_memory is None and jk_backend == "direct":
-            max_memory = getattr(mf, "max_memory", None)
+            max_memory = getattr(getattr(mf, "execution_plan", None),
+                                 "compute_memory", getattr(mf, "max_memory", None))
         self.max_memory = None if max_memory is None else validate_memory_mb(max_memory)
         self.reserved_bytes = validate_reserved_bytes(reserved_bytes)
         if not jax.config.x64_enabled:
@@ -75,7 +76,8 @@ class MolecularEnergy:
         check_grid = getattr(mf, "_check_response_grid", None)
         if check_grid is not None:
             check_grid()
-        coefficients = np.asarray(mf.mo_coeff)
+        coefficients = jnp.asarray(mf.mo_coeff)
+        self.integral_device = getattr(getattr(mf, "execution_plan", None), "integral_device", "auto")
         occupations = np.asarray(mf.mo_occ)
         if np.iscomplexobj(coefficients) or coefficients.ndim not in (2, 3):
             raise ValueError("MolecularEnergy requires real restricted or unrestricted orbitals.")
@@ -143,6 +145,13 @@ class MolecularEnergy:
         if np.max(distances[np.arange(len(self.owners)), self.owners]) > 1e-12:
             raise ValueError("Every basis center must belong to a molecular atom.")
 
+    def _position_integrals(self, moving):
+        origin = jnp.zeros(3, dtype=moving.nuclear_coords.dtype)
+        if self.integral_device == "gpu":
+            from gradscf.integrals.backends.native.one_electron import one_electron
+            return one_electron(self.plan, moving, include_dipole=True, origin=origin)[3]
+        return self.plan.evaluate("dipole", moving, origin=origin)
+
     def _memory_inputs(self):
         # This workflow object is not a dataclass/PyTree. Declare its numerical
         # owners explicitly rather than inspecting arbitrary object internals.
@@ -191,17 +200,23 @@ class MolecularEnergy:
                          nuclear_coords=coordinates)
         # IntegralPlan defaults to a moving nuclear-charge-center origin.
         # A field Hamiltonian needs the same fixed origin for electrons/nuclei.
-        if has_field:
-            dipole = self.plan.evaluate("dipole", moving, origin=jnp.zeros(3))
+        if has_field and (self.kind != "HF" or self.integral_device != "gpu"):
+            dipole = self._position_integrals(moving)
         extra = {}
         if self.kind == "HF":
             nao = self.coefficients.shape[-2]
-            overlap = self.plan.evaluate("overlap", moving)
-            hcore = self.plan.evaluate("kinetic", moving) + self.plan.evaluate("nuclear", moving)
+            if self.integral_device == "gpu":
+                from gradscf.integrals.backends.native.one_electron import one_electron
+                overlap, kinetic, nuclear, dipole = one_electron(
+                    self.plan, moving, include_dipole=has_field, origin=jnp.zeros(3) if has_field else None)
+                hcore = kinetic + nuclear
+            else:
+                overlap = self.plan.evaluate("overlap", moving)
+                hcore = self.plan.evaluate("kinetic", moving) + self.plan.evaluate("nuclear", moving)
             if self.jk_backend == "direct":
                 from gradscf.integrals.backends.native.jk import NativeDirectBasis
                 eri = None
-                extra = dict(direct_basis=NativeDirectBasis(self.plan, moving))
+                extra = dict(direct_basis=NativeDirectBasis(self.plan, moving, integral_device=self.integral_device))
             else:
                 eri = self.plan.evaluate("eri", moving)
             enuc = scf.nuclear_repulsion_energy(coordinates, jnp.asarray(self.spec.charges))
@@ -311,7 +326,7 @@ class MolecularEnergy:
         state = self.solve(coordinates, field, potential=potential)
         moving = replace(self.parameters, centers=coordinates[self.owners],
                          nuclear_coords=coordinates)
-        position = self.plan.evaluate("dipole", moving, origin=jnp.zeros(3))
+        position = self._position_integrals(moving)
         density = jnp.sum(state.density_matrix, axis=0)
         value = (jnp.asarray(self.spec.charges) @ coordinates
                  - jnp.einsum("pq,xqp->x", density, position))

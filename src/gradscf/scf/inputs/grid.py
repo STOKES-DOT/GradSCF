@@ -82,7 +82,7 @@ def _grid_ao_input_cache_key(
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     scf_max_cycle: int = 80,
     scf_history_matrices: int = 2,
-    fixed_workspace_bytes: int = 0,
+    fixed_workspace_bytes: int | tuple[int, ...] = 0,
     force_streamed: bool = False,
     ao_transform: Array | None = None,
 ) -> tuple[Any, ...]:
@@ -95,7 +95,7 @@ def _grid_ao_input_cache_key(
     )
     execution = (
         int(grid_block_size), grid_max_memory, float(max_memory), int(scf_max_cycle),
-        int(scf_history_matrices), int(fixed_workspace_bytes), bool(force_streamed),
+        int(scf_history_matrices), fixed_workspace_bytes, bool(force_streamed),
     )
     return physical, execution
 
@@ -138,11 +138,20 @@ def _streamed_grid(basis, coords, weights, *, needs_ao_laplacian,
         return None
     deriv = 2 if needs_ao_laplacian else 1
     device = _grid_device(coords)
+    point_bytes = ao_point_bytes(basis, deriv=deriv, ao_transform=ao_transform)
+    full_workspace = coords.shape[0] * point_bytes
     available = workspace_bytes(max_memory, device=device, resident_bytes=
-        _grid_resident_bytes(basis, coords, weights, ao_transform, *_resident_arrays, scf_max_cycle=scf_max_cycle,
-            scf_history_matrices=scf_history_matrices,
-            fixed_workspace_bytes=fixed_workspace_bytes))
-    full_workspace = coords.shape[0] * ao_point_bytes(basis, deriv=deriv, ao_transform=ao_transform)
+        _grid_resident_bytes(basis, coords, weights, ao_transform, *_resident_arrays,
+                            scf_max_cycle=scf_max_cycle, scf_history_matrices=scf_history_matrices))
+    if isinstance(fixed_workspace_bytes, tuple):
+        # RI choices arrive in speed order. Keep room for the requested AO
+        # block, or at least one point when the grid can be streamed.
+        minimum = full_workspace if grid_block_size == -1 else point_bytes*max(1, grid_block_size)
+        fixed_workspace_bytes = next((cost for cost in fixed_workspace_bytes
+                                      if cost + minimum <= available), min(fixed_workspace_bytes))
+    available -= validate_reserved_bytes(fixed_workspace_bytes, name="fixed_workspace_bytes")
+    if available <= 0:
+        raise ValueError("Known integral and grid arrays exceed max_memory")
     if grid_block_size == -1:
         if full_workspace > available:
             raise ValueError("Dense AO quadrature exceeds max_memory; use grid_block_size=0.")
@@ -182,11 +191,19 @@ def _scf_operator_reservation(df_factors=None, direct_basis=None, with_k=False,
                 df_factors.dtype if density_dtype is None else density_dtype)).itemsize
         except (AttributeError, TypeError, ValueError):
             return None
-        if len(shape) != 3 or shape[1] != shape[2] or min(shape) < 0:
+        if len(shape) == 2 and min(shape) > 0:
+            from math import isqrt
+            from gradscf.integrals.molecular.jk import packed_df_workspace_bytes
+            n = (isqrt(8*shape[1]+1)-1)//2
+            if n*(n+1)//2 != shape[1]:
+                return None
+            reserve = packed_df_workspace_bytes(n, shape[0], itemsize=item, with_k=with_k and not only_dfj)
+        elif len(shape) == 3 and shape[1] == shape[2] and min(shape) >= 0:
+            reserve = 2 * shape[0] * item
+            if with_k and not only_dfj:
+                return int(reserve + shape[0] * shape[1] * shape[2] * item), 0
+        else:
             return None
-        reserve = 2 * shape[0] * item  # Auxiliary contraction/solve vectors.
-        if with_k and not only_dfj:
-            return int(reserve + shape[0] * shape[1] * shape[2] * item), 0
         if not with_k or not only_dfj:
             return int(reserve), 0
     elif only_dfj:
@@ -196,6 +213,9 @@ def _scf_operator_reservation(df_factors=None, direct_basis=None, with_k=False,
     from gradscf.integrals.backends.native.jk import NativeDirectBasis, native_jk_workspace_bytes
     if type(direct_basis) is not NativeDirectBasis:
         return None
+    if direct_basis.integral_device == "gpu":
+        from gradscf.integrals.backends.native.autodiff.libintx_jk import cuda_jk_workspace_bytes
+        return reserve + cuda_jk_workspace_bytes(direct_basis.plan.topology, cutoff), 0
     try:
         estimate = native_jk_workspace_bytes(direct_basis, workers, cutoff)
     except (AttributeError, TypeError, ValueError):
@@ -307,7 +327,7 @@ def _build_grid_ao_input_bundle(
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     scf_max_cycle: int = 80,
     scf_history_matrices: int = 2,
-    fixed_workspace_bytes: int = 0,
+    fixed_workspace_bytes: int | tuple[int, ...] = 0,
     force_streamed: bool = False,
     ao_transform: Array | None = None,
 ) -> _GridAOInputBundle:
@@ -342,7 +362,7 @@ def _cached_grid_ao_input_bundle(
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     scf_max_cycle: int = 80,
     scf_history_matrices: int = 2,
-    fixed_workspace_bytes: int = 0,
+    fixed_workspace_bytes: int | tuple[int, ...] = 0,
     force_streamed: bool = False,
     ao_transform: Array | None = None,
 ) -> _GridAOInputBundle:
@@ -403,7 +423,7 @@ def _prepare_basis_grid_context(
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     scf_max_cycle: int = 80,
     scf_history_matrices: int = 2,
-    fixed_workspace_bytes: int = 0,
+    fixed_workspace_bytes: int | tuple[int, ...] = 0,
     force_streamed: bool = False,
     ao_transform: Array | None = None,
     nao: int | None = None,

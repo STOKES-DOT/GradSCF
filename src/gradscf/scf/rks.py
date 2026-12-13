@@ -10,6 +10,7 @@ from jax.lax import Precision
 from jaxtyping import Array
 
 from .._memory import DEFAULT_MAX_MEMORY_MB, validate_memory_mb
+from ..integrals.molecular.host_ri import HostRIFactors, as_df_factors
 from gradscf.integrals.basis import CartesianBasis
 from gradscf.integrals import (
     build_j_from_eri_pair_matrix,
@@ -40,6 +41,7 @@ from .core import (
 )
 from ._pytree import pytree_dataclass
 from .rsh import local_xc_spec, validate_rsh_inputs
+from .execution import ExecutionPlan
 from .energy import XCContribution, restricted_energy, restricted_fock
 from .iteration import run_restricted_scf
 from ..solvers.scf import orbital_gradient_norm, orbital_orthogonalizer
@@ -75,6 +77,7 @@ class RKSConfig:
     grid_max_memory: float | None = None
     grid_screen_tol: float = 0.
     max_memory: float = field(default=DEFAULT_MAX_MEMORY_MB, kw_only=True)
+    execution_plan: ExecutionPlan | None = field(default=None, kw_only=True)
     convergence_metric: Literal["energy_and_residual", "energy"] = "energy_and_residual"
 
     def __post_init__(self):
@@ -274,7 +277,7 @@ def _make_jk_builder(
                 tol=cfg.df_tol,
                 max_rank=cfg.df_max_rank,
             )
-        factors = jnp.asarray(df_factors)
+        factors = as_df_factors(df_factors)
         if cfg.only_dfj and with_k:
             exact_exchange = _direct_builder(with_j=False)
 
@@ -766,7 +769,8 @@ def _run_rks_from_integrals_shared(
         from .inputs.grid import prepare_scf_grid, _scf_operator_reservation
 
         resident = tree_storage_bytes(s, h, eri_arr, eri_pair_arr, eri_lr,
-                                      df_factors, ao, ao_deriv1, density, mo_coeff)
+                                      df_factors, ao, ao_deriv1, density, mo_coeff,
+                                      exclude=(df_factors,) if isinstance(df_factors, HostRIFactors) else ())
         # Built-in forward SCF keeps DIIS/state matrices, not max_cycle copies.
         resident += 32 * s.size * max(8, h.dtype.itemsize)
         operator = _scf_operator_reservation(df_factors, direct_basis,
