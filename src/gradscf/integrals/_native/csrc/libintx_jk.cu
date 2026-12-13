@@ -122,17 +122,6 @@ struct GeometryJK : JK {
   }
 };
 
-template<int MaxL>
-void dispatch(cudaStream_t stream, QuartetPlan plan, JK jk, int pairs, size_t bytes, bool transpose) {
-  auto geometry=[&](auto consumer) {
-    if (plan.tangent) launch_quartets<MaxL,Gradient,Dual>(stream,plan,pairs,bytes,consumer);
-    else launch_quartets<MaxL,Gradient>(stream,plan,pairs,bytes,consumer);
-  };
-  if (transpose) geometry(GeometryJK<true>{jk});
-  else if (jk.vector) geometry(GeometryJK<false>{jk});
-  else launch_quartets<MaxL,double>(stream,plan,pairs,bytes,jk);
-}
-
 }  // namespace
 
 cudaError_t LaunchSchwarz(cudaStream_t stream, const int32_t* ao, const double* env,
@@ -159,8 +148,7 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
   if (status!=cudaSuccess) return status;
   const QuartetPlan plan{ao,pairs,env,tangent,cache,nao,nenv,max_l,0};
   const JK jk{density,vector,bounds,output,cutoff,nao,nenv,nb,ntarget,nshell,with_j,with_k,density_pull};
-  if (max_l<=2) dispatch<2>(stream,plan,jk,int(count),bytes,transpose);
-  else dispatch<kMaxL>(stream,plan,jk,int(count),bytes,transpose);
+  dispatch_quartets<GeometryJK>(stream,plan,jk,int(count),bytes,transpose);
   return cudaGetLastError();
 }
 

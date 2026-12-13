@@ -37,6 +37,15 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     reserve both J and K at that batch limit;
     larger batches keep the original output-row ownership and worker count.
     """
+    return _native_workspace_bytes(provider, workers, cutoff, private_output_bytes, slab=False)
+
+
+def native_eri_slab_workspace_bytes(provider):
+    """One ERI slab and its coordinate kernels have no J/K basis products."""
+    return _native_workspace_bytes(provider, 1, 0., 0, slab=True)
+
+
+def _native_workspace_bytes(provider, workers, cutoff, private_output_bytes, *, slab):
     topology = provider.plan.topology
     names = ("angular_momenta", "primitive_counts", "contraction_counts",
              "nuclear_charges", "cart")
@@ -52,7 +61,9 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     max_l, max_p = max(angular), max(primitive)
     cart_dims = tuple((l+1)*(l+2)//2 for l in angular)
     max_cart = max(f*c for f, c in zip(cart_dims, contractions))
-    max_output = max(c*(f if topology.cart else 2*l+1)
+    # A spherical MO transform can lift its coefficients and request a
+    # Cartesian slab. Budget the wider native shell even for that input.
+    max_output = max(c*(f if slab or topology.cart else 2*l+1)
                      for l, f, c in zip(angular, cart_dims, contractions))
     nf, nc = max(cart_dims)**4, max_cart**4
     g_size = (2*max_l+1)**3 * (max_l+1)**2
@@ -62,7 +73,7 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     # Retained vector capacities can exceed the current shell's logical size.
     shapes = len(set(zip(angular, primitive, contractions)))
     scratch = 16*(max_output**4 + cache) + 128*shapes**4
-    targets = MAX_GEOMETRY_TARGETS
+    targets = 1 if slab else MAX_GEOMETRY_TARGETS
     # The geometry family has nine components and up to eight arrays of
     # contracted directions or adjoint weights per worker. Derivative
     # angular increments total two: either +2 on one leg or +1 on two legs.
@@ -74,6 +85,29 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     derivative_cache = max(6*derivative_g+9*derivative_nf+3*nc+pair_scratch,
                            nc+4*derivative_nf)
     scratch = max(scratch, 16*((9+targets)*max_output**4+derivative_cache)+128*shapes**4+8*9*targets)
+    allowed_l = min(max_l, 6)
+    cumulative_cart = (allowed_l+1)*(allowed_l+2)*(allowed_l+3)//6
+    optimizer = (48 + 12*cumulative_cart**4 + 8*(max_l+1)*16**3
+                 + 24*shells + 12*total_primitive + 4*total_coefficients)
+    if total_primitive <= 2048:
+        optimizer += 40*total_primitive**2 + 8*shells**2
+    atoms = len(topology.nuclear_charges) + shells
+    tables = (4*(6*atoms + 8*shells + shells+1)
+              + 8*(20 + 3*atoms + total_primitive + total_coefficients))
+    # ERICanonicalQuartets owns Pair{int,int,unsigned} and two size_t index
+    # arrays. Full direct windows reserve each array exactly, with no map or
+    # growth/copy peak. Budget 16 bytes per Pair (12 on the pinned LP64 ABI),
+    # two 8-byte indices, plus vector/control-block/allocation overhead. Basis
+    # and coordinate VJP workers share this immutable schedule once per call.
+    shell_pairs = shells*(shells+1)//2
+    schedule = 32*shell_pairs + 256
+    if slab:
+        # Slabs stage their own integral buffers in the AO2MO planner. The
+        # host evaluator uses one integral table and no J/K private outputs,
+        # shadow basis, or grouped adjoints. Include coordinate derivatives.
+        # Partial windows also build an ordered map of shell memberships
+        # before the three vectors, whose capacities can grow geometrically.
+        return optimizer + tables + 2*schedule + 96*shell_pairs + scratch
     # A coefficient pull uncontracts one leg to nprim functions; exponent
     # raising retains one l+2 Cartesian leg plus reduced/transform buffers.
     basis_block = max(max_p*cart0, max(contractions)*cart2)*max_cart**3
@@ -87,23 +121,7 @@ def native_jk_workspace_bytes(provider, workers, cutoff, *, private_output_bytes
     scratch = max(scratch, 16*(13*basis_block+basis_cache)+128*shapes**4)
     shadow_capacity = max(p*max(p, c) for p, c in zip(primitive, contractions))
     basis_tables = 8*(total_coefficients+4*shadow_capacity)+4*4*8
-    allowed_l = min(max_l, 6)
-    cumulative_cart = (allowed_l+1)*(allowed_l+2)*(allowed_l+3)//6
-    optimizer = (48 + 12*cumulative_cart**4 + 8*(max_l+1)*16**3
-                 + 24*shells + 12*total_primitive + 4*total_coefficients)
-    if total_primitive <= 2048:
-        optimizer += 40*total_primitive**2 + 8*shells**2
-    atoms = len(topology.nuclear_charges) + shells
-    tables = (4*(6*atoms + 8*shells + shells+1)
-              + 8*(20 + 3*atoms + total_primitive + total_coefficients))
     bounds = 16*shells**2 if cutoff > 0 else 0  # Schwarz plus optional density bounds
-    # ERICanonicalQuartets owns Pair{int,int,unsigned} and two size_t index
-    # arrays. Full direct windows reserve each array exactly, with no map or
-    # growth/copy peak. Budget 16 bytes per Pair (12 on the pinned LP64 ABI),
-    # two 8-byte indices, plus vector/control-block/allocation overhead. Basis
-    # and coordinate VJP workers share this immutable schedule once per call.
-    shell_pairs = shells*(shells+1)//2
-    schedule = 32*shell_pairs + 256
     # Each additional VJP target reduces one more ENV vector per worker.
     scratch += (targets-1)*8*(20+3*atoms+total_primitive+total_coefficients)
     # Private value outputs have a separate native cap and are absent for one worker.

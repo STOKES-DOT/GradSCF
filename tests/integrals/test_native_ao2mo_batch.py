@@ -416,3 +416,20 @@ def test_native_batch_gpu_device_parity_and_pyscf_values():
                       coefficients),
                   jax.jvp(jax.grad(reference_loss), (coefficients,), (direction,))[1],
                   atol=3e-10, rtol=3e-9)
+
+
+def test_native_does_not_project_unused_spaces():
+    basis, _ = _problem()
+    rng = np.random.default_rng(820)
+    t = jnp.asarray(rng.normal(scale=.2, size=(basis.nao, 3)))
+    c = jnp.asarray(rng.normal(scale=.2, size=(3, 2)))
+    unused = jnp.zeros((3, 4000))
+    # The caller-owned 96 kB input is resident. Also projecting it would
+    # exceed this 240 kB usable budget before the first AO tile.
+    plan = ProjectedNativeDirectBasis(basis, t)
+    choices = ((1, 1, 1, 1),)
+    result, = _batch((unused, c), choices, direct_basis=plan, max_memory=.30)
+    expected, = _dense(basis.plan.evaluate("eri", basis.parameters), (t@c,), ((0, 0, 0, 0),))
+    _assert_trees((result,), (expected,))
+    with pytest.raises(ValueError, match="resident|budget"):
+        _batch((unused, c), choices, direct_basis=plan, max_memory=.10)

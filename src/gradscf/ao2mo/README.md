@@ -39,14 +39,46 @@ after a runtime reserve. DF uses auxiliary tiles; native-direct transforms use
 whole-shell tiles with compact JAX loops and recomputation during AD. Native
 projections and dtype promotion are budgeted before allocating their matrices.
 Caller-owned solver/AD histories and process RSS need separate accounting.
+For DF batches, each tile projects a shared ordered pair of space IDs
+once. The transforms for (occupied, virtual) and (virtual, occupied) stay
+distinct for general nonsymmetric inputs. If the live pair intermediates
+cannot fit even one auxiliary row, each request is preflighted separately
+with space reserved for the other outputs.
+
 `transform_df_factors(B, C_occ, C_vir)` keeps the required complete Qia output
 and tiles only its auxiliary workspace; it does not form a four-index tensor
 or assume symmetric raw factors. Other live owners use `reserved_bytes`.
 
 Native integrals use float64. MO-coefficient and first/second coordinate products
 remain live; unsupported primitive basis-parameter and third coordinate products
-raise explicitly. On CUDA, native slabs use bounded CPU callbacks and return
-device-resident results. This is a compatibility path, not a GPU integral kernel.
+raise explicitly.
+
+## CUDA native-direct blocks
+
+The [optional LibintX build](../integrals/_native/README.md#cuda-direct-jk)
+also provides the Cartesian ERI slab primitive, its JVP and VJP, and their
+second coordinate products for ordinary Coulomb integrals through g.
+Rebuild the library to enable the new kernel. The public block API and
+the four MO coefficient derivatives are unchanged.
+
+The device consumer writes each distinct image of a canonical quartet
+inside the selected window. Its transpose sums the weights of exactly
+those images. Tails are zero-padded. JAX contracts the resulting tile
+with the requested MO spaces and shares partial transforms across requests.
+For real spherical MOs, the planner tries lifting the coefficient matrices
+once with `C_cart = T @ C_sph` before the AO loops. This can increase tile
+storage, especially for higher angular momenta.
+
+The device plan uses the existing staging allowance for the pair metadata
+and optional primitive table. The latter is limited to one padded slab
+and 256 MiB. Larger tables use on-demand pair expansions. To bound repeated
+quartet scans, a padded slab must cover at least 1/16 of the Cartesian
+tensor's element count and hold the pair metadata within one slab of bytes.
+Narrower tiles, unsupported shells, unavailable CUDA kernels and nonzero
+range parameters retain the bounded host path. A spherical lift that
+does not fit the declared budget also uses the physical-basis host path.
+Set a concrete `jax.default_device(device)` when tracing for an accelerator
+so the memory planner can account for device capacity.
 
 `frame.project_frame(C, A0, S, nocc)` projects each fixed initial occupied and
 virtual anchor block into the current stationary subspace, then orthonormalizes

@@ -105,5 +105,24 @@ void launch_quartets(cudaStream_t stream, QuartetPlan w, int pairs, size_t bytes
   }
 }
 
+// Consumers use a value operator and two geometry modes. Select the
+// directional scalar and angular specialization once, outside the grid.
+template<template<bool> class Geometry, class Value>
+void dispatch_quartets(cudaStream_t stream, QuartetPlan plan, Value value,
+                       int pairs, size_t bytes, bool transpose) {
+  auto dispatch=[&](auto limit) {
+    constexpr int l=decltype(limit)::value;
+    auto geometry=[&](auto consumer) {
+      if (plan.tangent) launch_quartets<l,Gradient,Dual>(stream,plan,pairs,bytes,consumer);
+      else launch_quartets<l,Gradient>(stream,plan,pairs,bytes,consumer);
+    };
+    if (transpose) geometry(Geometry<true>{value});
+    else if (value.vector) geometry(Geometry<false>{value});
+    else launch_quartets<l,double>(stream,plan,pairs,bytes,value);
+  };
+  if (plan.max_l<=2) dispatch(std::integral_constant<int,2>{});
+  else dispatch(std::integral_constant<int,kMaxL>{});
+}
+
 }  // namespace
 }  // namespace gradscf::libintx_ffi

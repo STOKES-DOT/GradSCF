@@ -8,7 +8,7 @@ import numpy as np
 
 from gradscf._memory import array_device, array_storage_bytes, workspace_bytes
 from gradscf.integrals.backends.native.jk import (
-    NativeDirectBasis, ProjectedNativeDirectBasis, native_jk_workspace_bytes,
+    NativeDirectBasis, ProjectedNativeDirectBasis, native_eri_slab_workspace_bytes,
 )
 from gradscf.integrals.backends.native.autodiff.geometry import evaluate_eri_slab
 
@@ -29,17 +29,26 @@ def _shell_groups(counts, width, *, split=False):
         int(offsets[stop] - offsets[start]) for start, stop, _ in groups)
 
 
+def _contractions(keys):
+    first = tuple(dict.fromkeys(r[0] for r in keys))
+    second = tuple(dict.fromkeys((r[0], r[3]) for r in keys))
+    half = tuple(dict.fromkeys((r[0], r[1], r[3]) for r in keys))
+    return first, second, half
+
+
 def _slab_plan(basis, coefficients, arrays, env, coords, max_memory, requests,
-               reserved_bytes):
+               reserved_bytes, *, cartesian=False):
     """Budget resident arrays, three buffers/output and unique slab/half buffers.
 
     The native optimizer/shell estimate is shared with direct J/K. This is a
     forward-array plan; complete solver/AD residency is charged by consumers.
-    Three slab buffers conservatively include CPU staging for the CUDA bridge.
+    Three slab buffers cover host staging or the CUDA window, plan and
+    bounded pair cache. An optional Cartesian lift must fit this same budget.
     """
     topology = basis.plan.topology
-    counts = tuple(nc * ((l + 1)*(l + 2)//2 if topology.cart else 2*l + 1)
+    counts = tuple(nc * ((l + 1)*(l + 2)//2 if cartesian or topology.cart else 2*l + 1)
                    for l, nc in zip(topology.angular_momenta, topology.contraction_counts))
+    nao = sum(counts)
     resident = array_storage_bytes(*arrays, *coefficients, env, coords,
                                    *jax.tree.leaves(basis.parameters))
     available = workspace_bytes(max_memory, resident_bytes=resident + reserved_bytes,
@@ -51,29 +60,31 @@ def _slab_plan(basis, coefficients, arrays, env, coords, max_memory, requests,
     requests = tuple(dict.fromkeys(r for r in requests if all(sizes[i] for i in r)))
     if not requests:
         return None
-    available -= native_jk_workspace_bytes(basis, 1, 0.)
+    available -= native_eri_slab_workspace_bytes(basis)
+    if cartesian:
+        # T and all lifted coefficient matrices coexist with physical inputs.
+        available -= 8 * nao * (basis.nao + sum(sizes))
     # Logarithmic width candidates keep planning cheap even for many shells.
     widths = [max(counts)]
-    while widths[-1] < basis.nao:
-        widths.append(min(basis.nao, 2*widths[-1]))
-    first_keys = tuple(dict.fromkeys(r[0] for r in requests))
-    second_keys = tuple(dict.fromkeys((r[0], r[3]) for r in requests))
-    half_keys = tuple(dict.fromkeys((r[0], r[1], r[3]) for r in requests))
+    while widths[-1] < nao:
+        widths.append(min(nao, 2*widths[-1]))
+    first_keys, second_keys, half_keys = _contractions(requests)
+    first_size = sum(sizes[i] for i in first_keys) * nao
+    second_size = sum(sizes[i] * sizes[j] for i, j in second_keys)
+    half_size = sum(sizes[i] * sizes[j] * sizes[k] for i, j, k in half_keys)
+    r_tiles = [_shell_groups(counts, w, split=True) for w in widths]
     best = None
     for q_limit in widths:
         q_groups, nq = _shell_groups(counts, q_limit)
-        for r_limit in widths:
-            r_groups, nr = _shell_groups(counts, r_limit, split=True)
-            slab = basis.nao**2 * nq * nr
-            first = sum(sizes[i] for i in first_keys) * nq * nr * basis.nao
-            second = sum(sizes[i] * sizes[j] for i, j in second_keys) * nq * nr
-            half = sum(sizes[i] * sizes[j] * sizes[k] for i, j, k in half_keys) * nr
-            scratch = 8 * (3*slab + first + second + 3*half)
+        for r_groups, nr in r_tiles:
+            scratch = 8 * nr * (nq * (3*nao**2 + first_size + second_size) + 3*half_size)
             if scratch <= available:
                 score = (len(q_groups)*len(r_groups), len(r_groups), scratch)
                 if best is None or score < best[0]:
                     best = score, q_groups, r_groups, nq, nr
     if best is None:
+        if cartesian:
+            return None
         raise ValueError('Minimum native AO->MO shell tile exceeds the working-memory budget')
     return best[1:]
 
@@ -104,8 +115,15 @@ def transform_eri_blocks(coefficients, requests, basis, *, max_memory, reserved_
     order two and all JAX MO-coefficient derivatives remain live. Primitive
     exponent/contraction derivatives retain the native explicit rejection.
     """
+    arrays, projections = list(coefficients), []
+    # Keep all caller-owned arrays in the resident budget, but only project
+    # requested spaces. Equal shapes or values never merge independent IDs.
+    used = sorted({i for request in requests for i in request})
+    if len(used) != len(coefficients):
+        remap = {i: pos for pos, i in enumerate(used)}
+        requests = tuple(tuple(remap[i] for i in r) for r in requests)
+        coefficients = tuple(coefficients[i] for i in used)
     original = tuple(coefficients)
-    arrays, projections = list(original), []
     # Plan projected/promoted coefficient storage from metadata before any
     # matrix multiplication or array conversion can allocate those buffers.
     while isinstance(basis, ProjectedNativeDirectBasis):
@@ -137,8 +155,25 @@ def transform_eri_blocks(coefficients, requests, basis, *, max_memory, reserved_
                     nuclear_coords=jnp.zeros_like(basis.parameters.nuclear_coords))
     atm, bas, env = basis.plan.pack(fixed)
     coords = jnp.concatenate((basis.parameters.nuclear_coords, basis.parameters.centers))
-    plan = _slab_plan(basis, coefficients, arrays, env, coords, max_memory,
-                      canonical, reserved_bytes)
+    # Lift the small coefficient spaces once instead of transforming every
+    # spherical four-index window. Preserve the original plan on tight budgets.
+    top = basis.plan.topology
+    lift = False
+    plan = None
+    if not top.cart and 1 < max(top.angular_momenta) <= 4:
+        from gradscf.integrals._native import register_integrals
+        from gradscf.integrals.backends.native.autodiff.libintx_slab import supports_slab
+
+        device = array_device(*original, coords)
+        backend = jax.default_backend() if device is None else getattr(device, "platform", device)
+        if backend in ("gpu", "cuda") and hasattr(register_integrals(), "GradSCFLibintXSlabCUDA"):
+            ncart = replace(top, cart=True).nao
+            plan = _slab_plan(basis, coefficients, arrays, env, coords, max_memory,
+                              canonical, reserved_bytes, cartesian=True)
+            lift = plan is not None and supports_slab(ncart, (ncart, *plan[2:], ncart))
+    if not lift:
+        plan = _slab_plan(basis, coefficients, arrays, env, coords, max_memory,
+                          canonical, reserved_bytes)
     sizes = tuple(c.shape[1] for c in coefficients)
     if plan is None:
         return tuple(jnp.zeros(tuple(sizes[i] for i in r), dtype=jnp.float64)
@@ -150,13 +185,16 @@ def transform_eri_blocks(coefficients, requests, basis, *, max_memory, reserved_
         coefficients = tuple(promoted[dtype] @ jnp.asarray(c, dtype=dtype)
                              for c, dtype in zip(coefficients, dtypes))
     coefficients = tuple(jnp.asarray(c, dtype=jnp.float64) for c in coefficients)
+    if lift:
+        from gradscf.integrals.basis.representation import cartesian_to_spherical
+        t = cartesian_to_spherical(top)
+        coefficients = tuple(t @ c for c in coefficients)
+    nao = coefficients[0].shape[0]
     q_groups, r_groups, nq, nr = plan
     q_groups, r_groups = jnp.asarray(q_groups), jnp.asarray(r_groups)
     nshell = len(basis.plan.topology.angular_momenta)
     keys = tuple(dict.fromkeys(r for r in canonical if all(sizes[i] for i in r)))
-    first_keys = tuple(dict.fromkeys(r[0] for r in keys))
-    second_keys = tuple(dict.fromkeys((r[0], r[3]) for r in keys))
-    half_keys = tuple(dict.fromkeys((r[0], r[1], r[3]) for r in keys))
+    first_keys, second_keys, half_keys = _contractions(keys)
 
     @jax.checkpoint
     def r_contribution(ir, env, coords, cs):
@@ -168,8 +206,8 @@ def transform_eri_blocks(coefficients, requests, basis, *, max_memory, reserved_
             bounds = jnp.asarray((0, nshell, q_start, q_stop,
                                   r_start, r_stop, 0, nshell), dtype=jnp.int32)
             block = evaluate_eri_slab(atm, bas, env, coords, bounds,
-                                      (basis.nao, nq, nr, basis.nao),
-                                      cart=basis.plan.topology.cart)
+                                      (nao, nq, nr, nao),
+                                      cart=top.cart or lift)
             first = {i: jnp.einsum('pqrs,pP->Pqrs', block, cs[i], precision='highest')
                      for i in first_keys}
             second = {(i, k): jnp.einsum('Pqrs,sS->PqrS', first[i], cs[k],

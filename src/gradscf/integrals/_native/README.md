@@ -165,6 +165,16 @@ A batch of up to eight independent cotangents can reuse each selected
 integral block. Larger batches are tiled. The pair schedule and screening
 tables require quadratic storage. There is no four-index ERI buffer.
 
+## CUDA ERI slabs for MO blocks
+
+The same optional build exports `gradscf_libintx_slab_cuda_v1`.
+`csrc/libintx_slab.cu` consumes the shared canonical quartet traversal
+for padded Cartesian windows, with all distinct AO permutations and
+their coordinate pullbacks. See [AO-to-MO transformations](../../ao2mo/README.md)
+for the spherical projection, memory limits and selection conditions.
+The CPU s1 driver writes directly into exact-size or leading-padded
+buffers and repacks when an inner-axis stride changes.
+
 ## Parameter VJP threading and reuse
 
 The optimized implementation is the sole maintained libcint path. A thread count

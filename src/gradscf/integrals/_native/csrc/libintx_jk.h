@@ -24,4 +24,11 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
     int nao, int nenv, int nb, int ntarget, int max_l, bool with_j, bool with_k,
     double* output, double* cache, size_t bytes);
 
+// Padded Cartesian AO window. The same operands describe its coordinate
+// products. In pull mode the slab is an input and the output is an ENV.
+cudaError_t LaunchSlab(cudaStream_t stream, const int32_t* ao, const int32_t* pairs,
+    const double* env, const int32_t* window, const double* tangent, const double* vector,
+    bool pull, int n, int nenv, int max_l, const int64_t* shape,
+    double* output, double* cache, size_t bytes);
+
 }  // namespace gradscf::libintx_ffi

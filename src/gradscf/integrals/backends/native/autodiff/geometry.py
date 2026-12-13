@@ -53,11 +53,15 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
         slice_attrs = {"layout": np.int32(compact_layout)}
     bounded = shell_slice is not None or slab_shape is not None or compact_layout is not None
 
-    def register(primitive, call, output_shape):
+    def register(primitive, call, output_shape, *, transpose=False):
         if bounded or operator != "eri":
-            # One-electron matrices and bounded ERI slabs use the same native
-            # CPU products behind a CUDA host bridge. Full ERIs remain CPU-only.
-            register_cpu_product(primitive, call, output_shape)
+            # CUDA can generate eligible ERI slabs on device. Other bounded
+            # calls retain the host bridge. Full ERIs remain CPU-only.
+            rule = None
+            if slab_shape is not None:
+                from .libintx_slab import cuda_slab_rule
+                rule = partial(cuda_slab_rule, atoms_key, basis_key, cart, shape, transpose)
+            register_cpu_product(primitive, call, output_shape, cuda_rule=rule)
         else:
             primitive.def_impl(call)
             primitive.def_abstract_eval(lambda *args: jax.core.ShapedArray(output_shape(*args), jnp.float64))
@@ -95,7 +99,7 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
         return ffi_product(target("gradscf_geometry_vjp_cpu_v1"), env, cot, pull_shape(env, cot), *bounds)
 
     register(linear, product, lambda env, denv, *bounds: shape)
-    register(adjoint, adjoint_product, pull_shape)
+    register(adjoint, adjoint_product, pull_shape, transpose=True)
 
     second = core.Primitive(f"gradscf_geometry_hessian_jvp_{operator}")
     second_adjoint = core.Primitive(f"gradscf_geometry_hessian_vjp_{operator}")
@@ -111,7 +115,8 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
     hessian_adjoint = lambda env, u, cot, *bounds: second_product(
         target("gradscf_geometry_hessian_vjp_cpu_v1"), env, u, cot, pull_shape(env, cot), *bounds)
     register(second, hessian_product, lambda env, u, v, *bounds: shape)
-    register(second_adjoint, hessian_adjoint, lambda env, u, cot, *bounds: pull_shape(env, cot))
+    register(second_adjoint, hessian_adjoint, lambda env, u, cot, *bounds: pull_shape(env, cot),
+             transpose=True)
 
     products, adjoints = {2: second}, {2: second_adjoint}
 

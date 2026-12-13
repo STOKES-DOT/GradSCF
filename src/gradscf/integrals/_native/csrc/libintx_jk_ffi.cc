@@ -49,6 +49,28 @@ ffi::Error Schwarz(cudaStream_t stream, Matrix ao, Vector env,
   });
 }
 
+ffi::Error Slab(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
+    ffi::BufferR1<ffi::S32> window, Vector tangent, ffi::Buffer<ffi::F64> vector,
+    ffi::ResultBuffer<ffi::F64> output, ffi::ResultBufferR1<ffi::F64> cache,
+    int32_t transpose, int32_t max_l) {
+  const int64_t n=ao.dimensions()[0], ne=env.dimensions()[0];
+  const auto v=vector.dimensions(), out=output->dimensions();
+  const auto shape=transpose ? v:out;
+  if (!valid_basis(ao,env,max_l) || (transpose!=0 && transpose!=1) ||
+      pairs.dimensions()[0]!=n*(n+1)/2 || pairs.dimensions()[1]!=3 ||
+      window.dimensions()[0]!=16 || shape.size()!=4 ||
+      (tangent.element_count() && tangent.element_count()!=env.element_count()) ||
+      (transpose ? (out.size()!=1 || out[0]!=ne)
+                 : (v.size()!=1 || (v[0]!=ne && (v[0]!=0 || tangent.element_count())))))
+    return ffi::Error::InvalidArgument("Invalid CUDA ERI slab operands");
+  return launch([&] {
+    return gradscf::libintx_ffi::LaunchSlab(stream,ao.typed_data(),pairs.typed_data(),
+        env.typed_data(),window.typed_data(),tangent.element_count() ? tangent.typed_data():nullptr,
+        vector.element_count() ? vector.typed_data():nullptr,transpose,n,ne,max_l,shape.begin(),
+        output->typed_data(),cache->typed_data(),cache->size_bytes());
+  });
+}
+
 ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
     Batch density, Batch bounds, Vector tangent, ffi::Buffer<ffi::F64> vector,
     ffi::ResultBuffer<ffi::F64> output, ffi::ResultBufferR1<ffi::F64> cache,
@@ -91,6 +113,13 @@ ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
   });
 }
 }  // namespace
+
+extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXSlabCUDA(XLA_FFI_CallFrame*);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXSlabCUDA, Slab,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+      .Arg<Matrix>().Arg<Matrix>().Arg<Vector>().Arg<ffi::BufferR1<ffi::S32>>()
+      .Arg<Vector>().Arg<ffi::Buffer<ffi::F64>>().Ret<ffi::Buffer<ffi::F64>>().Ret<Vector>()
+      .Attr<int32_t>("transpose").Attr<int32_t>("max_l"));
 
 extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXSchwarzCUDA(XLA_FFI_CallFrame*);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXSchwarzCUDA, Schwarz,
