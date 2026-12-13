@@ -100,7 +100,10 @@ class IntegralPlan:
         """
         omega = _validate_omega(omega)
         if omega and integral_device == "gpu":
-            raise NotImplementedError("GPU direct J/K requires omega=0.")
+            from .backends.native.autodiff.libintx_jk import cuda_range_available
+            if not cuda_range_available():
+                raise NotImplementedError("GPU direct J/K with positive omega requires the "
+                                          "range-aware CUDA extension. Rebuild and restart Python.")
         from .backends.native.jk import direct_jk
         if _inputs is None:
             env, coefficients, exponents = self._direct_inputs(parameters)

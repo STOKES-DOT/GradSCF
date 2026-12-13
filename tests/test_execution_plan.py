@@ -45,7 +45,9 @@ def test_facade_inherits_hybrid_controls(factory):
     assert mf.max_memory == 120
 
 
-def test_device_only_unsupported_operators_are_diagnosed_before_dispatch():
+def test_device_only_unsupported_operators_are_diagnosed_before_dispatch(monkeypatch):
+    from gradscf.integrals.backends.native.autodiff import libintx_jk
+    monkeypatch.setattr(libintx_jk, "cuda_range_available", lambda: False)
     mol = gto.M(atom="H 0 0 0; H 0 0 .7", basis="sto-3g")
     with pytest.raises(NotImplementedError, match="full"):
         scf.RHF(mol, execution_device="gpu", strict_gpu=True).run()

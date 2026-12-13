@@ -13,6 +13,14 @@ from ....basis.representation import _spherical_transform
 _PAIR_CACHE_BYTES = 256 << 20
 
 
+def cuda_range_available():
+    """Only range-aware builds may consume a positive PTR_RANGE_OMEGA."""
+    handle = register_integrals()
+    return (hasattr(handle, "GradSCFLibintXJKCUDAV4")
+            and hasattr(handle, "GradSCFLibintXSchwarzCUDA")
+            and hasattr(handle, "GradSCFLibintXJKRangeCUDA"))
+
+
 def _grouped_pairs(ao, basis):
     """Give neighboring lanes the same primitive loops and Cartesian powers."""
     signatures = np.column_stack((basis[ao[:, 7], 1:4], ao[:, 4:7]))
@@ -190,7 +198,12 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k, *, strict=F
 
         # PTR_RANGE_OMEGA is dynamic. Preserve native input diagnostics even
         # when zero screening weights would otherwise skip every integral.
-        valid = ((env[8] == 0.) & jnp.all(jnp.isfinite(env)) & jnp.all(env[exponents] > 0.)
+        # Old CUDA v4 kernels always compute ordinary Coulomb integrals.
+        # Preserve the original host branch for nonzero omega in those builds.
+        omega = env[8]
+        eligible = ((omega >= 0.) & (omega <= np.sqrt(np.finfo(np.float64).max)/2)
+                    if cuda_range_available() else omega == 0.)
+        valid = (eligible & jnp.all(jnp.isfinite(env)) & jnp.all(env[exponents] > 0.)
                  & jnp.all(jnp.isfinite(density)))
         for value in args:
             valid &= jnp.all(jnp.isfinite(value))

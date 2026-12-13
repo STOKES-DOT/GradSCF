@@ -4,6 +4,10 @@
 #include "libintx_screen.cuh"
 #include <limits>
 
+// Older v4 builds ignore PTR_RANGE_OMEGA. Export the capability from
+// the translation unit that compiles both the J/K and Schwarz kernels.
+extern "C" __attribute__((visibility("default"))) int GradSCFLibintXJKRangeCUDA() { return 1; }
+
 namespace gradscf::libintx_ffi {
 namespace {
 

@@ -64,7 +64,9 @@ class ExecutionPlan:
         if config.jk_backend == "df" and not explicit:
             missing.append("spectral fitting from full ERI (supply an auxiliary basis)")
         if rsh_preset(config.xc_spec) is not None:
-            missing.append("range-separated exchange")
+            from ..integrals.backends.native.autodiff.libintx_jk import cuda_range_available
+            if not cuda_range_available():
+                missing.append("range-separated exchange (rebuild the CUDA integral library)")
         if isinstance(init_guess, str) and init_guess.lower() == "atom":
             missing.append("atomic UHF guess")
         if missing:

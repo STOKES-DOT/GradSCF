@@ -42,7 +42,13 @@ def test_integral_device_is_static_and_preserved_by_pytree():
         basis.plan.get_jk(basis.parameters, dm, integral_device="invalid")
 
 
-def test_strict_direct_rejects_long_range_and_cpu_lowering():
+def test_strict_direct_rejects_legacy_range_and_cpu_lowering(monkeypatch):
+    from types import SimpleNamespace
+    from gradscf.integrals.backends.native.autodiff import libintx_jk
+
+    legacy = SimpleNamespace(GradSCFLibintXJKCUDAV4=True, GradSCFLibintXSchwarzCUDA=True)
+    monkeypatch.setattr(libintx_jk, "register_integrals", lambda: legacy)
+    assert not libintx_jk.cuda_range_available()
     with jax.default_device(jax.devices("cpu")[0]):
         basis, dm = _system()
         strict = replace(basis, integral_device="gpu")
@@ -114,3 +120,16 @@ def test_strict_cuda_rejects_basis_ad_and_masks_invalid_density(devices):
         assert np.isnan(tangent(jax.tree.map(jnp.ones_like, params.coefficients)))
         invalid = jax.jit(strict.get_jk)(dm.at[0, 0].set(jnp.nan))
         assert np.isnan(np.asarray(invalid)).all()
+
+
+def test_strict_coefficient_guard_is_independent_of_exponent_guard():
+    # Transposition must reject the active parameter even before lowering.
+    basis, dm = _system()
+    strict = replace(basis, integral_device="gpu")
+    params = strict.parameters
+
+    def loss(c):
+        return replace(strict, parameters=replace(params, coefficients=c)).get_jk(dm)[0].sum()
+
+    with pytest.raises(NotImplementedError, match="coefficient"):
+        jax.make_jaxpr(jax.grad(loss))(params.coefficients)

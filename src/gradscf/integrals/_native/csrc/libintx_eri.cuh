@@ -252,7 +252,7 @@ template<int MaxL, class Scalar, bool deriv, class Result>
 __device__ void add_primitive(const ::libintx::cuda::Boys& boys,
     const AO& a, const AO& b, const AO& c, const AO& d,
     const Expansion<MaxL,Scalar,deriv>& left, const Expansion<MaxL,Scalar,deriv>& right,
-    double norm, Result& out) {
+    double norm, Result& out, double omega=0.) {
   const auto& p=left.pair;
   const auto& q=right.pair;
   const auto *f=left.coeff, *g=right.coeff;
@@ -274,7 +274,15 @@ __device__ void add_primitive(const ::libintx::cuda::Boys& boys,
     count+=dims[l];
   }
   const double sum=p.p+q.p;
-  const double rho=p.p*(q.p/sum);
+  double rho=p.p*(q.p/sum);
+  // For erf(omega*r12)/r12 the Boys upper limit is tau. Rescaling
+  // the integration variable replaces rho by tau^2*rho at every order.
+  // With fixed exponents and omega neither factor has a center tangent.
+  if (omega>0.) {
+    const double tau=omega/sqrt(omega*omega+rho);
+    rho*=tau*tau;
+    norm*=tau;
+  }
   const double arg=rho*primal(rr);
   if (!(arg>=0. && isfinite(arg))) {
     if constexpr (deriv) out.v[0][0]=CUDART_NAN;
@@ -362,12 +370,13 @@ __device__ Result quartet(const ::libintx::cuda::Boys& boys, const AO& a,
   };
   Result out={};
   const double norm=2.*kPi*kPi*a.scale()*b.scale()*c.scale()*d.scale();
+  const double omega=env[8];  // libcint PTR_RANGE_OMEGA, shared with Schwarz
   for (int i=0; i<a.count; ++i) for (int j=0; j<b.count; ++j) {
     const auto& p=product(a,b,i,j,bra);
     if (primal(p.pair.weight)==0.) continue;
     for (int k=0; k<c.count; ++k) for (int l=0; l<d.count; ++l) {
       const auto& q=product(c,d,k,l,ket);
-      if (primal(q.pair.weight)!=0.) add_primitive(boys,a,b,c,d,p,q,norm,out);
+      if (primal(q.pair.weight)!=0.) add_primitive(boys,a,b,c,d,p,q,norm,out,omega);
     }
   }
   return out;

@@ -150,9 +150,19 @@ PYTHONPATH=src JAX_PLATFORMS=cuda,cpu JAX_ENABLE_X64=1 python -m pytest -q tests
 Restart Python after rebuilding. On a CUDA device this enables direct
 Coulomb and exchange values, density response, and first and second
 geometry products for Cartesian and real spherical s–g shells. The existing
-`plan.get_jk` and SCF interfaces select the kernels. Long-range ERIs,
-basis-parameter products and higher angular momenta retain the CPU path.
-GPU atomic sums can differ in the last few bits.
+`plan.get_jk` and SCF interfaces select the kernels. A build exporting
+`GradSCFLibintXJKRangeCUDA` also accepts the fixed positive range parameter
+of `erf(omega*r12)/r12`. At each primitive quartet the Boys transformation
+uses `tau = omega / sqrt(omega**2 + rho)`, a prefactor `tau` and an effective
+exponent `rho * tau**2`. The same transformation applies to Schwarz bounds
+and center derivatives. The zero sentinel retains the ordinary Coulomb operator.
+There is no omega derivative. Automatic placement on an older v4 library
+uses CPU for positive omega. Strict mode rejects that combination. Rebuild
+the CUDA library and restart Python to enable the new capability.
+
+This applies to direct contractions. Standalone long-range ERIs,
+basis-parameter products and higher angular momenta retain their prior
+device and derivative restrictions. GPU atomic sums can differ in the last few bits.
 
 The device recurrence in `libintx_eri.cuh` is independent of the
 contraction. `libintx_quartets.cuh` prepares pair expansions and streams
