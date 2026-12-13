@@ -4,7 +4,8 @@ import jax
 import numpy as np
 
 from .._memory import DEFAULT_MAX_MEMORY_MB, array_storage_bytes
-from ..ao2mo.df import project_ri_windows, transform_df_factors
+from ..ao2mo import MOIntegralProvider
+from ..ao2mo.df import project_ri_windows
 
 
 def _auxiliary_plan(mean_field, auxiliary_basis):
@@ -85,45 +86,59 @@ def starting_potential(mean_field, density, fock, hcore, *, max_memory):
 def prepare_selected_factors(factors, coefficients, *, nocc, orbs, g_orbitals,
                              screening_occupied, screening_virtual,
                              max_memory=DEFAULT_MAX_MEMORY_MB, reserved_bytes=0):
-    """Prepare distinct ordered vertices without the full Qmn array.
-
-    Windows are validated original-MO indices from the driver. Raw AO factors
-    need not be symmetric, so the two vertices are transformed independently.
-    Each AO2MO call reserves already prepared outputs under the same budget.
-    """
+    """Share ordered G, W and bare exchange vertices in one AO2MO pass."""
     coefficients = jnp.asarray(coefficients)
-    output = {}
-    reservation = reserved_bytes+array_storage_bytes(coefficients)
-    def transform(left, right):
-        c_left = coefficients[:, jnp.asarray(left, dtype=jnp.int32)]
-        c_right = coefficients[:, jnp.asarray(right, dtype=jnp.int32)]
-        return transform_df_factors(factors, c_left, c_right,
-            max_memory=max_memory,
-            reserved_bytes=reservation+array_storage_bytes(*output.values()))
-    output["b_ov"] = transform(screening_occupied, screening_virtual)
-    output["b_pm"] = transform(orbs, g_orbitals)
-    if factors.ndim == 2:
-        # Packing certifies AO symmetry. Reuse the same ordered vertex for
-        # the transpose and for exchange if G covers the occupied orbitals.
-        output["b_mp"] = output["b_pm"]
-        positions = {orbital: index for index, orbital in enumerate(g_orbitals)}
-        occupied = tuple(range(nocc))
-        left = (output["b_pm"][:, :, jnp.asarray([positions[i] for i in occupied], dtype=jnp.int32)]
-                if all(i in positions for i in occupied) else transform(orbs, occupied))
-        output["exchange"] = -jnp.einsum("Qpi,Qpi->p", left, left, precision="highest")
-        return output
-
-    output["b_mp"] = transform(g_orbitals, orbs).transpose(0, 2, 1)
-    # Bare exchange uses ALL reference occupied orbitals, independently of
-    # the G/W correlation windows. Its output is only the requested diagonal.
+    packed = factors.ndim == 2
+    # Exchange includes all occupied orbitals even if the Green window does not.
     occupied = tuple(range(nocc))
-    left = transform(orbs, occupied)
-    right = transform_df_factors(factors,
-        coefficients[:, :nocc], coefficients[:, jnp.asarray(orbs, dtype=jnp.int32)],
-        max_memory=max_memory, reserved_bytes=reservation+
-        array_storage_bytes(*output.values(), left)).transpose(0, 2, 1)
-    output["exchange"] = -jnp.einsum("Qpi,Qpi->p", left, right, precision="highest")
-    return output
+    extended = tuple(dict.fromkeys((*g_orbitals, *occupied)))
+    square = set(extended) == set(orbs)
+    if square:
+        extended = tuple(orbs)
+    p = {i: k for k, i in enumerate(orbs)}
+    m = {i: k for k, i in enumerate(extended)}
+
+    def panel(indices):
+        if tuple(indices) == tuple(range(coefficients.shape[1])):
+            return coefficients
+        return coefficients[:, jnp.asarray(indices, dtype=jnp.int32)]
+
+    def indices(space, subset):
+        return jnp.asarray([space[i] for i in subset], dtype=jnp.int32)
+
+    spaces = {"p": panel(orbs)}
+    requests = ["Qpp"] if square else ["Qpm"]
+    if not square:
+        spaces["m"] = panel(extended)
+        if not packed:
+            requests.append("Qmp")
+    from_pm = p.keys() >= set(screening_occupied) and m.keys() >= set(screening_virtual)
+    from_mp = p.keys() >= set(screening_virtual)  # m always includes every occupied orbital
+    if not (from_pm or from_mp):
+        spaces.update(o=panel(screening_occupied), v=panel(screening_virtual))
+        requests.append("Qov")
+    if all(c is not coefficients for c in spaces.values()):
+        reserved_bytes += array_storage_bytes(coefficients)
+    provider = MOIntegralProvider(spaces, df_factors=factors, max_memory=max_memory,
+                                  reserved_bytes=reserved_bytes)
+    blocks = provider.request_many(*requests)
+    pm = blocks[0]
+    # Dense raw factors are ordered. Only a packed source certifies symmetry.
+    mp = pm if packed else (pm if square else blocks[1]).swapaxes(1, 2)
+    if from_pm:
+        ov = pm[:, indices(p, screening_occupied)[:, None], indices(m, screening_virtual)]
+    elif from_mp:
+        ov = mp[:, indices(p, screening_virtual), indices(m, screening_occupied)[:, None]]
+    else:
+        ov = blocks[-1]
+    occ = indices(m, occupied)
+    left = pm[:, :, occ]
+    exchange = -jnp.einsum("Qpi,Qpi->p", left, left if packed else mp[:, :, occ], precision="highest")
+    if tuple(g_orbitals) != extended:
+        green = indices(m, g_orbitals)
+        pm = pm[:, :, green]
+        mp = pm if packed else mp[:, :, green]
+    return dict(b_ov=ov, b_pm=pm, b_mp=mp, exchange=exchange)
 
 
 def prepare_restricted(factors, coefficients, energy, *, nocc, orbs, g_orbitals,

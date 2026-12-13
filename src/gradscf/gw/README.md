@@ -46,6 +46,14 @@ the fixed-W variant without another iteration implementation. These additions
 currently target the real closed-shell molecular route; unrestricted/periodic
 window controls and new self-consistency methods are not implied.
 
+Restricted array preparation groups the ordered MO panels in one
+[provider request](../ao2mo/README.md#named-integral-requests).
+It extends the internal G window with reference occupied orbitals
+for exchange, then restores the requested order and size. Screening
+draws from the same transformed panel when its indices are covered.
+With a packed source, BSE export reuses the dense AO factors produced
+for that export. The GW owner keeps the original packed data.
+
 ## Packed molecular RI
 
 For restricted CD GW with an independent auxiliary basis, retain lower

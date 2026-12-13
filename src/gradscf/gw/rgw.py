@@ -264,14 +264,25 @@ class GW:
             )
             self._dipole_ao = completed.dipole_integrals
         ao_factors = self._ao_factors
-        mo_factors = _mo_factors(ao_factors, self.result.mo_coeff, max_memory=self.max_memory)
         if ao_factors.ndim == 2:
+            from .._memory import array_device, array_storage_bytes, workspace_bytes
+            from ..ao2mo import MOIntegralProvider
             from ..integrals.molecular.density_fitting import unpack_factors
 
             nao = self.result.mo_coeff.shape[0]
             if naux * nao * nao > max_factor_elements:
                 raise ValueError("BSE AO factors exceed max_factor_elements before unpacking")
+            # The exported snapshot already needs dense AO factors. Unpack
+            # once and reuse them locally, leaving the GW owner packed.
+            space = workspace_bytes(self.max_memory, device=array_device(ao_factors),
+                resident_bytes=array_storage_bytes(ao_factors, self.result.mo_coeff))
+            if 3 * naux * nao * nao * ao_factors.dtype.itemsize > space:
+                raise ValueError("BSE AO unpacking exceeds the working-memory budget")
             ao_factors = unpack_factors(ao_factors, nao)
+            mo_factors = MOIntegralProvider({"m": self.result.mo_coeff}, df_factors=ao_factors,
+                max_memory=self.max_memory, reserved_bytes=array_storage_bytes(self._ao_factors)).request("Qmm")
+        else:
+            mo_factors = _mo_factors(ao_factors, self.result.mo_coeff, max_memory=self.max_memory)
         return dict(
             qp_energy=self.result.mo_energy,
             screening_energy=self.result.screening_energy,

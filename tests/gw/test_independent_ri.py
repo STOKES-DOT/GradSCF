@@ -63,8 +63,9 @@ def test_ri_destination_capacity_is_checked_before_native_preparation():
         auxiliary_factors(source, "weigend", max_memory=100.)
 
 
-def test_restricted_gw_can_keep_independent_ri_packed():
+def test_restricted_gw_can_keep_independent_ri_packed(monkeypatch):
     from gradscf import gto, gw, scf
+    from gradscf.integrals.molecular import density_fitting
 
     mol = gto.M(atom="H 0 0 0; H 0 0 .74", basis="sto-3g")
     mf = scf.RHF(mol, conv_tol=1e-12).direct_scf().run()
@@ -73,7 +74,17 @@ def test_restricted_gw_can_keep_independent_ri_packed():
     assert dense.converged and packed.converged
     assert packed._ao_factors.ndim == 2
     np.testing.assert_allclose(packed.mo_energy, dense.mo_energy, atol=1e-10, rtol=0)
+    unpacks = []
+    original = density_fitting.unpack_factors
+
+    def unpack(data, nao):
+        unpacks.append(data.shape)
+        return original(data, nao)
+
+    monkeypatch.setattr(density_fitting, "unpack_factors", unpack)
     dense_bse, packed_bse = dense.get_bse_inputs(), packed.get_bse_inputs()
+    assert unpacks == [packed._ao_factors.shape]
+    assert packed._ao_factors.ndim == 2
     for name in ("ao_factors", "mo_factors"):
         np.testing.assert_allclose(packed_bse[name], dense_bse[name], atol=1e-12, rtol=0)
 

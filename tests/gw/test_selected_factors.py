@@ -3,6 +3,59 @@ from importlib import import_module, util
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("targets,green", [
+    ((4, 1), (3, 0, 2)),           # One exchange orbital outside G
+    ((2, 0, 4, 3, 1), (4, 3, 2)),  # Same extended space in a different order
+    ((4, 2), ()),                  # Empty G, but exchange and W remain live
+])
+def test_joint_vertex_request_preserves_order_and_exchange(monkeypatch, packed, targets, green):
+    from gradscf.ao2mo import MOIntegralProvider
+    from gradscf.gw.integrals import prepare_selected_factors
+
+    calls = []
+    original = MOIntegralProvider.request_many
+
+    def request(self, *names):
+        calls.append(names)
+        return original(self, *names)
+
+    monkeypatch.setattr(MOIntegralProvider, "request_many", request)
+    rng = np.random.default_rng(47)
+    b = jnp.asarray(rng.normal(size=(3, 5, 5))*.1)
+    c = jnp.asarray(rng.normal(size=(5, 5))*.2)
+    oi, va = (1, 0), (4, 2)
+    i, j = np.tril_indices(5)
+
+    def loss(b, c, reference):
+        if packed:
+            b = b + b.swapaxes(1, 2)
+        if reference:
+            full = jnp.einsum("Qij,ip,jm->Qpm", b, c, c)
+            select = lambda x, y: full[:, jnp.array(x, dtype=int)[:, None], jnp.array(y, dtype=int)]
+            exchange = -jnp.einsum("Qpi,Qip->p", select(targets, (0, 1)), select((0, 1), targets))
+            pm, mp, ov = select(targets, green), select(green, targets).swapaxes(1, 2), select(oi, va)
+        else:
+            vertices = prepare_selected_factors(b[:, i, j] if packed else b, c, nocc=2,
+                orbs=targets, g_orbitals=green, screening_occupied=oi, screening_virtual=va)
+            pm, mp, ov, exchange = (vertices[k] for k in ("b_pm", "b_mp", "b_ov", "exchange"))
+            if packed:
+                assert pm is mp
+        panels = pm, mp, ov, exchange
+        return sum((k+1)*jnp.sin(x).sum() for k, x in enumerate(panels)), panels
+
+    run = jax.jit(jax.value_and_grad(loss, (0, 1), has_aux=True), static_argnums=2)
+    actual, expected = run(b, c, False), run(b, c, True)
+    for x, y in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        np.testing.assert_allclose(x, y, atol=3e-12, rtol=3e-12)
+    assert len(calls) == 1
+    if len(targets) == c.shape[1]:
+        assert len(calls[0]) == 1  # both orientations, exchange and OV from one panel
+    elif not green:
+        assert "Qov" not in calls[0]  # OV is covered by the reverse vertex
 
 
 def test_selected_factors_equal_full_then_slice_and_preserve_array_ad():
