@@ -110,4 +110,5 @@ exclude = ["gradscf.integrals._native.*", "gradscf.integrals.basis.data.pyscf_ba
 ]
 
 [tool.setuptools.exclude-package-data]
+"*" = ["[pP][lL][aA][nN].md", "*[_-][pP][lL][aA][nN].md"]
 "gradscf.integrals._native" = ["build/**/*", "lib/*"]
