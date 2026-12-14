@@ -102,7 +102,9 @@ def test_cuda_routes_primal_and_mixed_response_per_provider(devices):
                 np.testing.assert_allclose(x, y, atol=1e-10, rtol=1e-10)
 
 
-def test_strict_cuda_rejects_basis_ad_and_masks_invalid_density(devices):
+def test_legacy_strict_cuda_rejects_basis_ad_and_masks_invalid_density(devices, monkeypatch):
+    from gradscf.integrals.backends.native.autodiff import direct_basis
+    monkeypatch.setattr(direct_basis, "cuda_basis_available", lambda: False)
     _, gpu = devices
     with jax.default_device(gpu):
         basis, dm = _system()
@@ -122,7 +124,9 @@ def test_strict_cuda_rejects_basis_ad_and_masks_invalid_density(devices):
         assert np.isnan(np.asarray(invalid)).all()
 
 
-def test_strict_coefficient_guard_is_independent_of_exponent_guard():
+def test_strict_coefficient_guard_is_independent_of_exponent_guard(monkeypatch):
+    from gradscf.integrals.backends.native.autodiff import direct_basis
+    monkeypatch.setattr(direct_basis, "cuda_basis_available", lambda: False)
     # Transposition must reject the active parameter even before lowering.
     basis, dm = _system()
     strict = replace(basis, integral_device="gpu")

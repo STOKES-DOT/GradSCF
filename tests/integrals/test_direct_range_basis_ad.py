@@ -3,7 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from test_direct_parameter_ad import changed, point_and_direction, problem
+from test_direct_parameter_ad import changed, cpu_reference, point_and_direction, problem
 
 
 @pytest.mark.parametrize('field',['coefficients','log_exponents'])
@@ -15,7 +15,7 @@ def test_static_range_basis_products_match_two_step_value_fd(problem,field):
         eri=plan.evaluate('eri',changed(parameters,field,value),omega=.3)
         return (jnp.einsum('pqrs,brs->bpq',eri,density),
                 jnp.einsum('prqs,brs->bpq',eri,density))
-    reference=jax.jit(oracle)
+    reference=cpu_reference(oracle)
     weighted=lambda out:sum(jnp.sum(x*w) for x,w in zip(out,weights))
     expected=[]
     for step in (2e-4,1e-4):

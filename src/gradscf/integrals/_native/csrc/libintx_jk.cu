@@ -97,6 +97,75 @@ struct JK {
   }
 };
 
+// Coefficient and exponent products operate on the normalized ENV. JAX
+// differentiates the normalization separately. Raising one Cartesian leg
+// by two requires pair order 10 and Boys order 18 for a gggg quartet.
+struct BasisJK : JK {
+  bool exponent, pull;
+  using Product = Expansion<kMaxL+1,double,false>;
+
+  __device__ void operator()(const BoysSeed& boys, const Quartet& q, const double* env,
+                             const AO& a, const AO& b, const AO& c, const AO& d) const {
+    const double weight=pull ? contract<true>(0,q,0.) : 1.;
+    if (weight==0.) return;
+    const double norm=2.*kPi*kPi*a.scale()*b.scale()*c.scale()*d.scale();
+    double dv=0.;
+    auto accumulate=[&](int slot, double partial) {
+      if (pull) atomicAdd(output+slot,weight*partial);
+      else dv+=vector[slot]*partial;
+    };
+    for (int i=0; i<a.count; ++i) for (int j=0; j<b.count; ++j) {
+      const int ai=a.coefficient+i, bj=b.coefficient+j;
+      const double ab=env[ai]*env[bj];
+      if (exponent && ab==0.) continue;
+      Product left;
+      left.pair=make_pair<double,true>(a,b,i,j,env,nullptr);
+      left.expand(a,b);
+      for (int k=0; k<c.count; ++k) for (int l=0; l<d.count; ++l) {
+        const int ck=c.coefficient+k, dl=d.coefficient+l;
+        const double cd=env[ck]*env[dl];
+        if (cd==0. && (exponent || ab==0.)) continue;
+        Product right;
+        right.pair=make_pair<double,true>(c,d,k,l,env,nullptr);
+        right.expand(c,d);
+        if (!exponent) {
+          // Omit the differentiated factor explicitly, including at zero.
+          double value=0.;
+          add_primitive(boys,a,b,c,d,left,right,norm,value,env[8]);
+          accumulate(ai,env[bj]*cd*value);
+          accumulate(bj,env[ai]*cd*value);
+          accumulate(ck,env[dl]*ab*value);
+          accumulate(dl,env[ck]*ab*value);
+        } else {
+          // d exp(-alpha*r^2)/d alpha = -sum_l r_l^2 exp(-alpha*r^2).
+          // Keep the original AO scaling and the primal quartet mask.
+          auto differentiate=[&](const AO& x, const AO& y, const AO& z, const AO& w,
+                                 int ix, int iy, const Product& p, const Product& other) {
+            Product shifted;
+            shifted.pair=p.pair;
+            double dx=0., dy=0.;
+#pragma unroll 1
+            for (int axis=0; axis<3; ++axis) {
+              AO u=x, v=y;
+              u.power[axis]+=2;
+              v.power[axis]+=2;
+              shifted.expand(u,y);
+              add_primitive(boys,u,y,z,w,shifted,other,-norm*ab*cd,dx,env[8]);
+              shifted.expand(x,v);
+              add_primitive(boys,x,v,z,w,shifted,other,-norm*ab*cd,dy,env[8]);
+            }
+            accumulate(x.exponent+ix,dx);
+            accumulate(y.exponent+iy,dy);
+          };
+          differentiate(a,b,c,d,i,j,left,right);
+          differentiate(c,d,a,b,k,l,right,left);
+        }
+      }
+    }
+    if (!pull) contract<false>(0,q,dv);
+  }
+};
+
 template<bool transpose>
 struct GeometryJK : JK {
   __device__ void operator()(const Quartet& q, const Gradient& g, bool live) const {
@@ -144,7 +213,7 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
     double* output, double* cache, size_t bytes) {
   const int64_t count=int64_t(nao)*(int64_t(nao)+1)/2;
   if (count>std::numeric_limits<int>::max()) return cudaErrorInvalidValue;
-  const bool transpose=mode==JKMode::GeometryPull;
+  const bool transpose=mode==JKMode::GeometryPull || mode==JKMode::CoefficientPull || mode==JKMode::ExponentPull;
   const bool density_pull=mode==JKMode::DensityPull;
   const size_t size=transpose ? size_t(ntarget)*nenv :
                     size_t(nao)*nao*nb*(density_pull ? 1:with_j+with_k);
@@ -152,7 +221,10 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
   if (status!=cudaSuccess) return status;
   const QuartetPlan plan{ao,pairs,env,tangent,cache,nao,nenv,max_l,0};
   const JK jk{density,vector,bounds,output,cutoff,nao,nenv,nb,ntarget,nshell,with_j,with_k,density_pull};
-  dispatch_quartets<GeometryJK>(stream,plan,jk,int(count),bytes,transpose);
+  if (mode>=JKMode::CoefficientPush)
+    launch_quartets<kMaxL,void>(stream,plan,int(count),0,BasisJK{jk,mode>=JKMode::ExponentPush,transpose});
+  else
+    dispatch_quartets<GeometryJK>(stream,plan,jk,int(count),bytes,transpose);
   return cudaGetLastError();
 }
 

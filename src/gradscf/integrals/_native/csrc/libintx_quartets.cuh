@@ -79,10 +79,15 @@ __global__ void quartet_kernel(BoysSeed boys, QuartetPlan w,
     live=live && consumer.keep(a.shell,b.shell,c.shell,d.shell);
     if (!__any_sync(0xffffffffu, live)) continue;
     const Quartet q{bra,ket,{a.center,b.center,c.center,d.center}};
-    Result result={};
-    if (live) result=quartet<MaxL,Scalar,Result,Cached>(
-        boys,a,b,c,d,w.env,w.tangent,w.cache,bra.offset,ket.offset);
-    consumer(q,result,live);
+    if constexpr (std::is_void_v<Result>) {
+      // Primitive parameter products contract before the shell sum.
+      if (live) consumer(boys,q,w.env,a,b,c,d);
+    } else {
+      Result result={};
+      if (live) result=quartet<MaxL,Scalar,Result,Cached>(
+          boys,a,b,c,d,w.env,w.tangent,w.cache,bra.offset,ket.offset);
+      consumer(q,result,live);
+    }
   }
 }
 
@@ -95,13 +100,13 @@ void launch_quartets(cudaStream_t stream, QuartetPlan w, int pairs, size_t bytes
   const int64_t tiles=int64_t(pairs)*((int64_t(pairs)+threads-1)/threads);
   const int blocks=int(std::min<int64_t>(tiles,262144));
   const auto& boys=boys_seed();
-  if (bytes) {
+  if (!bytes) {
+    quartet_kernel<MaxL,Scalar,Result,false><<<blocks,threads,0,stream>>>(boys,w,pairs,tiles,consumer);
+  } else if constexpr (!std::is_void_v<Result>) {
     using Product=Expansion<MaxL,Scalar,std::is_same_v<Result,Gradient>>;
     w.capacity=int(bytes/sizeof(Product));
     prepare_pairs<Product><<<(pairs+127u)/128,128,0,stream>>>(w,pairs);
     quartet_kernel<MaxL,Scalar,Result,true><<<blocks,threads,0,stream>>>(boys,w,pairs,tiles,consumer);
-  } else {
-    quartet_kernel<MaxL,Scalar,Result,false><<<blocks,threads,0,stream>>>(boys,w,pairs,tiles,consumer);
   }
 }
 

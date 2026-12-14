@@ -16,6 +16,7 @@ import numpy as np
 from ...._native import register_integrals
 from .common import batch_product, register_cpu_product, register_eager_dispatch, register_target_batch
 from .direct_jk import geometry_products
+from .libintx_jk import cuda_basis_available, cuda_jk_rule
 
 
 @lru_cache(maxsize=32)
@@ -249,6 +250,11 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
 
         register_target_batch(geometry_pull[order])
 
+    def cuda_call(kernel, transpose, via_host, env, c, a, r, density, reference, vector):
+        def host(*_):
+            return via_host(env, c, a, r, density, reference, vector)
+        return kernel(transpose, host, pack(env, c, a, r), density, reference, vector)
+
     families = {}
     for kind, size in (("coefficient", len(coefficients)), ("exponent", len(exponents))):
         push = core.Primitive(f"gradscf_direct_jk_{kind}_jvp")
@@ -280,11 +286,16 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
                             with_j=np.int32(with_j), with_k=np.int32(with_k),
                             workers=np.int32(workers))
 
+        kernel = cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k,
+                              strict=integral_device == "gpu",
+                              parameter=(kind, coefficients if kind == "coefficient" else exponents))
         register_cpu_product(push, partial(call, False, kind, size),
                              lambda env, c, a, r, density, reference, vector: (nops, *density.shape),
-                             skip_zero_direction=True, integral_device=integral_device)
+                             skip_zero_direction=True, cuda_rule=partial(cuda_call, kernel, False),
+                             integral_device=integral_device)
         register_cpu_product(pull, partial(call, True, kind, size),
-                             lambda *args, size=size: (size,), integral_device=integral_device)
+                             lambda *args, size=size: (size,), cuda_rule=partial(cuda_call, kernel, True),
+                             integral_device=integral_device)
         for primitive in (push, pull):
             batching.primitive_batchers[primitive] = partial(batch_product, primitive)
 
@@ -348,9 +359,9 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
         for kind, tangent in (("coefficient", dc), ("exponent", da)):
             if isinstance(tangent, ad.Zero):
                 continue
-            # custom_root can instantiate zeros for a closed-over basis.
-            # Validate these on device without tracing a CPU basis product.
-            if integral_device == "gpu":
+            # Old plugins must still accept closure zeros from custom_root
+            # without silently discarding any nonzero basis direction.
+            if integral_device == "gpu" and not cuda_basis_available():
                 terms.append(jnp.zeros_like(primal)+guard((tangent,),
                     f"GPU direct J/K does not support {kind} derivatives"))
             else:

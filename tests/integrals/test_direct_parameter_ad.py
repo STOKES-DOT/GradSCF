@@ -1,7 +1,7 @@
 """Direct geometry/basis first-response contract, Bohr and float64.
 
-Dense ERIs appear only in the independent tiny oracle. Initial RED separates
-supported cutoff-zero coordinates from missing screened/basis products.
+Only the small full-ERI reference requires CPU placement. Direct J/K runs on
+the requested JAX device.
 """
 from dataclasses import replace
 
@@ -23,6 +23,20 @@ def problem():
     rng = np.random.default_rng(20261109)
     density = jnp.asarray(rng.normal(size=(2, topology.nao, topology.nao)))
     return plan, parameters, density
+
+
+def cpu_reference(fn):
+    """Run only the full-ERI oracle on its supported device."""
+    compiled = jax.jit(fn)
+    cpu = jax.devices("cpu")[0]
+
+    def evaluate(*args):
+        target = args[0].device
+        with jax.default_device(cpu):
+            result = compiled(*jax.device_put(args, cpu))
+        return jax.device_put(result, target)
+
+    return evaluate
 
 
 def changed(parameters, field, value):
@@ -65,10 +79,10 @@ def test_direct_first_parameter_products_match_small_eri_oracle(problem, field, 
         return sum(jnp.sum(x*w) for x, w in zip(operation(value), weights))
 
     if mode == "jvp":
-        expected = jax.jit(lambda p, v: jax.jvp(reference, (p,), (v,))[1])(point, direction)
+        expected = cpu_reference(lambda p, v: jax.jvp(reference, (p,), (v,))[1])(point, direction)
         actual = jax.jit(lambda p, v: jax.jvp(direct, (p,), (v,))[1])(point, direction)
     else:
-        expected = jax.jit(jax.grad(lambda p: loss(reference, p)))(point)
+        expected = cpu_reference(jax.grad(lambda p: loss(reference, p)))(point)
         if field == "coefficients":
             assert abs(float(expected[1, 0])) > 1e-6
         actual = jax.jit(jax.grad(lambda p: loss(direct, p)))(point)

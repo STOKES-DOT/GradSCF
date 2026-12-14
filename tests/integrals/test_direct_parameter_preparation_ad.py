@@ -15,7 +15,7 @@ import pytest
 
 from gradscf.integrals.backends.native.jk import NativeDirectBasis
 from gradscf.integrals.plan import IntegralPlan
-from test_direct_parameter_ad import changed, point_and_direction, problem
+from test_direct_parameter_ad import changed, cpu_reference, point_and_direction, problem
 
 
 def _dense(plan, parameters, density):
@@ -41,7 +41,7 @@ def _check_first_products(action, reference, point, direction, weights):
         return primal, pushed, pulled
 
     actual = jax.jit(lambda x, v: products(action, x, v))
-    expected = jax.jit(lambda x, v: products(reference, x, v))
+    expected = cpu_reference(lambda x, v: products(reference, x, v))
     old = None
     for value in (point, point+.2*direction):
         want = expected(value, direction)
@@ -128,7 +128,7 @@ def test_bound_geometry_basis_mixed_products_match_first_gradient_fd(problem, fi
 
     # Differentiate only geometry here. Parameters remain fixed operands of
     # each exact first derivative; no unsupported dense mixed AD is requested.
-    exact_geometry = jax.jit(jax.grad(lambda r, x: loss(r, x, dense=True), argnums=0))
+    exact_geometry = cpu_reference(jax.grad(lambda r, x: loss(r, x, dense=True), argnums=0))
     references = []
     for step in (2e-4, 1e-4):
         plus = exact_geometry(centers, point+step*direction)
