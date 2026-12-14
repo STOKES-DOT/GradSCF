@@ -5,12 +5,10 @@ installation. Examples are ordinary Python scripts; numerical settings are
 written directly in the code. Individual files describe optional dependencies,
 units, convergence criteria and measured outputs where available.
 
-The [AD showcase plan](AD_SHOWCASE_PLAN.md) catalogs geometry derivatives,
+The [AD showcase inventory](AD_SHOWCASE_STATUS.md) catalogs geometry derivatives,
 IR/Raman spectra, excited-state properties and periodic response examples.
-It distinguishes planned extensions from measured results. Selected figures
+It records the verified scope and remaining checks for each entry. Selected figures
 and data live in [`reproducibility/ad_showcase`](../reproducibility/ad_showcase/).
-The [implementation inventory](AD_SHOWCASE_STATUS.md) records the verified
-scope and remaining checks for each entry; the plan alone is not a feature list.
 
 This directory contains the maintained runnable examples. Figures and numerical
 outputs are organized in `reproducibility/ad_showcase/`; copied execution

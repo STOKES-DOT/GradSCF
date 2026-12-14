@@ -1,7 +1,8 @@
 # Water RHF geometry gradient
 
 Measured on 2026-10-15 on `jy_gpu_1` (hostname `c20`). This is the RHF component
-of example G01 in the [complete plan](../../../examples/AD_SHOWCASE_PLAN.md).
+of example G01 in the
+[AD showcase inventory](../../../examples/AD_SHOWCASE_STATUS.md#geometry-and-nuclear-response).
 It does not validate DFT, correlated forces, Hessians or IR/Raman response.
 
 ![Native AD and independent gradient checks](gradient_checks.png)

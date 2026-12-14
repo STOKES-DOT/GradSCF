@@ -5,9 +5,13 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
+
 
 def test_explicit_overlay_selects_corrected_attempt(tmp_path, monkeypatch):
     path = Path(__file__).parents[1]/"benchmarks/probes/scf_solver/summarize.py"
+    if not path.is_file():
+        pytest.skip("Requires the local SCF campaign summary tool")
     spec = importlib.util.spec_from_file_location("scf_summary", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

@@ -123,7 +123,7 @@ not measured peak memory.
 ## Full-BSE and GW-provenance increment (2026-09-22)
 
 This increment adds the bounded stable full-BSE reference and first-order X/Y
-response described in [FULL_BSE_PLAN.md](FULL_BSE_PLAN.md). The backend remains
+response. The backend remains
 macOS arm64, CPU, JAX 0.8.1, float64. The full regression command in the first
 section now ran **129 tests: all passed**, no skips, 8 existing GW complex-cast
 warnings, 208.84 seconds. This preceded a final reduced-residual diagnostic

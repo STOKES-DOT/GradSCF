@@ -63,8 +63,8 @@ q0 head/wing corrections, periodic BSE AD and material absorption coefficients
 remain outside that example. Bulk dielectric spectra and sheet/line
 polarizabilities require their respective normalizations.
 
-See the [project plan](../../AD_SHOWCASE_PLAN.md#added-material-bands-periodic-gwbse-and-reduced-dimensional-cells)
-for the dependencies and acceptance boundaries. All numerical work stays on
+See the [periodic example inventory](../../AD_SHOWCASE_STATUS.md#periodic-and-orbital-free-extensions)
+for the scope of validation. All numerical work stays on
 `jy_gpu_1`; no local tests or material calculations are performed.
 
 The compact Si PBE/PBE0 comparison has passed one independent numerical
