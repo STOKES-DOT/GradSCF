@@ -39,22 +39,28 @@ def build_direct_jk_incremental(basis,density,*,density_last=None,j_last=None,k_
     return DirectJKResult(result.j+j_last,result.k+k_last)
 
 
-def _packed_df_layout(nao, naux, itemsize, with_k):
+_DF_TILE_BYTES = 64 << 20
+_RESIDENT_JK_TILE_BYTES = 256 << 20
+
+
+def _packed_df_layout(nao, naux, itemsize, with_k, *, host=False):
     """Charge the packed input tile, expanded factors and worst-case B @ D."""
     pairs = nao*(nao+1)//2
     row = itemsize*(pairs + (2*nao**2 if with_k else 0) + 1)
-    # Aim for 64 MiB of tile data, retaining at least one complete row.
+    # Larger resident exchange panels amortize gather/GEMM launches.
+    # Streaming stays small so the transfer buffer fits a tight device budget.
+    budget = _RESIDENT_JK_TILE_BYTES if with_k and not host else _DF_TILE_BYTES
     limit = (naux+1)//2 if with_k else naux
-    width = max(1, min(64, (64 << 20)//row, limit))
+    width = max(1, min(64, budget//row, limit))
     # Include output/accumulator matrices and gather or packed density indices.
     fixed = (4*nao**2*itemsize + 2*nao**2*8 if with_k
              else (nao**2 + 3*pairs)*itemsize + 2*(nao**2 + pairs)*8)
     return width, fixed + width*row
 
 
-def packed_df_workspace_bytes(nao, naux, *, itemsize=8, with_k=True):
+def packed_df_workspace_bytes(nao, naux, *, itemsize=8, with_k=True, host=False):
     """Single-spin forward workspace excluding resident factors and density."""
-    return _packed_df_layout(nao, naux, itemsize, with_k)[1]
+    return _packed_df_layout(nao, naux, itemsize, with_k, host=host)[1]
 
 
 def _sum_packed_df(factors, nao, initial, contract, *, with_k=True):
@@ -67,7 +73,15 @@ def _sum_packed_df(factors, nao, initial, contract, *, with_k=True):
     if q == 0:
         return initial
     item = max(x.dtype.itemsize for x in jax.tree.leaves(initial))
-    limit, _ = _packed_df_layout(nao, q, item, with_k)
+    limit, _ = _packed_df_layout(nao, q, item, with_k, host=isinstance(factors, HostRIFactors))
+    if not with_k:
+        return _sum_df_tiles(factors, limit, initial, contract)
+    return _sum_df_tiles(factors, limit, initial, lambda tile: contract(unpack_factors(tile, nao)))
+
+
+def _sum_df_tiles(factors, limit, initial, contract):
+    """Reduce contiguous auxiliary tiles, padding only the overlapping tail."""
+    q = factors.shape[0]
     # Balance transfers. A nearly empty tail would fetch almost a second
     # copy of the preceding panel when streaming from a host table.
     blocks = (q+limit-1)//limit
@@ -80,9 +94,8 @@ def _sum_packed_df(factors, nao, initial, contract, *, with_k=True):
         block = (factors.read(start, width) if isinstance(factors, HostRIFactors)
                  else jax.lax.dynamic_slice_in_dim(factors, start, width))
         if q % width:
-            block = jnp.where((jnp.arange(width)+start >= i*width)[:, None], block, 0.)
-        if with_k:
-            block = unpack_factors(block, nao)
+            mask = jnp.arange(width)+start >= i*width
+            block = jnp.where(mask.reshape((width,) + (1,)*(block.ndim-1)), block, 0.)
         return jax.tree.map(jnp.add, total, contract(block))
 
     return jax.lax.fori_loop(0, blocks, jax.checkpoint(accumulate, prevent_cse=False), initial)
@@ -93,18 +106,55 @@ def _df_coulomb(block, density):
     return jnp.einsum("Q,Qpq->pq", charge, block, precision=Precision.HIGHEST)
 
 
-def _df_jk(factors, density, exchange, *, symmetrize, k_dtype):
+def _density_exchange(factors, density, *, panel=False):
+    """Bound the density branch even when a runtime orbital hint is correct."""
     def contract(block):
-        return _df_coulomb(block, density), exchange(block)
+        projected = jnp.matmul(block, density, precision=Precision.HIGHEST)
+        return jnp.einsum("Qps,Qqs->pq", projected, block, precision=Precision.HIGHEST)
 
+    dtype = jnp.result_type(factors, density)
+    n = density.shape[0]
+    limit = max(1, _DF_TILE_BYTES//max(1, dtype.itemsize*n*n))
+    if panel or factors.shape[0] <= limit:
+        return contract(factors)
+
+    def tiled(b):
+        return _sum_df_tiles(b, limit, jnp.zeros_like(density, dtype=dtype), contract)
+
+    return jax.lax.platform_dependent(factors, cuda=tiled, default=contract)
+
+
+def _density_pairs(density):
+    """Lower-triangle weights, preserving nonsymmetric transition densities."""
+    i, j = np.tril_indices(density.shape[0])
+    return density[i, j] + jnp.where(i != j, density[j, i], 0.)
+
+
+def _packed_coulomb(block, pairs):
+    charge = jnp.dot(block, pairs, precision=Precision.HIGHEST)
+    return jnp.dot(charge, block, precision=Precision.HIGHEST)
+
+
+def _df_jk(factors, density, exchange, *, symmetrize, k_dtype):
     if factors.ndim == 2:
-        if density.ndim != 2 or density.shape[0] != density.shape[1]:
-            raise ValueError("Packed DF requires a square AO density matrix")
-        initial = (jnp.zeros_like(density, dtype=jnp.result_type(factors.dtype, density)),
+        from .density_fitting import unpack_factors
+        n = density.shape[0] if density.ndim else 0
+        if density.shape != (n, n) or factors.shape[1] != n*(n+1)//2:
+            raise ValueError("Packed DF factors must match the square AO density matrix")
+        pairs = _density_pairs(density)
+        initial = (jnp.zeros_like(pairs, dtype=jnp.result_type(factors.dtype, density)),
                    jnp.zeros_like(density, dtype=k_dtype))
-        j_mat, k_mat = _sum_packed_df(factors, density.shape[0], initial, contract)
+        width, _ = _packed_df_layout(n, factors.shape[0], max(x.dtype.itemsize for x in initial),
+                                     True, host=isinstance(factors, HostRIFactors))
+
+        def contract(block):
+            # One panel read for both operators. Only K needs full AO rows.
+            return _packed_coulomb(block, pairs), exchange(unpack_factors(block, n))
+
+        packed_j, k_mat = _sum_df_tiles(factors, width, initial, contract)
+        j_mat = unpack_factors(packed_j[None], n)[0]
     else:
-        j_mat, k_mat = contract(factors)
+        j_mat, k_mat = _df_coulomb(factors, density), exchange(factors)
     if symmetrize:
         return .5*(j_mat + j_mat.T), .5*(k_mat + k_mat.T)
     return j_mat, k_mat
@@ -125,10 +175,7 @@ def build_jk_from_df(
         zeros = jnp.zeros_like(density)
         return zeros, zeros
 
-    def exchange(block):
-        projected = jnp.matmul(block, density, precision=Precision.HIGHEST)
-        return jnp.einsum("Qps,Qqs->pq", projected, block, precision=Precision.HIGHEST)
-
+    exchange = partial(_density_exchange, density=density, panel=factors.ndim == 2)
     return _df_jk(factors, density, exchange, symmetrize=symmetrize,
                   k_dtype=jnp.result_type(factors.dtype, density))
 
@@ -177,13 +224,7 @@ def build_j_from_df(df_factors: Array, density: Array) -> Array:
         nao = density.shape[0]
         if density.shape != (nao, nao):
             raise ValueError("Packed DF factors must match the AO density matrix")
-        i, j = np.tril_indices(nao)
-        density_pairs = density[i, j] + jnp.where(i != j, density[j, i], 0.)
-
-        def contract(block):
-            charge = jnp.dot(block, density_pairs, precision=Precision.HIGHEST)
-            return jnp.dot(charge, block, precision=Precision.HIGHEST)
-
+        contract = partial(_packed_coulomb, pairs=_density_pairs(density))
         initial = jnp.zeros(factors.shape[1], dtype=jnp.result_type(factors.dtype, density))
         packed_j = _sum_packed_df(factors, nao, initial, contract, with_k=False)
         return unpack_factors(packed_j[None], nao)[0]

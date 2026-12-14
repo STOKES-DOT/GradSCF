@@ -44,6 +44,59 @@ def _shell_widths(top):
                  for l, nc in zip(top.angular_momenta, top.contraction_counts))
 
 
+_RI_PANEL_BYTES = 64 << 20
+
+
+def _whitening_width(naux, columns, itemsize):
+    """Balance the RHS columns to avoid an almost empty final solve."""
+    limit = max(1, _RI_PANEL_BYTES // (naux * itemsize))
+    panels = max(1, (columns + limit - 1) // limit)
+    return (columns + panels - 1) // panels
+
+
+def ri_whitening_workspace_bytes(naux, columns, *, itemsize=8):
+    """Estimate live CUDA whitening arrays, including input and result.
+
+    Reserve four metric arrays and allow four panel-sized buffers for
+    the triangular solve, its layout conversions and compiler tuning.
+    A single-panel solve already includes its input and output.
+    """
+    width = _whitening_width(naux, columns, itemsize)
+    full = 2 * columns if width < columns else 0
+    return itemsize * naux * (4*naux + full + 4*width)
+
+
+def _whiten_panels(lower, rhs, *, width):
+    @partial(jax.checkpoint, prevent_cse=False)
+    def step(i, out):
+        # Clamp the last panel on both read and write. Overlapping columns
+        # are overwritten, so the transpose also counts them exactly once.
+        start = jnp.minimum(i*width, rhs.shape[1]-width)
+        block = jax.lax.dynamic_slice_in_dim(rhs, start, width, axis=1)
+        # X.T @ L.T = B.T keeps the RHS in its native row-major layout.
+        # A left solve can hoist a copy of the full table outside this loop.
+        solved = jax.lax.linalg.triangular_solve(
+            lower, block.T, left_side=False, lower=True, transpose_a=True).T
+        return jax.lax.dynamic_update_slice_in_dim(out, solved, start, axis=1)
+
+    panels = (rhs.shape[1] + width - 1) // width
+    return jax.lax.fori_loop(0, panels, step, jnp.zeros_like(rhs))
+
+
+@jax.jit
+def _whiten_solve(lower, rhs):
+    from jax.scipy.linalg import solve_triangular
+
+    dtype = jnp.result_type(lower, rhs)
+    lower, rhs = lower.astype(dtype), rhs.astype(dtype)
+    width = _whitening_width(*rhs.shape, rhs.dtype.itemsize)
+    if width == rhs.shape[1]:
+        return solve_triangular(lower, rhs, lower=True)
+    return jax.lax.platform_dependent(
+        lower, rhs, cuda=partial(_whiten_panels, width=width),
+        default=partial(solve_triangular, lower=True))
+
+
 @dataclass(frozen=True)
 class AuxiliaryMetricFactor:
     """Host-only whitening cache bound to its auxiliary basis and geometry."""
@@ -83,13 +136,11 @@ class AuxiliaryMetricFactor:
 
     def whiten_differentiable(self, three):
         """Whiten orbital-parameter-dependent 3c data with a fixed metric."""
-        from jax.scipy.linalg import solve_triangular
-
         three = jnp.asarray(three)
         if three.ndim != 2 or three.shape[0] != self.matrix.shape[1]:
             raise ValueError("Three-center shape differs from the auxiliary metric.")
         matrix = jax.device_put(self.matrix, getattr(three, "device", None))
-        factors = (solve_triangular(matrix, three, lower=True)
+        factors = (_whiten_solve(matrix, three)
                    if self.method == "cholesky" else matrix @ three)
         finite = jnp.all(jnp.isfinite(three)) & jnp.all(jnp.isfinite(factors))
         if isinstance(finite, jax.core.Tracer):
@@ -271,14 +322,12 @@ class AuxiliaryPlan:
 
     @staticmethod
     def _whiten_geometry(metric, three, lindep):
-        from jax.scipy.linalg import solve_triangular
-
         lower = jnp.linalg.cholesky(metric)
         valid = jnp.all(jnp.isfinite(lower)) & jnp.all(jnp.diag(lower)**2 > lindep)
         if not isinstance(valid, jax.core.Tracer) and not bool(valid):
             raise ValueError("RI geometry AD requires a full-rank auxiliary Coulomb metric.")
         flat = three.reshape(three.shape[0], -1)
-        return solve_triangular(jnp.where(valid, lower, jnp.nan), flat, lower=True).reshape(three.shape)
+        return _whiten_solve(jnp.where(valid, lower, jnp.nan), flat).reshape(three.shape)
 
     def three_center_blocks(self, parameters, auxiliary_parameters, *, max_rows, left=None):
         """Yield unwhitened packed AO-pair blocks in auxiliary shell order.

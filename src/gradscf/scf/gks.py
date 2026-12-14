@@ -87,7 +87,7 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
     retaining native direct K. RSH K includes its complete SR/LR coefficients.
     No individual spin block is symmetrized or replaced by a collinear density.
     """
-    from gradscf.integrals.molecular.jk import build_jk_from_packed, exchange_matrix
+    from gradscf.integrals.molecular.jk import _density_exchange, build_jk_from_packed, exchange_matrix
     from gradscf.integrals.backends.native.jk import _selected_jk
 
     density = jnp.asarray(density)
@@ -141,8 +141,7 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
         def exchange_block(block):
             if factors.ndim == 2:
                 return build_jk_from_df(factors, block, symmetrize=False)[1]
-            projected = jnp.matmul(factors, block, precision=Precision.HIGHEST)
-            return jnp.einsum("Qps,Qqs->pq", projected, factors, precision=Precision.HIGHEST)
+            return _density_exchange(factors, block)
         exchange = jax.lax.map(jax.checkpoint(exchange_block), blocks.reshape(4, n, n)).reshape(2, 2, n, n)
     elif source.ndim in (1, 2):
         _, exchange = build_jk_from_packed(source, blocks, with_j=False)

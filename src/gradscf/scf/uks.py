@@ -10,7 +10,7 @@ from jaxtyping import Array
 
 from .._memory import DEFAULT_MAX_MEMORY_MB, validate_memory_mb
 from ..integrals.molecular.host_ri import HostRIFactors, as_df_factors
-from ..integrals.molecular.jk import _sum_packed_df, build_j_from_df
+from ..integrals.molecular.jk import _density_exchange, _sum_packed_df, build_j_from_df
 from ..tools.features import (
     MoleculeLikeState,
     _spin_density_and_gradient,
@@ -273,8 +273,7 @@ def _spin_jk_matrices(
 
         def _k_from_density_or_orbitals(factors, density, coeff, occ, nocc):
             def from_density(_):
-                projected = jnp.matmul(factors, density, precision=Precision.HIGHEST)
-                return jnp.einsum("Qps,Qqs->pq", projected, factors, precision=Precision.HIGHEST)
+                return _density_exchange(factors, density)
 
             if coeff is None or occ is None:
                 k_mat = from_density(None)
