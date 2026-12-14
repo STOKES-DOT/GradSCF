@@ -48,7 +48,7 @@ struct Quartet {
 };
 
 template<int MaxL, class Scalar, class Result, bool Cached, class Consumer>
-__global__ void quartet_kernel(::libintx::cuda::Boys boys, QuartetPlan w,
+__global__ void quartet_kernel(BoysSeed boys, QuartetPlan w,
                                int pairs, int64_t tiles, Consumer consumer) {
   // One tile spans consecutive lower-triangle ket pairs for a fixed bra.
   // Grid strides handle large counts without narrowing a quartet index.
@@ -94,7 +94,7 @@ void launch_quartets(cudaStream_t stream, QuartetPlan w, int pairs, size_t bytes
   constexpr int threads=64;
   const int64_t tiles=int64_t(pairs)*((int64_t(pairs)+threads-1)/threads);
   const int blocks=int(std::min<int64_t>(tiles,262144));
-  const auto& boys=::libintx::cuda::boys();
+  const auto& boys=boys_seed();
   if (bytes) {
     using Product=Expansion<MaxL,Scalar,std::is_same_v<Result,Gradient>>;
     w.capacity=int(bytes/sizeof(Product));

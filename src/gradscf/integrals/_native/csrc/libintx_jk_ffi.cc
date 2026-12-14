@@ -7,6 +7,8 @@
 #include "libintx_jk.h"
 #include "xla/ffi/api/ffi.h"
 
+extern "C" __attribute__((visibility("default"))) int GradSCFCudaPluginABI() { return 1; }
+
 namespace ffi = xla::ffi;
 
 namespace {

@@ -1,7 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(gradscf_native LANGUAGES C CXX)
 option(GRADSCF_LIBCINT_DIAGNOSTICS "Enable private libcint call counters" OFF)
-option(GRADSCF_CUDA "Build the CUDA molecular grid evaluators" OFF)
+option(GRADSCF_CUDA "Build CUDA grid, J/K, slab and RI kernels" OFF)
+option(GRADSCF_CUDA_PLUGIN "Build only the separately installed CUDA extension" OFF)
+if(GRADSCF_CUDA_PLUGIN)
+  set(GRADSCF_CUDA ON)
+endif()
 
 set(GRADSCF_LIBINTX_SOURCE "" CACHE PATH "LibintX source tree for optional CUDA direct J/K and derivatives")
 if(GRADSCF_LIBINTX_SOURCE AND NOT GRADSCF_CUDA)
@@ -10,9 +14,13 @@ endif()
 
 if(GRADSCF_CUDA)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    message(FATAL_ERROR "The CUDA molecular grid evaluators require Linux")
+    message(FATAL_ERROR "GradSCF CUDA kernels require Linux")
   endif()
   enable_language(CUDA)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.1)
+    message(FATAL_ERROR "GradSCF CUDA kernels require CUDA Toolkit 12.1 or newer")
+  endif()
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   set(CMAKE_CUDA_STANDARD 17)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   set(CMAKE_CUDA_VISIBILITY_PRESET hidden)
@@ -28,34 +36,75 @@ set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
-# The vendor tree is read-only source; generated headers stay in the build tree.
-set(cint_VERSION 6.1.3)
-set(cint_SOVERSION 6)
-set(HAVE_EXPL 1)
-set(HAVE_SQRTL 1)
-set(HAVE_FABSL 1)
-configure_file(vendor/libcint/include/cint.h.in generated/cint.h)
-configure_file(vendor/libcint/src/cint_config.h.in generated/cint_config.h)
-configure_file(include/config.h generated/config.h COPYONLY)
+add_library(gradscf_integrals SHARED)
+target_include_directories(gradscf_integrals PRIVATE "${JAX_INCLUDE_DIR}")
+find_package(Threads REQUIRED)
+target_link_libraries(gradscf_integrals PRIVATE Threads::Threads)
 
-set(CINT_SOURCES
-  cart2sph cint1e cint2e cint2c2e cint3c2e cint_bas fblas g1e g2e misc optimizer fmt
-  rys_wheeler eigh rys_roots find_roots g1e_grids g3c1e g2c2e g3c2e)
-list(TRANSFORM CINT_SOURCES PREPEND "vendor/libcint/src/")
-list(TRANSFORM CINT_SOURCES APPEND ".c")
-add_library(gradscf_integrals SHARED
-  ${CINT_SOURCES} vendor/libcint/src/autocode/intor1.c
-  vendor/libcint/src/autocode/int3c2e.c
-  vendor/libcint/src/autocode/grad1.c vendor/libcint/src/autocode/grad2.c
-  vendor/libcint/src/autocode/hess.c
-  vendor/libcint/extensions/eri/fill_int2e.c csrc/ffi.cc csrc/geometry.cc csrc/geometry_hessian.cc csrc/geometry_higher.cc csrc/coefficients.cc csrc/exponents.cc csrc/compact.cc
-  csrc/packed_eri.cc csrc/density_fitting.cc csrc/ri_geometry.cc csrc/direct_jk.cc csrc/direct_jk_geometry.cc csrc/packed_jk.cc csrc/eri_basis.cc csrc/diagnostics.cc csrc/ao_grid.cc csrc/becke_grid.cc
-  vendor/libcint/extensions/ecp/gto/nr_ecp.c vendor/libcint/extensions/ecp/np_helper/np_helper.c csrc/ecp.cc)
-target_include_directories(gradscf_integrals PRIVATE
-  "${JAX_INCLUDE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/generated"
-  vendor/libcint/src vendor/libcint/include vendor/libcint/extensions/ecp)
+# Keep CPU sources, BLAS and the CUDA toolchain independent for binary installs.
+if(GRADSCF_CUDA_PLUGIN)
+  set_target_properties(gradscf_integrals PROPERTIES OUTPUT_NAME gradscf_cuda)
+else()
+  # The vendor tree is read-only source; generated headers stay in the build tree.
+  set(cint_VERSION 6.1.3)
+  set(cint_SOVERSION 6)
+  set(HAVE_EXPL 1)
+  set(HAVE_SQRTL 1)
+  set(HAVE_FABSL 1)
+  configure_file(vendor/libcint/include/cint.h.in generated/cint.h)
+  configure_file(vendor/libcint/src/cint_config.h.in generated/cint_config.h)
+  configure_file(include/config.h generated/config.h COPYONLY)
+
+  set(CINT_SOURCES
+    cart2sph cint1e cint2e cint2c2e cint3c2e cint_bas fblas g1e g2e misc optimizer fmt
+    rys_wheeler eigh rys_roots find_roots g1e_grids g3c1e g2c2e g3c2e)
+  list(TRANSFORM CINT_SOURCES PREPEND "vendor/libcint/src/")
+  list(TRANSFORM CINT_SOURCES APPEND ".c")
+  target_sources(gradscf_integrals PRIVATE
+    ${CINT_SOURCES} vendor/libcint/src/autocode/intor1.c
+    vendor/libcint/src/autocode/int3c2e.c
+    vendor/libcint/src/autocode/grad1.c vendor/libcint/src/autocode/grad2.c
+    vendor/libcint/src/autocode/hess.c
+    vendor/libcint/extensions/eri/fill_int2e.c csrc/ffi.cc csrc/geometry.cc csrc/geometry_hessian.cc csrc/geometry_higher.cc csrc/coefficients.cc csrc/exponents.cc csrc/compact.cc
+    csrc/packed_eri.cc csrc/density_fitting.cc csrc/ri_geometry.cc csrc/direct_jk.cc csrc/direct_jk_geometry.cc csrc/packed_jk.cc csrc/eri_basis.cc csrc/diagnostics.cc csrc/ao_grid.cc csrc/becke_grid.cc
+    vendor/libcint/extensions/ecp/gto/nr_ecp.c vendor/libcint/extensions/ecp/np_helper/np_helper.c csrc/ecp.cc)
+  target_include_directories(gradscf_integrals PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    vendor/libcint/src vendor/libcint/include vendor/libcint/extensions/ecp)
+
+  if(GRADSCF_LIBCINT_DIAGNOSTICS)
+    target_compile_definitions(gradscf_integrals PRIVATE GRADSCF_LIBCINT_DIAGNOSTICS=1)
+  endif()
+  if(APPLE)
+    set_property(TARGET gradscf_integrals APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/exports.macos")
+    find_library(ACCELERATE_FRAMEWORK Accelerate REQUIRED)
+    target_link_libraries(gradscf_integrals PRIVATE m ${ACCELERATE_FRAMEWORK})
+  else()
+    if(GRADSCF_BLAS_LIBRARY)
+      if(NOT EXISTS "${GRADSCF_BLAS_LIBRARY}")
+        message(FATAL_ERROR "GRADSCF_BLAS_LIBRARY does not exist")
+      endif()
+      set(BLAS_LIBRARIES "${GRADSCF_BLAS_LIBRARY}")
+    else()
+      find_package(BLAS REQUIRED)
+    endif()
+    target_link_libraries(gradscf_integrals PRIVATE m ${BLAS_LIBRARIES})
+  endif()
+  target_compile_options(gradscf_integrals PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:-Wno-deprecated-non-prototype>)
+endif()
+
 if(GRADSCF_CUDA)
-  target_sources(gradscf_integrals PRIVATE csrc/ao_grid_cuda.cu csrc/becke_grid_cuda.cu)
+  find_package(CUDAToolkit REQUIRED)
+  target_sources(gradscf_integrals PRIVATE
+    csrc/ao_grid_cuda.cu csrc/becke_grid_cuda.cu
+    csrc/libintx_jk.cu csrc/libintx_slab.cu csrc/libintx_ri.cu csrc/libintx_jk_ffi.cc)
+  target_include_directories(gradscf_integrals PRIVATE "${CUDAToolkit_INCLUDE_DIRS}")
+  target_compile_options(gradscf_integrals PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+  # Static cudart keeps the wheel independent of the build host toolkit path.
+  target_link_libraries(gradscf_integrals PRIVATE CUDA::cudart_static)
+  set_target_properties(gradscf_integrals PROPERTIES SKIP_BUILD_RPATH ON)
 endif()
 if(GRADSCF_LIBINTX_SOURCE)
   # Use the upstream Boys tables without building unrelated engines or tests.
@@ -79,44 +128,16 @@ if(GRADSCF_LIBINTX_SOURCE)
   check_libintx_file(cuda/forward.h c50eed12987298bcd8b907d323458b138e6b355a4c6d5d81a18853384deab030)
   check_libintx_file(interpolate/chebyshev.h b7f3a5fd0f65937eb78dc6c642e94022d840672db452a56cca94045dbb3fb3b0)
 
-  find_package(CUDAToolkit REQUIRED)
-  add_library(gradscf_libintx_jk OBJECT
+  target_sources(gradscf_integrals PRIVATE
     "${GRADSCF_LIBINTX_SOURCE}/src/libintx/boys/boys.cc"
-    "${GRADSCF_LIBINTX_SOURCE}/src/libintx/cuda/boys.cc"
-    csrc/libintx_jk.cu csrc/libintx_slab.cu csrc/libintx_ri.cu csrc/libintx_jk_ffi.cc)
-  set_target_properties(gradscf_libintx_jk PROPERTIES CUDA_STANDARD 20)
-  target_include_directories(gradscf_libintx_jk PRIVATE
-    "${JAX_INCLUDE_DIR}" "${GRADSCF_LIBINTX_SOURCE}/src"
+    "${GRADSCF_LIBINTX_SOURCE}/src/libintx/cuda/boys.cc")
+  target_compile_definitions(gradscf_integrals PRIVATE GRADSCF_USE_LIBINTX_BOYS=1)
+  set_target_properties(gradscf_integrals PROPERTIES CUDA_STANDARD 20)
+  target_include_directories(gradscf_integrals PRIVATE
+    "${GRADSCF_LIBINTX_SOURCE}/src"
     "${GRADSCF_LIBINTX_SOURCE}/include" "${GRADSCF_LIBINTX_SOURCE}/include/eigen3")
-  target_compile_options(gradscf_libintx_jk PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  target_link_libraries(gradscf_libintx_jk PRIVATE CUDA::cudart)
-  target_link_libraries(gradscf_integrals PRIVATE gradscf_libintx_jk CUDA::cudart)
 endif()
 
-if(GRADSCF_LIBCINT_DIAGNOSTICS)
-  target_compile_definitions(gradscf_integrals PRIVATE GRADSCF_LIBCINT_DIAGNOSTICS=1)
-endif()
-find_package(Threads REQUIRED)
-target_link_libraries(gradscf_integrals PRIVATE Threads::Threads)
-
-if(APPLE)
-  set_property(TARGET gradscf_integrals APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/exports.macos")
-  find_library(ACCELERATE_FRAMEWORK Accelerate REQUIRED)
-  target_link_libraries(gradscf_integrals PRIVATE m ${ACCELERATE_FRAMEWORK})
-else()
-  if(GRADSCF_BLAS_LIBRARY)
-    if(NOT EXISTS "${GRADSCF_BLAS_LIBRARY}")
-      message(FATAL_ERROR "GRADSCF_BLAS_LIBRARY does not exist")
-    endif()
-    set(BLAS_LIBRARIES "${GRADSCF_BLAS_LIBRARY}")
-  else()
-    find_package(BLAS REQUIRED)
-  endif()
-  target_link_libraries(gradscf_integrals PRIVATE m ${BLAS_LIBRARIES})
-endif()
-target_compile_options(gradscf_integrals PRIVATE
-  $<$<COMPILE_LANGUAGE:C>:-Wno-deprecated-non-prototype>)
 # Link-local vendor symbols cannot interpose with a separately imported PySCF.
 if(APPLE)
   target_link_options(gradscf_integrals PRIVATE

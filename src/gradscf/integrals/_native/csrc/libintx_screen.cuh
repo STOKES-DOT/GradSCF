@@ -9,7 +9,7 @@ namespace {
 // (pq|pq) as a sparse quadratic form in T[:,p] x T[:,q]. Bra/ket symmetry
 // halves the off-diagonal work. A Cartesian pair needs just one integral.
 template<int MaxL>
-__device__ double self_integral(const ::libintx::cuda::Boys& boys,
+__device__ double self_integral(const BoysSeed& boys,
                                const int32_t* ao, const double* env,
                                const int32_t* indices, const double* coefficients,
                                int nao, int nenv, int width, int p, int q) {
@@ -58,7 +58,7 @@ __device__ double block_l1(const double* reference, int n, const int32_t* offset
 
 // One warp owns a full pair of contracted shells, including all contractions.
 template<int MaxL>
-__global__ void shell_bounds(::libintx::cuda::Boys boys, const int32_t* ao, const double* env,
+__global__ void shell_bounds(BoysSeed boys, const int32_t* ao, const double* env,
                              const int32_t* offsets, const int32_t* indices,
                              const double* coefficients, const double* reference,
                              int nao, int nenv, int nshell, int nphys, int width,
@@ -99,7 +99,7 @@ void launch_screen(cudaStream_t stream, const int32_t* ao, const double* env,
                    const double* reference, int nao, int nenv, int nshell, int nphys,
                    int width, int nref, int max_l, double* bounds) {
   const unsigned pairs=unsigned(size_t(nshell)*(nshell+1)/2);
-  const auto& boys=::libintx::cuda::boys();
+  const auto& boys=boys_seed();
   if (max_l<=2)
     shell_bounds<2><<<pairs,32,0,stream>>>(boys,ao,env,offsets,indices,coefficients,reference,
                                           nao,nenv,nshell,nphys,width,nref,bounds);
