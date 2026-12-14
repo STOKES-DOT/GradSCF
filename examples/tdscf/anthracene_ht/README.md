@@ -55,7 +55,9 @@ It reuses the validated ground Hessian and aligns state phases to the archived
 vertical anchor. The 39 archived FD points are validation data only; they do
 not supply derivatives for the AD spectrum.
 
-Run inside the authorized allocation, from the repository root:
+The ground-state checkpoints and FD validation data are local outputs.
+Generate or restore them before running the following commands from the
+repository root inside the authorized allocation.
 
 ```sh
 export GRADSCF_ANTHRACENE_INPUT="$PWD/examples/tdscf/anthracene_ht/input_ad_eight_states.json"
@@ -69,7 +71,7 @@ The eight-state AD run completed on **2026-11-12** (job122200). All32
 pullbacks,66-mode projection,four independent signed FD directions and
 translation checks passed. Both `mode_response_status.json` and
 `spectrum_status.json` report `complete=true`. Four generated plots were
-visually reviewed. See the [accepted results](../../../reports/anthracene_ad_ht/20261112-9b087fad/FINAL_RESULTS.md).
+visually reviewed.
 The model and device boundaries below remain unchanged.
 
 ## Model and units
@@ -96,10 +98,10 @@ checkpoints; incompatible source or parameters require a fresh run directory.
 
 ## Outputs and evidence
 
-Ground data and the canceled one-band run remain under
-`reports/anthracene_ht/20261110-b3lyp-def2svp/raw/`. The old eight-state FD validation archives remain under
-`reports/anthracene_ht/20261110-b3lyp-def2svp/eight_states/`. Accepted AD outputs
-are under `reports/anthracene_ht/20261110-b3lyp-def2svp/ad_eight_states/`. The raw directory
+The local run directories under `reports/anthracene_ht/20261110-b3lyp-def2svp/`
+are excluded from Git. The original run used `raw/` for ground data and the
+canceled one-band run, `eight_states/` for eight-state FD validation and
+`ad_eight_states/` for the accepted AD outputs. The raw directory
 contains native/source provenance, geometries, Hessian columns, signed mode
 points, numerical gates and per-stage progress. A running or completed
 preliminary SCF is not a completed vibronic spectrum. The final state is only

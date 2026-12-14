@@ -1,7 +1,8 @@
 # Water PBE geometry gradient
 
 This is the PBE component of G01 in the
-[complete plan](../../../examples/AD_SHOWCASE_PLAN.md). The RHF component is
+[AD showcase inventory](../../../examples/AD_SHOWCASE_STATUS.md#geometry-and-nuclear-response).
+The RHF component is
 retained separately in [G01_water_rhf_gradient](../G01_water_rhf_gradient/).
 
 Measured on 2026-10-15 on `jy_gpu_1` (hostname `c20`), CPU float64.

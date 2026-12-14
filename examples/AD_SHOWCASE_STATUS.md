@@ -1,10 +1,9 @@
 # Automatic differentiation showcase: implementation inventory
 
 Project started: **2026-10-15**. Baseline revision: **`8f8c93d`**.
-This living inventory covers all 49 entries in the
-[implementation plan](AD_SHOWCASE_PLAN.md). Recorded numerical checks are
-linked explicitly as implementation proceeds. Existing test files identify
-validation targets; their presence alone is not a fresh passing result.
+This inventory covers all 49 showcase entries and links to recorded
+numerical checks. Existing test files identify validation targets.
+Their presence alone does not establish a fresh passing result.
 
 **Remote work resumed with user authorization on 2026-10-16.** The server and
 saved checkpoints have been inspected after the restart. The historical
@@ -136,9 +135,8 @@ forward solver do not establish a complete nuclear-coordinate response.
 
 ## GW/BSE method-specific execution status
 
-The [dedicated molecular track](AD_SHOWCASE_PLAN.md#gw-and-bse-molecular-track)
-is required work within the existing catalog. The phase rows below are not
-additional catalog entries. In particular, X01/X02/X05/X07 may have validated
+The molecular GW/BSE phases below are required parts of existing catalog
+entries. In particular, X01/X02/X05/X07 may have validated
 CIS/TDDFT components while their GW/BSE extensions remain pending.
 
 | Track phase | Existing catalog coverage | Current GW/BSE evidence | Next required gate |

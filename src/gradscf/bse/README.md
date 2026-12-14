@@ -8,10 +8,9 @@ are supported. First-order response of isolated roots includes QP energies,
 screening energies, factors, amplitudes and supplied dipoles. The numerical
 eigenproblem and screening linear solves belong to `gradscf.solvers`.
 
-This implements P0/P1 and real full-BSE forward/amplitude response from
-[the development plan](../gw/BSE_PLAN.md). The dense reference is described in
-[FULL_BSE_PLAN.md](FULL_BSE_PLAN.md); the matrix-free metric-response extension
-is described in [MATRIX_FREE_BSE.md](MATRIX_FREE_BSE.md).
+See [the validation record](VALIDATION.md) for the P0/P1 checks and the
+dense real full-BSE forward and amplitude response. The matrix-free
+metric-response extension is described in [MATRIX_FREE_BSE.md](MATRIX_FREE_BSE.md).
 Spin-flip, complex/periodic static references, general dynamical BSE kernels
 and degenerate-cluster properties are not exposed by the static solver.
 [Exciton–vibration response](ep_coupling/README.md) is a separate fixed-bath

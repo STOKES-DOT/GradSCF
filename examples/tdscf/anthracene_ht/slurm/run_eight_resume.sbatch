@@ -20,6 +20,6 @@ scontrol show job "$SLURM_JOB_ID" > "results/eight-resume-allocation-$SLURM_JOB_
 # Only completed, signed point files are reused; the source/geometry/native
 # identity checks in the unchanged driver remain authoritative.
 test ! -e "$GRADSCF_ANTHRACENE_OUTPUT/mode_response_failure.json"
-srun -n1 -c64 --cpu-bind=cores "$PY" -m benchmarks.probes.response_grid3.guard --seconds 82800 --rss-bytes 236223201280 results/eight-mode-resume.process.json -- "$PY" examples/tdscf/anthracene_ht/03_mode_response.py > results/eight-mode-resume.log 2>&1
+srun -n1 -c64 --cpu-bind=cores "$PY" examples/tdscf/anthracene_ht/slurm/guard.py --seconds 82800 --rss-bytes 236223201280 results/eight-mode-resume.process.json -- "$PY" examples/tdscf/anthracene_ht/03_mode_response.py > results/eight-mode-resume.log 2>&1
 export JAX_PLATFORMS=cpu
-srun -n1 -c8 --cpu-bind=cores "$PY" -m benchmarks.probes.response_grid3.guard --seconds 300 --rss-bytes 21474836480 results/eight-spectrum-resume.process.json -- "$PY" examples/tdscf/anthracene_ht/04_spectrum.py > results/eight-spectrum-resume.log 2>&1
+srun -n1 -c8 --cpu-bind=cores "$PY" examples/tdscf/anthracene_ht/slurm/guard.py --seconds 300 --rss-bytes 21474836480 results/eight-spectrum-resume.process.json -- "$PY" examples/tdscf/anthracene_ht/04_spectrum.py > results/eight-spectrum-resume.log 2>&1

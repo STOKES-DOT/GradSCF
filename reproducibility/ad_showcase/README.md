@@ -1,7 +1,7 @@
 # AD showcase: numerical results and visualizations
 
-The complete scope and verification contract are in
-[the example plan](../../examples/AD_SHOWCASE_PLAN.md).
+The [AD showcase inventory](../../examples/AD_SHOWCASE_STATUS.md) records
+the scope and verification status of each example.
 
 Each result directory will contain small numerical JSON/CSV files, PNG/PDF
 figures, and a README stating the calculation settings, commands, provenance,

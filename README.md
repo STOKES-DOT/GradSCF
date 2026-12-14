@@ -207,7 +207,7 @@ are separate concerns. Performance and memory depend on the method,
 representation, grid, solver and device; no universal acceleration is claimed.
 
 See the [shared solver guide](src/gradscf/solvers/README.md) and
-[response execution measurements](reports/tddft_execution_fix/20261027-d67ce6c/report.md)
+[molecular response guide](src/gradscf/tddft/DIRECT_RESPONSE.md)
 for implementation scope and measured workloads.
 
 ## Tutorials and documentation
