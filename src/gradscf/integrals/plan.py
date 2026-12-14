@@ -108,8 +108,10 @@ class IntegralPlan:
 
         Density, first basis-parameter and first/second coordinate responses
         are supported. Positive-cutoff AD follows the selected quartet mask
-        away from threshold changes. Mixed basis/coordinate products are
-        supported; pure/cross basis Hessians and third derivatives are not.
+        away from threshold changes. Mixed basis/coordinate products require
+        CPU kernels. Pure/cross basis Hessians and third derivatives are
+        unsupported. CUDA primitive basis response needs a plugin exporting
+        GradSCFLibintXJKBasisCUDA.
         A static positive omega selects erf(omega*r12)/r12 in inverse Bohr;
         omega=0 retains ordinary Coulomb, including its exact density response.
         Set integral_device="cpu" to keep shell contractions on the host in
@@ -152,6 +154,12 @@ class IntegralPlan:
         corresponding native route at execution ("auto"). Use static
         zeta in Bohr**-2, None or +inf for a point, zero for a zero matrix.
 
+        For scalar ECP, "auto" retains the CPU libcint value contract.
+        Explicit "gpu" enables a differentiable s–g CUDA evaluation with
+        static potentials. Local radial powers 2, 4 and 6 and all semilocal
+        Gaussian projector terms are supported. A failed nested radial
+        quadrature check produces nonfinite values.
+
         Reference one-electron calls skip ERI layouts. Reference eager ERI
         calls still rebuild their layouts when binding the current parameters.
         For native ERIs, fixed ``omega > 0`` selects ``erf(omega*r12)/r12``;
@@ -166,8 +174,8 @@ class IntegralPlan:
         quartets. On CUDA, bounded windows/products use the CPU shell engine.
         """
         omega = _validate_omega(omega)
-        if operator != "rinv" and integral_device != "auto":
-            raise ValueError("Explicit integral_device in evaluate applies only to rinv.")
+        if operator not in ("rinv", "ecp") and integral_device != "auto":
+            raise ValueError("Explicit integral_device in evaluate applies only to rinv and ecp.")
         if shell_slice is not None:
             if operator != "eri":
                 raise ValueError("shell_slice applies only to ERI.")
@@ -192,7 +200,7 @@ class IntegralPlan:
         if operator == "ecp":
             if origin is not None: raise ValueError("origin is not used for ECP integrals.")
             from .basis.ecp import evaluate_ecp
-            return evaluate_ecp(self, parameters, ecps)
+            return evaluate_ecp(self, parameters, ecps, integral_device=integral_device)
         if ecps is not None: raise ValueError("ecps is only used for the ecp operator.")
         caps = backend_capabilities(self.backend)
         if not caps.supports(operator):

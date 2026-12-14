@@ -168,9 +168,15 @@ There is no omega derivative. Automatic placement on an older v4 library
 uses CPU for positive omega. Strict mode rejects that combination. Rebuild
 the CUDA library and restart Python to enable the new capability.
 
-This applies to direct contractions. Standalone long-range ERIs,
-basis-parameter products and higher angular momenta retain their prior
-device and derivative restrictions. GPU atomic sums can differ in the last few bits.
+The optional `GradSCFLibintXJKBasisCUDA` symbol adds first derivatives on
+the same direct traversal. For coefficients the kernel omits the
+differentiated factor, so derivatives at zero coefficients are retained.
+For an exponent the negative squared distance raises one Cartesian leg
+by two powers on each axis, preserving the unraised AO scale. JAX also
+differentiates the radial normalization. The gggg products require Boys
+orders through 18. The contraction uses the original physical screening
+mask. Dense ERIs and mixed basis/geometry derivatives remain separate.
+GPU atomic sums can differ in the last few bits.
 
 The device recurrence in `libintx_eri.cuh` is independent of the
 contraction. `libintx_quartets.cuh` prepares pair expansions and streams
@@ -209,6 +215,18 @@ JVPs and VJPs use the primal selection away from its discontinuities.
 A batch of up to eight independent cotangents can reuse each selected
 integral block. Larger batches are tiled. The pair schedule and screening
 tables require quadratic storage. There is no four-index ERI buffer.
+
+## Occupied RI exchange
+
+`csrc/ri_exchange.cu` consumes a real projected panel X in auxiliary, AO,
+occupied-orbital order. Each thread block accumulates a 32-by-32 tile of
+the lower triangle of the Gram matrix. It mirrors off-diagonal tiles and
+writes separate results for at most eight partitions. The JAX caller sums
+these contributions. It bounds the extra output by the difference between
+the full-density and occupied-projection workspaces. The custom JVP is
+the sum of the cross product and its transpose. Density-based physical
+response and inconsistent-orbital checks retain their existing semantics.
+The routine is optional for ABI v1 and requires no new link dependency.
 
 ## CUDA auxiliary RI
 
@@ -478,8 +496,8 @@ Cartesian ERI shell windows retain coordinate products through order four;
 spherical windows, packed s4/s8 buffers and bounded slabs retain the separate
 first/second-order boundary. Packed values and coordinate products are produced
 in their requested layout, without gathering a full ERI tensor. Shell-direct J/K
-has its own density/coordinate rules, described below. ECP geometry AD
-remains unsupported.
+has its own density/coordinate rules, described below. The CPU ECP entry point
+does not expose geometry AD.
 
 CPU kernels provide the default integral products. The optional CUDA kernels
 above cover specific J/K, RI and slab products. Selected bounded and
@@ -614,9 +632,9 @@ gradient = jax.jit(jax.grad(kinetic_from_log_scales))(beta)
 
 Joint first-order exponent/coefficient differentiation is supported. Exponent
 Hessians and mixed exponent/coefficient/geometry derivatives fail explicitly;
-pure coefficient HVP support is unchanged. Direct ECP, packed/slab ERI
-basis AD, direct-J/K primitive exponent AD, auxiliary-basis AD and GPU-native
-integral FFI remain unsupported. Tests compare
+pure coefficient HVP support is unchanged. Packed/slab ERI basis AD and
+auxiliary-basis AD remain unsupported. See the separate direct J/K and
+device ECP contracts above and below. Tests compare
 Cartesian/spherical s-through-g products against finite differences and verify
 the complete log-exponent/coefficient gradient through reconverged implicit
 DF-RHF. A small H2 joint Adam test establishes variational descent, not shared
@@ -624,13 +642,23 @@ MACE training or basis-set accuracy across molecules.
 
 ## Scalar ECP boundary
 
-Scalar ECP values use the dedicated vendored C kernel through the same plan
-facade. Preserve the supplied ECP terms, removed-core electron counts and
-effective nuclear charges; an unsupported derivative must not change this to
-an all-electron Hamiltonian. Direct ECP geometry/exponent and native ECP basis
-products are not implemented. The existing NNAO coefficient path computes
-fixed primitive ECP matrices and differentiates their normalized JAX contraction.
-It does not establish ECP force-loss or mixed geometry/basis support.
+The default scalar ECP matrix uses the vendored C kernel through f.
+Its raw output remains value-only. NNAO can contract fixed primitive ECP
+matrices with live coefficients. Preserve the removed-core electron counts
+and effective nuclear charges.
+
+An explicit GPU request uses `backends/native/ecp.py` through g. The
+local terms integrate polynomial Gaussian products with Gauss-Hermite
+moments for radial powers 2, 4 and 6. For nonlocal channels through g,
+the displaced Gaussian is projected using the finite angular orders that
+survive integration. The 110-point Lebedev rule integrates the resulting
+angular polynomials through degree 16. Radial integration follows the
+nested Gauss-Chebyshev mapping in the vendored `nr_ecp.c` with 255 and
+511 nonzero-weight nodes. The matrix becomes nonfinite if the two grids
+disagree beyond 1e-10 absolute plus 1e-11 relative, or if a narrow
+unresolved primitive has a non-negligible contribution bound. This check
+does not certify errors for arbitrary basis sets. There is no spin-orbit
+ECP, ECP parameter response or automatic replacement of molecular inputs.
 
 ## Why these upstream files
 

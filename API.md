@@ -110,11 +110,12 @@ RI-J/direct-K combinations where the SCF solver supports them. Older builds
 report a missing capability in strict mode. Full ERI, the atomic UHF guess,
 local HFX features and external functional callbacks are outside this contract.
 The direct GPU path supports density and geometry response through second
-order. For contraction-coefficient derivatives at fixed exponents use
-[projected direct J/K](#fixed-exponent-coefficient-response). The contracted
-strict CUDA path rejects unsupported basis transposes and signals nonzero
-dynamic basis tangents with nonfinite values. Use CPU or hybrid for primitive
-exponent response in direct J/K. Strict RI requires squared
+order. Recent CUDA plugins also support [contracted direct basis
+response](#contracted-direct-basis-response) to first order. The
+[projected alternative](#fixed-exponent-coefficient-response) supports
+coefficient HVPs at fixed exponents. Older strict CUDA kernels reject
+unsupported basis transposes and signal nonzero dynamic basis tangents
+with nonfinite values. Strict RI requires squared
 Cholesky pivots above the configured threshold. A failed rank check raises
 in eager evaluation or yields NaNs under JIT.
 
@@ -159,6 +160,12 @@ per panel and host streaming targets 64 MiB, both capped at 64 rows.
 These are workspace estimates. Device allocator, compiler and driver
 memory can raise measured process peaks above the estimate.
 
+Recent plugins expose `GradSCFRIExchangeCUDA` for the symmetric occupied
+exchange contraction. Eligible FP64 panels use triangular AO tiles.
+Small panels, general transition densities and older builds retain their
+existing JAX paths. The same density response applies when using orbital
+hints.
+
 For repeated calculations with ample GPU memory, compare the explicit
 `"device"` and `"packed"` options on the actual workflow. Their first
 execution and steady-state timings can favor different layouts.
@@ -170,6 +177,39 @@ differentiable metric solve and full workspace check.
 
 See [cross-device method and angular-momentum tests](tests/EXECUTION_MATRIX.md)
 for the supported comparisons, independent references and run commands.
+
+## Contracted direct basis response
+
+The CUDA extension exporting `GradSCFLibintXJKBasisCUDA` supports JVPs and VJPs
+of J and K with respect to the raw primitive exponents and contraction
+coefficients. Use the existing plan and pass live operands inside the function.
+
+```python
+from dataclasses import replace
+import jax
+import jax.numpy as jnp
+from gradscf import integrals
+
+jax.config.update("jax_enable_x64", True)
+top, p = integrals.prepare_basis("H 0 0 0; H 0 0 .74", "3-21g", cart=False)
+plan = integrals.make_plan(top)
+density = jnp.eye(top.nao, dtype=jnp.float64)
+
+def interaction(exponents, coefficients):
+    live = replace(p, exponents=exponents, coefficients=coefficients)
+    j, k = plan.get_jk(live, density, integral_device="gpu")
+    return .5 * jnp.vdot(density, j - .5*k)
+
+energy, (da, dc) = jax.jit(jax.value_and_grad(interaction, (0, 1)))(
+    p.exponents, p.coefficients)
+```
+
+This illustrates the integral response at fixed density. SCF response also
+requires differentiating the one-electron terms and the SCF solution.
+The supported Coulomb and fixed positive omega products use the same
+quartet selection as the primal. At a screening boundary the selection
+can change discontinuously. Mixed geometry/basis products remain CPU
+operations. The contracted kernel does not provide pure basis Hessians.
 
 ## Fixed-exponent coefficient response
 
@@ -215,7 +255,24 @@ coordinate and origin derivatives. The single-origin default `"auto"`
 follows the execution backend for supported shells. The Cartesian grid
 helper `integrals.rinv_matrices` keeps its CPU default for existing local
 HFX consumers. Pass `integral_device="gpu"` explicitly for tiled device
-evaluation. This standalone option does not enable strict local HFX or ECP.
+evaluation. Strict local HFX remains separate.
+
+## Scalar ECP matrices
+
+Use `plan.evaluate("ecp", p, ecps=potentials, integral_device="gpu")`
+for the explicit JAX CUDA path. Supply an `AtomicECP` from
+`gradscf.integrals.basis.ecp` or `None` per nucleus. The plan must already
+carry effective nuclear charges and the caller must use the matching
+electron count. Add the potential once to the one-electron Hamiltonian.
+
+The CUDA evaluator supports Cartesian and real spherical orbital s–g
+shells, local Gaussian radial powers 2, 4 and 6, and scalar projector
+channels 0 through 4 with radial powers 0 through 6. Potential parameters
+are static. AO centers, nuclear coordinates, orbital exponents and
+contractions remain differentiable. Unresolved radial quadrature returns
+nonfinite values. Check finiteness before use. `"cpu"` and `"auto"` keep
+the libcint value path through f, using a host callback from CUDA. The
+standalone matrix option does not automatically change SCF or NNAO inputs.
 
 ## Explicit molecular density fitting
 
