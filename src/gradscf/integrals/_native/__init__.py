@@ -2,8 +2,72 @@
 
 from functools import lru_cache
 import ctypes
+from importlib import import_module
 from pathlib import Path
 import sys
+
+
+_CUDA_ABI = 1
+_CUDA_TARGETS = {
+    "gradscf_libintx_jk_cuda_v4": "GradSCFLibintXJKCUDAV4",
+    "gradscf_libintx_schwarz_cuda_v1": "GradSCFLibintXSchwarzCUDA",
+    "gradscf_libintx_ri_cuda_v1": "GradSCFLibintXRICUDA",
+    "gradscf_libintx_ri_geometry_cuda_v1": "GradSCFLibintXRIGeometryCUDA",
+    "gradscf_libintx_ri_project_geometry_cuda_v1": "GradSCFLibintXRIProjectGeometryCUDA",
+    "gradscf_libintx_ri_project_cuda_v1": "GradSCFLibintXRIProjectCUDA",
+    "gradscf_libintx_slab_cuda_v1": "GradSCFLibintXSlabCUDA",
+}
+_CUDA_SYMBOLS = (*_CUDA_TARGETS.values(), "GradSCFLibintXJKRangeCUDA",
+                 "GradSCFAOGridCUDA", "GradSCFBeckeGridCUDA")
+
+
+def _attach_cuda_plugin(handle):
+    """Expose only validated plugin targets on the existing CPU library handle."""
+    import jax
+
+    # Explicit CPU processes and legacy combined builds need no plugin lookup.
+    if jax.config.jax_platforms == "cpu" or hasattr(handle, "GradSCFLibintXJKCUDAV4"):
+        return
+    try:
+        package = import_module("gradscf_cuda")
+    except ModuleNotFoundError as exc:
+        if exc.name == "gradscf_cuda":
+            return
+        raise RuntimeError(f"Cannot import gradscf-cuda: {exc}") from exc
+
+    from importlib import metadata
+
+    try:
+        version = metadata.version("gradscf")
+    except metadata.PackageNotFoundError as exc:
+        raise RuntimeError("Install gradscf alongside gradscf-cuda to verify matching versions.") from exc
+    plugin_version = getattr(package, "__version__", None)
+    if plugin_version != version:
+        raise RuntimeError(f"gradscf-cuda {plugin_version} requires the matching gradscf version, "
+                           f"but gradscf {version} is installed. Reinstall matching versions.")
+
+    library = Path(package.__file__).with_name("libgradscf_cuda.so")
+    try:
+        plugin = ctypes.CDLL(str(library), mode=ctypes.RTLD_LOCAL)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot load gradscf-cuda library {library}. Check the CUDA runtime "
+                           f"and plugin installation. Use JAX_PLATFORMS=cpu for CPU only. {exc}") from exc
+    abi = getattr(plugin, "GradSCFCudaPluginABI", None)
+    if abi is None:
+        raise RuntimeError(f"Missing GradSCFCudaPluginABI in {library}. Rebuild gradscf-cuda.")
+    abi.argtypes, abi.restype = [], ctypes.c_int
+    actual = abi()
+    if actual != _CUDA_ABI:
+        raise RuntimeError(f"gradscf-cuda ABI {actual} does not match required ABI {_CUDA_ABI}. "
+                           "Rebuild gradscf-cuda.")
+    missing = [name for name in _CUDA_SYMBOLS if not hasattr(plugin, name)]
+    if missing:
+        raise RuntimeError(f"Incomplete gradscf-cuda library {library}, missing {', '.join(missing)}.")
+
+    # Keep both handles alive and preserve _name for CPU diagnostics and cache keys.
+    handle._cuda_plugin = plugin
+    for name in _CUDA_SYMBOLS:
+        setattr(handle, name, getattr(plugin, name))
 
 
 def _library_path():
@@ -19,7 +83,9 @@ def _load_library():
             "The GradSCF libcint extension is not built. Run "
             "`python -m gradscf.integrals._native.build` (requires CMake and a C/C++ compiler)."
         )
-    return ctypes.CDLL(str(library), mode=ctypes.RTLD_LOCAL)
+    handle = ctypes.CDLL(str(library), mode=ctypes.RTLD_LOCAL)
+    _attach_cuda_plugin(handle)
+    return handle
 
 
 def _register_grid_targets(target: str, symbol: str) -> tuple[str, ...]:
@@ -54,7 +120,7 @@ def register_becke_grid() -> tuple[str, ...]:
 
 @lru_cache(maxsize=1)
 def register_integrals():
-    """Load only GradSCF's own CPU library and keep its handle alive."""
+    """Register the CPU library and any compatible GradSCF CUDA targets."""
     import jax
 
     handle = _load_library()
@@ -127,21 +193,10 @@ def register_integrals():
         symbol = f"GradSCFDirectJKGeometryScreened{suffix}"
         if hasattr(handle, symbol):
             targets[f"gradscf_direct_jk_geometry_screened_{suffix.lower()}_cpu_v1"] = symbol
-    if hasattr(handle, "GradSCFLibintXJKCUDAV4"):
-        for target, symbol in (("gradscf_libintx_jk_cuda_v4", handle.GradSCFLibintXJKCUDAV4),
-                               ("gradscf_libintx_schwarz_cuda_v1", handle.GradSCFLibintXSchwarzCUDA)):
-            jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(symbol), platform="CUDA", api_version=1)
-    for target, symbol in (("gradscf_libintx_ri_cuda_v1", "GradSCFLibintXRICUDA"),
-                           ("gradscf_libintx_ri_geometry_cuda_v1", "GradSCFLibintXRIGeometryCUDA"),
-                           ("gradscf_libintx_ri_project_geometry_cuda_v1", "GradSCFLibintXRIProjectGeometryCUDA"),
-                           ("gradscf_libintx_ri_project_cuda_v1", "GradSCFLibintXRIProjectCUDA")):
+    for target, symbol in _CUDA_TARGETS.items():
         if hasattr(handle, symbol):
             jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(getattr(handle, symbol)),
                                         platform="CUDA", api_version=1)
-    if hasattr(handle, "GradSCFLibintXSlabCUDA"):
-        jax.ffi.register_ffi_target("gradscf_libintx_slab_cuda_v1",
-                                    jax.ffi.pycapsule(handle.GradSCFLibintXSlabCUDA),
-                                    platform="CUDA", api_version=1)
     for target, symbol in targets.items():
         if not hasattr(handle, symbol):
             raise RuntimeError(f"The libcint library is stale (missing {symbol}); rebuild with "

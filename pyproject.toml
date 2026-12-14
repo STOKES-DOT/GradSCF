@@ -36,6 +36,8 @@ dependencies = [
 Repository = "https://github.com/STOKES-DOT/GradSCF"
 
 [project.optional-dependencies]
+cuda12 = ["gradscf-cuda==1.0.0", "jax[cuda12]>=0.6.2"]
+cuda13 = ["gradscf-cuda==1.0.0", "jax[cuda13]>=0.8.1"]
 model = [
   "flax>=0.10.7,<0.11; python_version < '3.11'",
   "flax>=0.12.0; python_version >= '3.11'",

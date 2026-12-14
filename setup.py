@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import runpy
 import sys
@@ -25,7 +26,10 @@ class BuildNativeIntegrals(build_ext):
         source = Path(__file__).resolve().parent / "src/gradscf/integrals/_native/build.py"
         build_native = runpy.run_path(str(source))["build_native"]
         with TemporaryDirectory(prefix="gradscf-cmake-") as build_dir:
-            build_native(build_dir=Path(build_dir), output_dir=output.parent)
+            blas = os.getenv("GRADSCF_BLAS_LIBRARY")
+            build_native(build_dir=Path(build_dir), output_dir=output.parent,
+                         jobs=int(os.getenv("GRADSCF_BUILD_JOBS", "2")),
+                         blas_library=Path(blas) if blas else None)
         if not output.is_file():
             raise RuntimeError(f"Native build did not produce {output}")
 
