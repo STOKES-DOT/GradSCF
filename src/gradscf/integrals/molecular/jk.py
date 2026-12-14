@@ -180,6 +180,37 @@ def build_jk_from_df(
                   k_dtype=jnp.result_type(factors.dtype, density))
 
 
+def _exchange_gram(x):
+    return jnp.einsum("Qpi,Qqi->pq", x, x, precision=Precision.HIGHEST)
+
+
+@jax.custom_jvp
+def _occupied_exchange(x):
+    """Form X X.T, using a triangular CUDA product on large real panels."""
+    q, n, occ = x.shape
+    # Keep partial matrices inside the general B @ D scratch allowance.
+    parts = min(8, q // 3, q*(n-occ) // max(n, 1))
+    if x.dtype != jnp.float64 or not 128 <= n <= 65535 or occ < 24 or parts < 4:
+        return _exchange_gram(x)
+
+    def cuda(panel):
+        from .._native import _library_path, register_integrals
+        if not _library_path().is_file() or not hasattr(register_integrals(), "GradSCFRIExchangeCUDA"):
+            return _exchange_gram(panel)
+        call = jax.ffi.ffi_call("gradscf_ri_exchange_cuda_v1",
+            jax.ShapeDtypeStruct((parts, n, n), panel.dtype), vmap_method="sequential")
+        return call(panel).sum(axis=0)
+
+    return jax.lax.platform_dependent(x, cuda=cuda, default=_exchange_gram)
+
+
+@_occupied_exchange.defjvp
+def _occupied_exchange_jvp(primals, tangents):
+    (x,), (dx,) = primals, tangents
+    cross = jnp.einsum("Qpi,Qqi->pq", dx, x, precision=Precision.HIGHEST)
+    return _occupied_exchange(x), cross + cross.T
+
+
 @partial(jax.jit, static_argnames=("nocc",))
 def build_jk_from_df_orbitals(
     df_factors: Array,
@@ -207,7 +238,7 @@ def build_jk_from_df_orbitals(
 
     def exchange(block):
         b_occ = jnp.einsum("Qpr,ri->Qpi", block, weighted_occ, precision=Precision.HIGHEST)
-        return jnp.einsum("Qpi,Qqi->pq", b_occ, b_occ, precision=Precision.HIGHEST)
+        return _occupied_exchange(b_occ)
 
     return _df_jk(factors, density, exchange, symmetrize=True, k_dtype=factors.dtype)
 

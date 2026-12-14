@@ -97,7 +97,7 @@ endif()
 if(GRADSCF_CUDA)
   find_package(CUDAToolkit REQUIRED)
   target_sources(gradscf_integrals PRIVATE
-    csrc/ao_grid_cuda.cu csrc/becke_grid_cuda.cu
+    csrc/ao_grid_cuda.cu csrc/becke_grid_cuda.cu csrc/ri_exchange.cu
     csrc/libintx_jk.cu csrc/libintx_slab.cu csrc/libintx_ri.cu csrc/libintx_jk_ffi.cc)
   target_include_directories(gradscf_integrals PRIVATE "${CUDAToolkit_INCLUDE_DIRS}")
   target_compile_options(gradscf_integrals PRIVATE

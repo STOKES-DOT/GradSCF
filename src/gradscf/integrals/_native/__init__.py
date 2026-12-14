@@ -17,6 +17,11 @@ _CUDA_TARGETS = {
     "gradscf_libintx_ri_project_cuda_v1": "GradSCFLibintXRIProjectCUDA",
     "gradscf_libintx_slab_cuda_v1": "GradSCFLibintXSlabCUDA",
 }
+# Keep v1 plugins built before these optional products usable.
+_OPTIONAL_CUDA_TARGETS = {
+    "gradscf_libintx_jk_basis_cuda_v1": "GradSCFLibintXJKBasisCUDA",
+    "gradscf_ri_exchange_cuda_v1": "GradSCFRIExchangeCUDA",
+}
 _CUDA_SYMBOLS = (*_CUDA_TARGETS.values(), "GradSCFLibintXJKRangeCUDA",
                  "GradSCFAOGridCUDA", "GradSCFBeckeGridCUDA")
 
@@ -66,8 +71,9 @@ def _attach_cuda_plugin(handle):
 
     # Keep both handles alive and preserve _name for CPU diagnostics and cache keys.
     handle._cuda_plugin = plugin
-    for name in _CUDA_SYMBOLS:
-        setattr(handle, name, getattr(plugin, name))
+    for name in (*_CUDA_SYMBOLS, *_OPTIONAL_CUDA_TARGETS.values()):
+        if hasattr(plugin, name):
+            setattr(handle, name, getattr(plugin, name))
 
 
 def _library_path():
@@ -193,7 +199,7 @@ def register_integrals():
         symbol = f"GradSCFDirectJKGeometryScreened{suffix}"
         if hasattr(handle, symbol):
             targets[f"gradscf_direct_jk_geometry_screened_{suffix.lower()}_cpu_v1"] = symbol
-    for target, symbol in _CUDA_TARGETS.items():
+    for target, symbol in (_CUDA_TARGETS | _OPTIONAL_CUDA_TARGETS).items():
         if hasattr(handle, symbol):
             jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(getattr(handle, symbol)),
                                         platform="CUDA", api_version=1)
