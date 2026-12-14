@@ -51,10 +51,10 @@ export JAX_PLATFORMS=cuda,cpu GRADSCF_NATIVE_THREADS=64
 export GRADSCF_ANTHRACENE_INPUT="$RUN/examples/tdscf/anthracene_ht/input_ad_eight_states.json"
 export GRADSCF_ANTHRACENE_OUTPUT="$RUN/reports/anthracene_ht/20261110-b3lyp-def2svp/ad_eight_states/raw"
 export GRADSCF_ANTHRACENE_FD_OUTPUT="$RUN/reports/anthracene_ht/20261110-b3lyp-def2svp/eight_states/raw"
-run_stage anthracene-ad srun -n1 -c64 --cpu-bind=cores "$PY" -m benchmarks.probes.response_grid3.guard \
+run_stage anthracene-ad srun -n1 -c64 --cpu-bind=cores "$PY" examples/tdscf/anthracene_ht/slurm/guard.py \
     --seconds 72000 --rss-bytes 236223201280 results/anthracene-ad.process.json -- \
     "$PY" examples/tdscf/anthracene_ht/05_ad_response.py
 export JAX_PLATFORMS=cpu GRADSCF_NATIVE_THREADS=8
-run_stage spectrum srun -n1 -c8 --cpu-bind=cores "$PY" -m benchmarks.probes.response_grid3.guard \
+run_stage spectrum srun -n1 -c8 --cpu-bind=cores "$PY" examples/tdscf/anthracene_ht/slurm/guard.py \
     --seconds 300 --rss-bytes 8589934592 results/spectrum.process.json -- \
     "$PY" examples/tdscf/anthracene_ht/04_spectrum.py

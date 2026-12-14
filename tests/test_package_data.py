@@ -1,4 +1,5 @@
 import tomllib
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from packaging.requirements import Requirement
@@ -10,6 +11,15 @@ def test_pyscf_basis_snapshot_is_included_as_package_data():
     data_patterns = package_data["gradscf.integrals.basis.data"]
 
     assert "pyscf_basis_snapshot/**/*" in data_patterns
+
+
+def test_local_plans_are_excluded_from_package_documentation():
+    pyproject = tomllib.loads(Path("pyproject.toml").read_text())
+    patterns = pyproject["tool"]["setuptools"]["exclude-package-data"]["*"]
+    for name in ("PLAN.md", "stability_plan.md", "solver-Plan.md"):
+        assert any(fnmatchcase(name, pattern) for pattern in patterns)
+    for name in ("README.md", "VERIFICATION.md", "plan.py"):
+        assert not any(fnmatchcase(name, pattern) for pattern in patterns)
 
 
 def test_cuda_sources_are_packaged_by_the_native_backend():

@@ -8,8 +8,8 @@ import pytest
 
 @pytest.fixture
 def sampler(monkeypatch, tmp_path):
-    path = Path(__file__).parents[1]/"benchmarks/probes/tddft_perf/run.py"
-    spec = importlib.util.spec_from_file_location("tddft_perf_run", path)
+    path = Path(__file__).parents[1]/"examples/tdscf/anthracene_ht/slurm/guard.py"
+    spec = importlib.util.spec_from_file_location("anthracene_guard", path)
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
     proc = tmp_path/"proc"

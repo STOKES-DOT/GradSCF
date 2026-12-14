@@ -10,6 +10,8 @@ import pytest
 def campaign_module():
     path = Path(os.getenv("SCF_HARNESS_PATH", str(Path(__file__).parents[1]/
         "benchmarks/probes/scf_solver/campaign.py")))
+    if "SCF_HARNESS_PATH" not in os.environ and not path.is_file():
+        pytest.skip("Requires the local SCF campaign harness")
     spec = importlib.util.spec_from_file_location("scf_campaign_records",path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

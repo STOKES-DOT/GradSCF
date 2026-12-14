@@ -2,7 +2,11 @@
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 path=Path(__file__).parents[1]/'benchmarks/probes/tddft_execution/status.py'
+if not path.is_file():
+    pytest.skip("Requires the local TDDFT campaign status tool", allow_module_level=True)
 spec=importlib.util.spec_from_file_location('td_execution_status',path)
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 

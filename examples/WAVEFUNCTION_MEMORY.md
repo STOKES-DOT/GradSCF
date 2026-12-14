@@ -111,9 +111,7 @@ These finite CPU measurements do not establish a GPU speedup or asymptotic law.
 
 Related runnable examples are [restricted CC](cc/restricted_ground.py),
 [open-shell CI/CC](cc/open_shell_ground.py), [CI](ci/restricted_ci.py),
-[active-space FCI](fci/active_space.py) and [EOM](cc/eom_ccsd.py). The engineering
-[acceptance ledger](../src/gradscf/WAVEFUNCTION_MEMORY_PLAN.md) distinguishes
-component gates, finite whole-method/device measurements and capability limits.
+[active-space FCI](fci/active_space.py) and [EOM](cc/eom_ccsd.py).
 
 The following public examples were executed in separate CPU/float64 processes
 on 2026-10-24 (AMD EPYC 9654, JAX 0.10.0, native library built on the same node).

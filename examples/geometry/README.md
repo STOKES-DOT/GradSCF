@@ -1,6 +1,6 @@
 # Geometry derivatives
 
-The [complete AD example plan](../AD_SHOWCASE_PLAN.md) includes gradients,
+The [AD showcase inventory](../AD_SHOWCASE_STATUS.md#geometry-and-nuclear-response) covers gradients,
 optimization, Hessians, vibrations and excited-state nuclear response.
 
 ## Water RHF gradient
