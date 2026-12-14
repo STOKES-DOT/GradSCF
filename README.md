@@ -10,7 +10,7 @@ energies, operators and residuals; shared numerical solvers provide forward
 solutions and the corresponding response rules.
 
 [Tutorials: English](https://stokes-dot.github.io/GradSCF_Tutorials/en/) ·
-[教程：简体中文](https://stokes-dot.github.io/GradSCF_Tutorials/zh_CN/) ·
+[Simplified Chinese tutorials](https://stokes-dot.github.io/GradSCF_Tutorials/zh_CN/) ·
 [Methods](#supported-methods) · [Differentiation](#differentiation) ·
 [Learning](#learning-with-gradscf) · [Installation](#installation) · [Citation](#citation)
 
@@ -219,7 +219,7 @@ are maintained there rather than repeated in this README.
 
 | Resource | Purpose |
 | --- | --- |
-| [English tutorials](https://stokes-dot.github.io/GradSCF_Tutorials/en/) / [中文教程](https://stokes-dot.github.io/GradSCF_Tutorials/zh_CN/) | Foundations, method usage, properties, development and machine learning |
+| [English tutorials](https://stokes-dot.github.io/GradSCF_Tutorials/en/) / [Simplified Chinese tutorials](https://stokes-dot.github.io/GradSCF_Tutorials/zh_CN/) | Foundations, method usage, properties, development and machine learning |
 | [Public API](API.md) | Calculation objects and array interfaces |
 | [Examples](examples/README.md) | Runnable scripts grouped by method and task |
 | [Migration guide](MIGRATION.md) / [import table](API_MIGRATION.csv) | Changes to public imports and interfaces |

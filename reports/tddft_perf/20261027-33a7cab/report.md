@@ -1,148 +1,195 @@
-# GradSCF TDA / TDDFT 性能探针：33a7cab
+# GradSCF TDA / TDDFT performance study at 33a7cab
 
-## 1. 基线、版本与边界
+## 1. Baseline, versions and scope
 
-本轮实际运行的是 `33a7cab3473a123f027877e9e7e51a3d86f75fd8`，原工作区
-`release/v1.0.0` 的 tracked 源码无 dirty patch。新 worktree 为
-`/Users/jiaoyuan/.codex/worktrees/6583/GradSCF`，分支
-`probe/tddft-perf-20261027`。未修改任何 `src/` 生产文件，三个实验均只在隔离
-子进程安装明确标记的 monkeypatch；可审阅补丁位于 `experiments/`。
+The study ran commit `33a7cab3473a123f027877e9e7e51a3d86f75fd8`. The tracked sources
+in the original `release/v1.0.0` checkout had no uncommitted changes. The new worktree
+was `/Users/jiaoyuan/.codex/worktrees/6583/GradSCF` on branch
+`probe/tddft-perf-20261027`. Production files under `src/` remained unchanged.
+All three experiments applied explicitly labeled monkeypatches in isolated
+subprocesses only. The patches are available for review in `experiments/`.
 
-远端使用 `jy_gpu_2` 的 n005、Intel(R) Xeon(R) Gold 6430、一张 A800、64 个 Slurm CPU 和 512 GiB。
-5090 当时全部占用，V100 节点总内存不足 512 GiB；采用先前获授权的 A800。
-n005 强制最长 8 小时，未绕过该限制。作业 `110038` 已释放并 COMPLETED。
-本项目重型计算串行；CPU1 affinity 为一个逻辑 CPU，CPU8 affinity 为
-`[0,1,2,3,64,65,66,67]`，对应 **4 个物理核的 8 个逻辑 CPU**，不能称为 8 个物理核。
-节点并非独占。参考 Slurm `allocation-final.txt`、环境与逐进程 affinity。
-最终参考 worker 去除非数值导入后，另用 CPU-only 作业 110135（8 CPU / 16 GiB）
-复测水 TDA/full 两个引擎；该作业 126 秒后 COMPLETED，未追加 GPU。
+The remote runs used node n005 on `jy_gpu_2` with Intel(R) Xeon(R) Gold 6430, one A800, 64 Slurm CPUs
+and 512 GiB of memory. All 5090s were busy and the V100 nodes had less than 512 GiB
+of total memory, so the study used the previously authorized A800. Job `110038`
+respected the 8-hour limit on n005, finished with status COMPLETED and released its
+resources. Heavy calculations ran serially. CPU1 was bound to one logical CPU and
+CPU8 to `[0,1,2,3,64,65,66,67]`, or **8 logical CPUs on 4 physical cores**.
+Describing this allocation as 8 physical cores would overstate the resources.
+The node was shared. See the Slurm record `allocation-final.txt`, environment
+details and per-process affinity records. After removing nonnumerical imports
+from the final reference worker, CPU-only job 110135 (8 CPUs / 16 GiB) reran
+water TDA and full TDDFT with both engines. It finished with status COMPLETED
+after 126 seconds and used no additional GPU.
 
-Python 3.11.15，JAX/jaxlib 0.10.0，
-NumPy 2.4.4，SciPy 1.17.1，
-PySCF 2.13.0，jax-xc 0.0.9。
-libcint 为 6.1.3、固定源码 c72d30662ba08048940c9000cc352a220c867712。
-新构建扩展 SHA256：`c4756801f7cad8aa826760fb5d761ba7ea6f345606c17402401cc8f4ac6b384b`。
-实际导入位于新同步的 `gradscf-tddft-probe-20261027/source/src/`，1095 个生产源码
-文件逐项核验均一致。使用现有 Python 依赖环境，未改变 editable 安装指向。
-独立构建 exit=0，Release、diagnostics=OFF、GCC 8.5、LP64 `/lib64/libblas.so.3`、8 build jobs。
-完整 BLAS/libxc/动态库哈希和设备信息见 `environment.json`、`build_configuration.json`。
+The environment used Python 3.11.15, JAX/jaxlib 0.10.0,
+NumPy 2.4.4, SciPy 1.17.1,
+PySCF 2.13.0 and jax-xc 0.0.9.
+The libcint version was 6.1.3, pinned to c72d30662ba08048940c9000cc352a220c867712.
+The new extension had SHA256 `c4756801f7cad8aa826760fb5d761ba7ea6f345606c17402401cc8f4ac6b384b`.
+Imports came from the freshly synchronized `gradscf-tddft-probe-20261027/source/src/`.
+All 1095 production source files matched individually. The existing Python
+environment and editable install target remained unchanged. The independent build
+returned exit=0 with Release, diagnostics=OFF, GCC 8.5, LP64 `/lib64/libblas.so.3`
+and 8 build jobs. See `environment.json` and `build_configuration.json` for the
+BLAS, libxc and shared library hashes and device details.
 
-正式验证时间窗约 5897.8 秒，即 98.3 分钟，
-小于预登记 7200 秒；构建与首次 smoke 单列。每个过程默认 600 秒、采样 64 GiB RSS guard，
-不是 RLIMIT_AS。Slurm accounting 已禁用，无法提供 sacct 的历史 step MaxRSS。
-保留控制器的实际分配/结束状态；其 DerivedExitCode 包含主动停止的大体系 step，
-不能把作业正常结束解释为每个科学案例通过。
+The formal validation window lasted about 5897.8 seconds
+(98.3 minutes), within the preregistered 7200 seconds.
+The build and initial smoke test were timed separately. Each process had a default
+600-second timeout and a sampled 64 GiB RSS guard. The guard did not use RLIMIT_AS.
+With Slurm accounting disabled, historical step MaxRSS values from sacct were
+unavailable. The controller recorded the actual allocation and final status.
+DerivedExitCode includes a deliberately stopped large-system step, so successful
+job completion alone cannot establish that every scientific case passed.
 
-## 2. 原样基线与可比性
+## 2. Unmodified baseline and comparability
 
-闭壳层采用实数 Cartesian def2-SVP，全电子，不冻结轨道，最低 5 个 singlet，
-float64，grid level 2；PBE0 是 25% HF exchange + 75% PBE exchange + PBE correlation。
-DF 为真正显式 `weigend` 辅助基的 2c/3c RI，未用 4c 谱分解冒充 RI。
-SCF 为 hcore 初猜、最多 100 次、能量 1e−10 Ha、梯度 1e−8、GradSCF 密度 1e−9。
-响应残差阈值 1e−8、最多 100 次，显式选 Davidson。软件 max_memory=4096 MB（十进制）。
-网格等级/裁剪规则、AO 数、实际点数、能量均核对；未声称所有独立网格逐点相同。
-严格共享轨道和网格的 action 另列，不能替代端到端。
+Closed-shell calculations used real Cartesian def2-SVP functions, all electrons,
+no frozen orbitals, the lowest 5 singlets, float64 and grid level 2. PBE0 used
+25% HF exchange + 75% PBE exchange + PBE correlation. DF used explicit 2c/3c RI
+with the `weigend` auxiliary basis, without a spectral decomposition of 4c integrals.
+SCF used an hcore guess, at most 100 cycles and thresholds of 1e−10 Ha for energy,
+1e−8 for the gradient and 1e−9 for the GradSCF density. The response calculation
+explicitly selected Davidson with a residual threshold of 1e−8 and at most
+100 iterations. The software limit was max_memory=4096 MB (decimal). Checks
+covered grid level and pruning rules, AO counts, actual grid sizes and energies.
+Pointwise equality of all independently generated grids remains unverified.
+Operator actions with identical orbitals and grids are reported separately
+from end-to-end measurements.
 
-每个端到端过程为 1 次首次执行 + 3 次新对象 warm，包含独立 SCF、响应和振子强度。
-不传入 PySCF 轨道给 GradSCF。warm 不复用已收敛激发态初猜。
-JAX 输出同步后计时；进程启动/导入在 process.json 另计，cold 不等于完整 Python 启动。
-action 的 lowering、compile、first execute 与至少 10 次 warm 分列。
-详细 cProfile、debug callback、正确性 oracle 与 clean timing 分开。
+Each end-to-end process ran 1 initial calculation and 3 warm calculations on new
+objects, each including an independent SCF solve, response and oscillator strengths.
+GradSCF never received PySCF orbitals. Warm runs did not reuse converged excited
+states as initial guesses. Timing ended after JAX output synchronization.
+`process.json` records process startup and imports separately, outside the cold
+timing. Action benchmarks report lowering, compilation, first execution and at
+least 10 warm executions separately. Detailed cProfile runs, debug callbacks and
+correctness checks were isolated from clean timing runs.
 
-| 体系 / 方法 | GradSCF warm / s | PySCF warm / s | 最大能量差 / eV | time_ratio | 验收 |
+| System / method | GradSCF warm / s | PySCF warm / s | Maximum energy difference / eV | time_ratio | Acceptance |
 |---|---:|---:|---:|---:|---|
-| ch2o-pbe0-full / CPU1 | 13.378573 | 8.101566 | 9.97e-09 | — | 参考残差未通过 |
-| ch2o-pbe0-tda / CPU1 | 9.581361 | 7.150413 | 1.00e-08 | — | 参考残差未通过 |
-| ch2o-pbe0-tda / CPU8 | 4.245403 | 10.836851 | 1.00e-08 | — | 参考残差未通过 |
-| water-pbe-full / CPU1 | 6.848639 | 1.047865 | 1.22e-08 | 6.536 | 通过 |
-| water-pbe-tda / CPU1 | 7.628065 | 0.969845 | 1.22e-08 | 7.865 | 通过 |
+| ch2o-pbe0-full / CPU1 | 13.378573 | 8.101566 | 9.97e-09 | — | Reference residual failed |
+| ch2o-pbe0-tda / CPU1 | 9.581361 | 7.150413 | 1.00e-08 | — | Reference residual failed |
+| ch2o-pbe0-tda / CPU8 | 4.245403 | 10.836851 | 1.00e-08 | — | Reference residual failed |
+| water-pbe-full / CPU1 | 6.848639 | 1.047865 | 1.22e-08 | 6.536 | Pass |
+| water-pbe-tda / CPU1 | 7.628065 | 0.969845 | 1.22e-08 | 7.865 | Pass |
 
 
-time_ratio 定义为 GradSCF/PySCF。只有独立端到端任务、硬件/线程、AO/网格维度、
-总能 1e−7 Ha、激发能 1e−4 eV、收敛标记都通过时才计算。MAD、全部重复样本、
-cold 与峰值见 `summary.csv`，逐次结果见 `measurements.jsonl`。
+time_ratio is GradSCF/PySCF. The ratio requires matching independent end-to-end
+tasks, hardware and thread counts, AO and grid dimensions, total energies within
+1e−7 Ha, excitation energies within 1e−4 eV and passing convergence flags. See
+`summary.csv` for MAD, all repeats, cold timings and peaks, and `measurements.jsonl`
+for individual results.
 
-实际规模：水 25 AO / 5 occupied / 20 virtual / 21952 grid；CH2O 为 40 / 8 / 32、
-146 auxiliaries / 33160 grid；苯 120 / 21 / 99、438 auxiliaries / 99480 grid；
-OH 为 20 AO、alpha/beta 5/4 occupied、139 个总跃迁。
+Water had 25 AOs, 5 occupied and 20 virtual orbitals and 21952 grid points.
+CH2O had 40 AOs, 8 occupied and 32 virtual orbitals, 146 auxiliary functions and
+33160 grid points. Benzene had 120 AOs, 21 occupied and 99 virtual orbitals,
+438 auxiliary functions and 99480 grid points. OH had 20 AOs, 5/4 occupied
+alpha/beta orbitals and 139 transitions in total.
 
-苯 GradSCF CPU1：SCF 首次 33.154 s，首次 TDA 未在 600 s 内完成，峰值 RSS
-2839.6 MB，未触及 RSS guard。
-停止该规模的求解升级，保留 PySCF 当时的部分记录与主动停止原因，**无速度比**。
-其独立准备后 action 已运行，batch=5 约
-3.374 s，PySCF 约
-3.294 s；两者的独立轨道输入
-不是严格共享输入，不能据此把全部 timeout 归因于编译。
+For benzene on CPU1, the first GradSCF SCF calculation took 33.154 s and the
+first TDA solve exceeded 600 s. Peak RSS was
+2839.6 MB, below the RSS guard.
+Further solver tests at this size stopped. The partial PySCF records and reason
+for stopping were retained. **No speed ratio is available.** After independent
+preparation, the batch=5 action took about
+3.374 s in GradSCF and
+3.294 s in PySCF.
+The two runs used independently generated orbitals, so these timings cannot
+attribute the entire timeout to compilation.
 
-OH GradSCF TDA 已收敛，warm 总时间
-57.781 s。
-PySCF 在相同 hcore/100-cycle/阈值配置下 SCF 未收敛，未偷偷换初猜、Newton 或放宽阈值；
-该外部 U-TDA 对照未完成。其 GradSCF action 与自旋/XC 路径已实际执行。
+GradSCF TDA converged for OH with a total warm time of
+57.781 s.
+PySCF SCF failed to converge with the same hcore guess, 100-cycle limit and
+thresholds. The study retained the guess and thresholds and did not switch to
+Newton iteration. The external U-TDA comparison remains incomplete. The GradSCF
+operator action and spin/XC paths ran.
 
-CH2O 的 PySCF TDA 部分残差为 3.1e−8–6.8e−8，full TDDFT 某根约 2.38e−7；
-虽能量很近，仍排除速度比。诊断中赋值 `td.max_space=40` **在 PySCF 2.13 不生效**：
-该版本 kernel 只把 max_memory 传给 `_lr_eig`，后者自行规划子空间。
-两次相同结果不能证明有效改变子空间无影响。此限制已核对当前安装源码。
-未继续改变 lindep 或容差制造一个“通过”的比较。
+For CH2O, some PySCF TDA residuals ranged from 3.1e−8 to 6.8e−8, and one full
+TDDFT root had a residual of about 2.38e−7. These runs were excluded from time
+ratios despite close agreement in energies. Inspection of the installed source
+confirmed that setting `td.max_space=40` in the diagnostic **has no effect in
+PySCF 2.13**. The kernel passes only max_memory to `_lr_eig` for subspace
+planning, and that routine chooses its own subspace. Two identical results
+therefore say nothing about the effect of an actual subspace change. The
+study made no further adjustments to lindep or tolerances to obtain a pass.
 
-## 3. 已确认瓶颈
+## 3. Confirmed bottlenecks
 
-### 3.1 新对象仍重复编译，不能归因于 AD 本身
+### 3.1 New objects trigger recompilation, with no evidence that AD itself is the cause
 
-水/PBE-TDA 的独立 profiling warm 每次 **4 次 backend_compile_and_load**，
-中位累计 5.496 s，诊断总时间中位 8.213 s，约 66.9%。
-父栈落在 response → solve_hermitian → solve_ritz → fori_loop/scan。
-四次调用与新建 action/solver 闭包一致，但尚未逐个隔离其 cache-key 来源。
-证据：`compile_counts.json`、`runs/water-pbe-tda-profile-cpu1/profile-1.pstats` 等。
-同进程输入形状一致仍编译是实测；FXC 数值缓存和编译缓存需区别处理。
-若仅在该 profiling 条件下理想移除这些编译，Amdahl 上限约
-3.02×；这不是 clean 端到端的承诺或跨体系预测。
+In the separate water/PBE-TDA profile, each warm run made **4 calls to backend_compile_and_load**.
+The median cumulative compilation time was 5.496 s out of a median diagnostic
+runtime of 8.213 s, or about 66.9%. The parent stack traced back
+through response → solve_hermitian → solve_ritz → fori_loop/scan. The four calls
+are consistent with newly created action and solver closures. The source of each
+cache key remains unresolved. See `compile_counts.json` and
+`runs/water-pbe-tda-profile-cpu1/profile-1.pstats`, among other profiles.
+Compilation recurred within the same process at unchanged input shapes. FXC
+numerical caching and compilation caching address separate concerns. Under
+these profiling conditions alone, eliminating those compilations entirely
+would yield an Amdahl upper bound of about 3.02×. Clean end-to-end
+performance and other systems require separate measurements.
 
-严格共享输入 action 结果说明，准备完成后的核心作用不普遍慢于参考程序：
+With strictly shared inputs, the prepared action could match or outperform
+the reference implementation in the cases below.
 
-| 同一轨道 / 网格；batch=5 | GradSCF / s | PySCF / s | 最大 action 绝对差 |
+| Shared orbitals and grid, batch=5 | GradSCF / s | PySCF / s | Maximum absolute action difference |
 |---|---:|---:|---:|
 | pbe-tda | 0.026318 | 0.048590 | 9.04e-13 |
 | pbe0-tda | 0.028342 | 0.050234 | 6.45e-13 |
 | pbe0-full | 0.025601 | 0.049799 | 1.22e-12 |
 
 
-这三例使用同一个 GradSCF SCF 轨道/能量/密度和逐点网格，让 PySCF 单独计算其 J/K/XC。
-输入生成和转换另计；随机 X/Y 相互独立、nocc≠nvir、非对称 transition density，
-batch=5。GradSCF 有预编译准备后 action，PySCF 为其 gen_vind 原生路径，
-这是相同数学作用、不同内部准备策略的内核比较，不是几何起点速度比。
-最终水端到端表采用 `final-clean` 复测：PySCF 进程明确未导入 JAX/GradSCF。
-早期 PySCF worker 的 post-timing provenance 导入污染其整体 RSS，原始值保留，
-不用于纯 PySCF 内存比较；它没有提供 GradSCF 轨道/积分，也不改变数值任务。
+All three cases used identical GradSCF SCF orbitals, energies, density and
+pointwise grid data. PySCF computed its own J/K/XC. Input generation and
+conversion were timed separately. X/Y were independent random inputs with
+nocc≠nvir, nonsymmetric transition densities and batch=5. GradSCF used a
+precompiled action after preparation, while PySCF used its native gen_vind path.
+These kernel timings compare the same mathematical action with different
+preparation strategies. They exclude the workflow starting from geometry.
+The final water end-to-end table uses the `final-clean` rerun, in which the
+PySCF process imported neither JAX nor GradSCF. Earlier PySCF workers imported
+provenance dependencies after timing, affecting whole-process RSS. Those raw
+values remain on file but are excluded from PySCF-only memory comparisons.
+The imports supplied no GradSCF orbitals or integrals and left the numerical
+task unchanged.
 
-### 3.2 packed exchange 的 N^4 临时区有编译后证据
+### 3.2 Compiled evidence for an N^4 temporary in packed exchange
 
-TD 私有 `_jk_from_eri_pair_matrix` 的 vmap gather，与公共
-`integrals.molecular.jk.build_jk_from_packed` 重复。dynamic s4 数据和相同非对称密度：
+The private TD routine `_jk_from_eri_pair_matrix` duplicates the functionality of
+the public `integrals.molecular.jk.build_jk_from_packed` with a vmap gather.
+Both ran on dynamic s4 data with identical nonsymmetric densities.
 
-| CPU1，90 AO，batch=5 | 原实现 | 公共分块实现 |
+| CPU1, 90 AOs, batch=5 | Original | Public blocked implementation |
 |---|---:|---:|
 | clean warm action / s | 0.367754 | 0.137308 |
 | XLA temp estimate / bytes | 525043800 | 6160624 |
 | sampled whole-process peak RSS / MB | 1229.7 | 727.4 |
 
-这不是只从 vmap 源码推断：编译器 temp 与 N^4×8 大小相符，独立 clean-memory
-RSS 也支持实际工作区差异。这里是合法对称 s4 的合成积分，未冒充分子 scaling。
-25/60/90 AO 使用同一构造系列；只证明这些尺寸，未拟合渐近复杂度。
+The compiler's temporary storage estimate matches N^4×8, and independent
+clean-memory RSS measurements support the observed workspace difference.
+The synthetic integrals had valid s4 symmetry. The 25/60/90 AO cases used
+the same construction. These sizes establish neither molecular scaling nor
+an asymptotic fit.
 
-A800 上 60 AO 的 warm 原实现 0.000559 s、分块
-0.001317 s，后者约
-2.36× 慢。
-allocator lifetime peak bytes-in-use 为 205809408 → 138558720；pool peak 为
-335544320 → 268435456。它们不是 NVML 物理 VRAM 峰值；reserved=0 的插件字段
-也不表示整个 GPU 没有保留内存。未测 GPU AD。
+On the A800 at 60 AOs, warm execution took 0.000559 s
+for the original and 0.001317 s for the blocked version.
+The latter took about 2.36×
+as long. The allocator's lifetime peak bytes in use fell from 205809408 to
+138558720, and the pool peak fell from 335544320 to 268435456. These allocator
+metrics do not measure physical VRAM peaks through NVML. A plugin field of
+reserved=0 cannot establish that the GPU as a whole reserved no memory.
+GPU AD was untested.
 
-### 3.3 准备和设备边界
+### 3.3 Preparation and device boundaries
 
-以下为 CH2O 的独立、各自同步的微基准，包含 Python binding/JAX dispatch，
-**不是 C 内核独占时间，也不能将父子阶段简单相加**：
+The independent CH2O microbenchmarks below synchronized each operation and
+included Python bindings and JAX dispatch. **The measurements do not isolate
+C kernels, and parent and child stages can overlap.**
 
-| 独立微基准 | warm 中位数 / s |
+| Independent microbenchmark | Warm median / s |
 |---|---:|
 | one_electron | 0.090172 |
 | eri_s4 | 0.046195 |
@@ -153,71 +200,102 @@ allocator lifetime peak bytes-in-use 为 205809408 → 138558720；pool peak 为
 | ao_df_jk_warm | 0.002003 |
 
 
-相同 reference 的 XC Hessian 缓存已有效；新 reference 的约 0.25 s 准备有成本，
-远小于水的重复编译。此数据不支持立刻大改 native driver。
+The XC Hessian cache worked for repeated use of the same reference. Preparing a
+new reference took about 0.25 s, far less than recompilation for water.
+These data provide little support for an immediate rewrite of the native driver.
 
-原 GPU RI 入口实际报 `No FFI handler registered for gradscf_compact_cpu_v1 ... CUDA`。
-未修改生产源码修复它。另测显式 CPU 积分/SCF → GPU response，包含独立参考态与传输：
-CH2O CPU8 warm 总时间 4.245403 s；
-混合路径 4.231800 s。
-混合路径 batch=5 warm action 为
-0.001194 s。
-这些小体系数据表明，热态 action 很快不等于完整工作流明显受益。
-`cpu_reference_to_gpu` 单列同步时间与逻辑传输字节估计，未取得 PCIe 总线计数；
-CPU libcint 不被称作 GPU native 积分。
+The original GPU RI entry point raised `No FFI handler registered for gradscf_compact_cpu_v1 ... CUDA`.
+Production sources were left unchanged. A separate test ran CPU integrals and
+SCF followed by GPU response, including an independent reference state and
+transfers. For CH2O, the CPU8 warm total was
+4.245403 s and the hybrid total was
+4.231800 s.
+The hybrid batch=5 warm action took
+0.001194 s.
+For these small systems, fast warm actions did not imply a substantial
+end-to-end gain. `cpu_reference_to_gpu` reports synchronization time and an
+estimate of logical bytes transferred. PCIe bus counters were unavailable.
+The libcint integrals ran on the CPU.
 
-## 4. 三个局部实验与数值/AD 验收
+## 4. Three local experiments and numerical and AD checks
 
-1. **packed-public**：只替换 TD 私有 packed J/K。CPU 内核明显改善，但水/PBE0
-   端到端 7.624062 → 7.588767 s；
-   batch=5 分子 action 0.025122 → 0.022591 s。
-   小体系总时间差处于重复离散量级，不能声称有可靠的整体提速。
-   激发能最大差 6.11e-16 Ha；共享输入 X/Y VJP 最大差 2.28e−13。
-   H2/HF packed full-TD 几何导数在替换前后为 −0.512850418869904 Ha/bohr，
-   相差约 1e−16，两个 FD 步长误差约 5.0e−9 / 1.3e−9 Ha/bohr。
-2. **df-demand**：TDA 只准备 J-VO、K-OO、K-VV。nocc=11、nvir=49、naux=150，
-   raw factors 故意非对称；不同 J/K factors、batch 和数组 VJP 均验收。
-   outer JIT 中原实现的未用分支已 DCE，warm action 改善很小；eager 准备可少做工作。
-   CH2O 分子前后与完整重复见 summary.csv，不把毫秒级准备节省夸成秒级求解改善。
-3. **df-share**：仅 full TDDFT 同源 J/K 对象共享 OV/VO 变换，不假定 raw factor 对称。
-   合成 outer JIT warm 约 0.01075 vs 0.01076 s；eager 准备约 0.01194 → 0.00883 s。
-   编译器 CSE 已消除所测外层图的重复。最终 Qvv 存储仍存在，不能称作降低 Qv²。
+1. **packed-public** replaced only the private TD packed J/K routine. The CPU
+   kernel improved substantially. For water/PBE0, the end-to-end time changed
+   from 7.624062 to 7.588767 s and the
+   batch=5 molecular action from 0.025122 to 0.022591 s.
+   The total time difference was comparable to repeat variability, leaving no
+   reliable evidence of an overall speedup for this small system.
+   The maximum excitation energy difference was 6.11e-16 Ha and the
+   maximum difference in shared-input X/Y VJPs was 2.28e−13. The H2/HF packed
+   full-TD geometry derivative was −0.512850418869904 Ha/bohr before and after
+   the change, with a difference of about 1e−16. Errors at two finite-difference
+   steps were about 5.0e−9 / 1.3e−9 Ha/bohr.
+2. **df-demand** prepared only J-VO, K-OO and K-VV for TDA. The test used
+   nocc=11, nvir=49, naux=150 and deliberately nonsymmetric raw factors.
+   Checks passed with distinct J/K factors, batched inputs and array VJPs.
+   Dead-code elimination in the outer JIT already removed unused branches
+   in the original implementation. The warm action improved very little,
+   though eager preparation required less work. See `summary.csv` for CH2O
+   before and after the change and all repeats. Milliseconds saved in
+   preparation do not establish a gain of seconds in the solve.
+3. **df-share** shared OV/VO transforms only for full TDDFT when J and K used
+   the same source object, without assuming symmetric raw factors. Synthetic
+   outer-JIT warm times were about 0.01075 vs 0.01076 s, and eager preparation
+   changed from about 0.01194 to 0.00883 s. Compiler common subexpression
+   elimination (CSE) already removed duplicate work in the tested outer graph.
+   The final Qvv block still requires Qv² storage.
 
-未组合改变近似、虚轨道窗口、网格或停止阈值。原始/实验按独立进程保存。
-原 microbenchmark 的数值 oracle 发生在计时之后，但污染 whole-process RSS；
-因此另做四个 clean-memory 过程。早期 RSS 保留且不用于宣称内存改善。
-所有 harness 修正和早期失败见 `harness_corrections.md` 与独立 diff。
+These experiments held the approximation, virtual orbital window, grid and
+stopping thresholds fixed. Separate processes recorded original and experimental
+runs. The initial microbenchmark ran the numerical reference check after timing,
+affecting whole-process RSS. Four separate clean-memory processes addressed this
+issue. Earlier RSS values remain on file and are excluded from claims of memory
+savings. See `harness_corrections.md` and the separate diffs for all harness
+corrections and early failures.
 
-## 5. AD / neural XC / NNAO 的实际范围
+## 5. AD, neural XC and NNAO coverage
 
-- 完整 H2/STO-3G、level-0 几何链：重建移动积分、原子中心网格、SCF 轨道、
-  PBE TDA、PBE full TDDFT、四层全局 custom NN full TDDFT。两个步长
-  2e−4 / 1e−4 bohr，FD 误差约 1e−8 / 2.5e−9；JVP/VJP 一致。
-  目标是第二个原子 z 坐标方向的 dω/dR，包含完整物理依赖链；未构建 3N Jacobian，
-  也未将激发能差的导数称作激发态绝对核力。
-- PBE value 与 value_and_grad 的 warm 为约 0.0085 / 0.275 s；全局 NN fixture
-  为约 0.0021 / 0.0042 s。它们是不同目标，不能用两者比值推断一般 AD 开销。
-  这些小案例没有“AD 必然低效”的统一结论，也不能外推大分子梯度成本。
-- 16 项现有窄回归通过：非对称独立 X/Y、参数 JVP/VJP、opaque clipped XC 的
-  separate actions、跨网格 global HVP、legacy neural_xc 的 streamed projection /
-  parameter VJP、两种 H2 几何的 NNAO coefficient/log-exponent 产品。
-- small random MACE 的完整 DF-RHF 能量/optimizer step 已执行，含 trainable mask、
-  参数更新、指数更新和 checkpoint 检查；`nnao-step.json` 记录四步及耗时。
-  没有真实训练权重，不能称为真实 NNAO 模型精度验收。基组/SCF 为 float64；
-  模型参数 dtype 未单独记录，不能进一步声称所有模型权重也是 float64。
-- 未测试 NNAO 激发能训练、GPU AD、振子强度完整反传、高阶 Gaussian 指数导数或
-  NNAO force-loss mixed derivative。当前显式辅助基 assembly 对几何 tracing
-  仍明确拒绝；本轮几何验收走 exact direct/packed，而 NNAO RI 参数产品在固定几何。
-  没有 stop_gradient 或旧积分器 fallback 补洞。
+- The complete H2/STO-3G level-0 geometry calculation rebuilt the moving
+  integrals, atom-centered grid and SCF orbitals for PBE TDA, PBE full TDDFT
+  and full TDDFT with a four-layer global custom NN. Steps of 2e−4 / 1e−4 bohr
+  gave finite-difference errors of about 1e−8 / 2.5e−9. JVP and VJP agreed.
+  The target was dω/dR along the z coordinate of the second atom, including
+  all physical dependencies. This test evaluated a directional derivative
+  of the excitation energy gap. It computed neither the 3N Jacobian nor an
+  absolute excited-state nuclear force.
+- Warm value and value_and_grad times were about 0.0085 / 0.275 s for PBE
+  and about 0.0021 / 0.0042 s for the global NN fixture. The objectives differ.
+  Their ratios cannot establish general AD overhead or predict gradient costs
+  for large molecules.
+- All 16 existing focused regressions passed. Coverage included independent
+  nonsymmetric X/Y inputs, parameter JVP/VJP, separate actions for opaque
+  clipped XC, global HVP across grid points, streamed projection and parameter
+  VJP for legacy neural_xc, and NNAO coefficient/log-exponent products at two
+  H2 geometries.
+- A small randomly initialized MACE model completed DF-RHF energy and optimizer
+  steps, including trainable masks, parameter and exponent updates and checkpoint
+  checks. `nnao-step.json` records four steps and their timings. Trained weights
+  were unavailable, so these results cannot establish the accuracy of a trained
+  NNAO model. The basis and SCF used float64. The model parameter dtype was not
+  recorded separately, so float64 precision for all weights remains unverified.
+- The study did not test NNAO excitation energy training, GPU AD, complete
+  oscillator strength backpropagation, higher Gaussian exponent derivatives or
+  mixed derivatives of an NNAO force loss. Explicit auxiliary basis assembly
+  still rejected geometry tracing. Geometry checks used exact direct/packed
+  integrals, and NNAO RI parameter products used fixed geometries. No
+  stop_gradient or fallback to a legacy integrator bypassed these limitations.
 
-## 6. NTO 离线探针与 ISDF/THC
+## 6. Offline NTO study and ISDF/THC
 
-CH2O/PBE0/RI 实际捕获 44 次运行时 action（含守卫/检查，
-不能直接称作 Davidson 迭代数），保存早/中/晚期 trial、真实残差、预条件方向和收敛态。
-原定义算子最终五根最大残差 6.93e-09。
-捕获用了 debug.callback，相关 solve 时间不进入正式速度表。
+The CH2O/PBE0/RI run captured 44 runtime operator calls,
+including guards and checks. The call count differs in meaning from the Davidson
+iteration count. The saved vectors included early, middle and late trial vectors,
+true residuals, preconditioned directions and converged states. The maximum
+residual for the five final roots under the original operator was
+6.93e-09. Capture used debug.callback, so
+the formal timing table excludes the associated solve time.
 
-| 向量 | ‖X−Xr‖/‖X‖≤1e−4 所需 rank | rank=1 的 K-action 相对误差 | SVD / μs |
+| Vector | Rank for ‖X−Xr‖/‖X‖≤1e−4 | Relative K-action error at rank=1 | SVD / μs |
 |---|---:|---:|---:|
 | trial-early | 8 | 0.8580 | 232.7 |
 | trial-middle | 8 | 0.7980 | 130.5 |
@@ -230,85 +308,108 @@ CH2O/PBE0/RI 实际捕获 44 次运行时 action（含守卫/检查，
 | preconditioned-3 | 8 | 0.2985 | 77.0 |
 
 
-rank-1 的 K 错误从约 1.5% 到 86%，不能仅凭轨道的视觉局域性认定足够。
-早/中期和多个残差方向需要 full rank=8；收敛态也不统一低秩。
-SVD 约 80–230 μs，精确 K 约 245–272 μs；低秩 K-only 时间不包括 SVD、转换与编译。
-未做近似 eigensolve，因而不声称获得求解加速或 exact refinement。
-依赖输入的截断会使 action 非线性，未把它放进普通 Hermitian LinearOperator。
+Rank-1 K errors ranged from about 1.5% to 86%. Visual orbital localization alone
+cannot justify this rank. Early and intermediate trials and several residual
+directions required full rank=8. Converged states also varied in rank.
+SVD took about 80–230 μs and exact K about 245–272 μs. Low-rank K-only timings
+exclude SVD, conversion and compilation. No approximate eigensolve ran, leaving
+solver speedups and exact refinement unverified. Input-dependent truncation
+would make the action nonlinear, so the study kept it outside the standard
+Hermitian LinearOperator.
 
-实测 CH2O Qoo/Qov/Qvv 分别 74752 / 299008 / 1196032 bytes。
-苯对应基本唯一块的理论容量约 43.2 MB，AO DF factors 约 50.5 MB，四通道 AO grid
-约 382 MB；这些逻辑大小与 RSS/编译峰值不同。
-示意 THC rank R=2*nao 时，MO 因子 + R² metric 可写为
-8[R(nocc+nvir)+R²] bytes：CH2O 76800 bytes、苯 691200 bytes。
-**R 的精度、拟合成本、导数与能否摊销均未测**，这些不是测得的存储方案或提速。
-当前小体系的主要证据指向编译、明确的 packed 工作区和设备边界；不建议据此
-直接开始完整 ISDF/THC 工程。GW/BSE/波函数方法仅可参考这些共享层结论，本轮未测试它们。
+Measured CH2O Qoo/Qov/Qvv sizes were 74752 / 299008 / 1196032 bytes.
+For benzene, the corresponding distinct blocks would require about 43.2 MB,
+the AO DF factors about 50.5 MB and the four-channel AO grid about 382 MB.
+These estimates describe logical sizes only. RSS and compilation peaks are
+separate measurements. At an illustrative THC rank of R=2*nao, MO factors
+plus the R² metric would take 8[R(nocc+nvir)+R²] bytes, or 76800 bytes for
+CH2O and 691200 bytes for benzene. **The accuracy at rank R, fitting cost,
+derivatives and potential amortization remain untested.** These estimates
+establish no measured storage or speed benefit. The small-system evidence
+points primarily to compilation, the packed workspace and device boundaries.
+It does not yet justify a full ISDF/THC implementation. Only the shared-layer
+observations may inform GW/BSE and wavefunction methods, which were untested.
 
-## 7. H1–H7 审计
+## 7. Review of hypotheses H1–H7
 
-| 假设 | 状态 | 当前证据与边界 |
+| Hypothesis | Status | Evidence and limits |
 |---|---|---|
-| H1 私有 packed J/K / gather | confirmed | 25/60/90 AO 编译 temp、CPU/GPU clean memory、非对称密度与 VJP；不能归因苯的 RI timeout |
-| H2 full-ERI 绕过公共 exchange | source_only | response.py:749 仍直接 einsum；未分配超过 2³¹ 元素的大 full ERI 验证索引/吞吐 |
-| H3 eager 过量 DF 准备 | confirmed | TDA 的 need_b_terms 未传到底层，OV/VO 和同源 J/K 重复；eager 微基准与闭包容量 |
-| H3 outer-JIT 重复计算 | disproved in tested graphs | dynamic raw-factor outer JIT 的 CSE/DCE 后时间/内存接近；不外推其他静态闭包或 batch |
-| H4 X/Y 复用 | already_fixed (AO); source_only (DF 剩余) | restricted AO 已合并密度和线性 XC；U AO/XC 也有融合；DF full 保留四个 orientation action。opaque clipped callback 不强行合并 |
-| H5 内存来源 | confirmed for measured points | packed N⁴ temp、Q 块、grid、compiler temp、实际 RSS/allocator 已分列；未发现所查 batch=1/5 action 中的 D×D 响应矩阵，不能当作全程序保证 |
-| H6 重复准备/编译 | confirmed; cache partially effective | 同签名新对象 4 compiles；相同 reference Hessian 缓存有效。尚未隔离每个 compile 的完整 cache key |
-| H7 统一 forward/backward 预算 | source_only gap | response_options 规划 forward batch/subspace，但 tda.py/unrestricted.py 调 solve_hermitian 未传 max_memory/reserved，RPA 亦需独立核对。未测大规模性质反传峰值 |
+| H1 Private packed J/K gather | confirmed | Compiled temporaries at 25/60/90 AOs, clean CPU/GPU memory, nonsymmetric densities and VJP. This does not explain the benzene RI timeout. |
+| H2 Full ERI bypasses shared exchange | source_only | response.py:749 still calls einsum directly. No full ERI with more than 2³¹ elements was allocated for indexing or throughput checks. |
+| H3 Excess eager DF preparation | confirmed | The TDA need_b_terms flag did not reach the lower layer. Eager microbenchmarks and closure sizes showed redundant OV/VO and same-source J/K work. |
+| H3 Repeated computation in outer JIT | disproved in tested graphs | Time and memory were similar after CSE/DCE for dynamic raw factors in the outer JIT. Other static closures and batch sizes remain untested. |
+| H4 X/Y reuse | already_fixed (AO), source_only (remaining DF) | Restricted AO combines densities and linear XC. Unrestricted AO/XC also uses fusion. Full DF retains four orientation-specific actions. Opaque clipped callbacks stay separate. |
+| H5 Sources of memory use | confirmed for measured points | Packed N⁴ temporary, Q blocks, grid, compiler temporaries and observed RSS/allocator metrics are reported separately. The inspected batch=1/5 actions showed no D×D response matrix. This finding applies only to those actions. |
+| H6 Repeated preparation and compilation | confirmed, caching partially effective | New objects with the same signature triggered 4 compilations. The Hessian cache worked for the same reference. The full cache key for each compilation remains unresolved. |
+| H7 Unified forward and backward budget | source_only gap | response_options plans forward batch and subspace sizes. The solve_hermitian calls in tda.py/unrestricted.py omit max_memory/reserved. RPA requires a separate check. Large-scale peak memory for property backpropagation was unmeasured. |
 
-主要位置：`tddft/response.py:749,777,953,1322`，`lowrank_response.py:8`，
-`_semilocal_response.py:35`，`response_options.py:172`，`tda.py:48`，
-`unrestricted.py:1055`，`solvers/eigen/api.py:19`，`solvers/eigen/primal.py:22`。
-默认 eigenvalue-only 与 eigenvector/振子强度响应不是相同输出契约。
-primal Ritz 上的 stop_gradient 配合显式谱响应，并不表示冻结物理输入。
+Relevant locations include `tddft/response.py:749,777,953,1322`, `lowrank_response.py:8`,
+`_semilocal_response.py:35`, `response_options.py:172`, `tda.py:48`,
+`unrestricted.py:1055`, `solvers/eigen/api.py:19` and `solvers/eigen/primal.py:22`.
+The default eigenvalue-only output contract differs from the eigenvector and
+oscillator strength response contract. The primal Ritz stop_gradient works
+with explicit spectral response and leaves physical input dependencies intact.
 
-## 8. MOLGW：实际运行、有限对齐与失败
+## 8. MOLGW runs, partial alignment and failures
 
-运行了现有参考 executable，SHA256
-`bedee25b4d99844d9a59cb834a9a509dc0d276b48103aaa5a71da0ab105075bf`。
-未使用 MOLGW_COMPARE_*、QP 文件、restart、比较专用可执行文件或源代码 patch。
-只把共同 def2-SVP 基组**数据**转成其输入格式；不是 PySCF 积分后端。
-MOLGW 目录没有 .git，程序 banner 的 git SHA 也不可用，因此源码 commit 与二进制
-来源未完全独立核实；`stock` 是继承的标签，不是此次完成的源代码洁净证明。
-参考构建的版本声明为 3.4，Intel Fortran 2021.10、libxc 7.0.0。
+The study ran the existing reference executable with SHA256
+`bedee25b4d99844d9a59cb834a9a509dc0d276b48103aaa5a71da0ab105075bf`.
+It used no MOLGW_COMPARE_*, QP file, restart, comparison-specific executable or
+source patch. Only the shared def2-SVP basis **data** were converted to MOLGW
+input format. PySCF supplied no integral backend. The MOLGW directory lacked
+.git and the program banner provided no usable git SHA. The source commit and
+binary provenance therefore could not be fully verified independently.
+`stock` is an inherited label with no independent verification of a clean
+source tree in this study. The reference build reported version 3.4, Intel
+Fortran 2021.10 and libxc 7.0.0.
 
-full TDDFT very-high grid 五根有限；insane 相比 very-high 前几根移动约 3.3e−4 eV，
-说明 very-high 未通过本轮 1e−4 eV 的网格门槛。少量根 TDA 在两种网格均 NaN，
-但同一小体系 TDA 的 nexcitation=0 dense 全谱给出有限根。
-这确认对求解分支敏感，未定位具体 Fortran 根因；全谱任务不是五根任务。
-既有 raw 行曾只看进程 exit=0 标记 ok，汇总新增 scientific_status 标记数值失败。
-未对这些 MOLGW 数据给出速度比。全部输入、基组数据、输出 YAML 与 stdout 均保留。
+Full TDDFT produced five finite roots on the very-high grid. Switching to
+insane shifted the first few roots by about 3.3e−4 eV, so very-high failed the
+1e−4 eV grid criterion. TDA with a few requested roots gave NaNs on both grids.
+On the same small system, TDA with nexcitation=0 and dense full-spectrum
+diagonalization returned finite roots. The result depends on the solver branch.
+The specific Fortran cause remains unresolved, and the full spectrum represents
+a different task from five roots. Some raw records labeled runs ok based on
+exit=0 alone. The summary adds scientific_status to flag numerical failures.
+The study reports no time ratios for these MOLGW data. All inputs, basis data,
+YAML outputs and stdout were retained.
 
-## 9. 下一轮按证据排序的三项工作（本轮不实施）
+## 9. Three priorities for future work, ranked by evidence
 
-| 优先项 | 证据 / 占比 | 最小实施与验收 | 成本、精度 / AD 风险与收益界 |
+The study did not implement these proposals.
+
+| Priority | Evidence and share of cost | Minimum implementation and checks | Effort, accuracy, AD risks and potential gains |
 |---|---|---|---|
-| 1. 稳定 TD 数值函数和编译边界 | water profile warm 4 compiles / 5.50 s，约 67% 诊断总时间 | 构建稳定 action/solver callable，轨道、积分、grid、XC/NN 参数作为 dynamic PyTree；同 shape 新对象编译计数，几何/参数改变后能量与 JVP/VJP 不变 | 中；不能静态化可变 self 或复用旧物理数组。无新近似；仅该诊断的理想上界约 3.02×，实际收益未知 |
-| 2. 公共 packed J/K 与设备/预算布局策略 | CPU90 clean RSS 约 1230→727 MB，temp 525→6.16 MB；GPU60 分块反而慢约 2.36× | 复用公共非对称/batched 语义；CPU 与 GPU 分开选工作区策略，增加多个尺寸/预算点再定切换边界；保留 packed 几何/数组 AD 验收 | 低至中；pair 重数、任意密度、complex-density、导数权重有风险。无新近似；小水端到端目前无可靠改善，不能承诺 3× overall |
-| 3. 明确公共 CPU 积分 / GPU 数组边界 | 原 RI/GPU 入口 FFI 报错；显式 staged 路径已成功，CPU8 与 staged GPU 小体系总时间接近 | 把 CPU-only 2c/3c 与一次性设备搬运显式组织，记录传输、失败与参数反传；复用现有单一 libcint 接口，不造 GPU 积分器 | 中；涉及 placement、tracer/参数依赖与 RI 几何尚未支持的边界。无新近似；目前是可用性缺口，不能把失败基线算成加速 |
+| 1. Stabilize TD numerical functions and compilation boundaries | Warm water profile with 4 compilations totaling 5.50 s, about 67% of diagnostic runtime | Use stable action and solver callables with orbitals, integrals, grids and XC/NN parameters in a dynamic PyTree. Count compilations for new objects of the same shape. Verify energy and JVP/VJP agreement with the baseline after geometry or parameter changes. | Medium effort. Avoid making mutable self static or reusing stale physical arrays. No new approximation. The ideal upper bound of about 3.02× applies only to this diagnostic. Actual gains remain unknown. |
+| 2. Share packed J/K and choose layouts by device and budget | Clean RSS at 90 AOs on CPU fell from about 1230 to 727 MB, and temporary storage from 525 to 6.16 MB. At 60 AOs on GPU, blocking took about 2.36× as long. | Reuse public support for nonsymmetric and batched densities. Choose CPU and GPU workspaces separately, test more sizes and budgets before selecting thresholds, and retain packed geometry and array AD checks. | Low to medium effort. Risks involve pair multiplicities, arbitrary and complex densities and derivative weights. No new approximation. The small water case shows no reliable end-to-end improvement and offers no basis for promising a 3× overall speedup. |
+| 3. Define the shared CPU integral and GPU array boundary | The original RI/GPU entry failed at the FFI boundary. The explicit staged path worked, with similar total times on CPU8 and staged GPU for small systems. | Organize CPU-only 2c/3c integrals and a single device transfer explicitly. Record transfers, failures and parameter backpropagation. Reuse the existing libcint interface without adding a GPU integrator. | Medium effort. Risks involve placement, tracer and parameter dependencies and unsupported RI geometry tracing. No new approximation. The current gap concerns availability. A failed baseline cannot establish a speedup. |
 
-DF preparation sharing 可作为局部简化，但现有数据仅毫秒级 eager 节省，未成为
-优先性能工程。ISDF/THC、全新求解器、多 GPU、SCF/CC/GW 大改不由本轮证据支持。
-后续还应把公开的 forward/response workspace 契约接入完整内存预算；当前 H7 只有
-源码证据，不能宣称已测出大体系 backward 的峰值来源。
+Sharing DF preparation could simplify local code. Measured eager savings were
+only milliseconds, so this change has lower priority. These data do not justify
+ISDF/THC, a new solver, multiple GPUs or major changes to SCF/CC/GW.
+Future work should incorporate the public forward and response workspace
+contracts into the complete memory budget. H7 currently rests on source
+inspection alone. The sources of peak backward memory for large systems have
+yet to be measured.
 
-## 10. 交付、复跑与未覆盖项
+## 10. Deliverables, reproduction and remaining gaps
 
-- `manifest.json` / `environment.json` / `source-verification.json`：基线、实际路径、构建、库哈希。
-- `cases/` 与 `runs/*/input.json`：有效配置和原始注册输入；metadata 修正单列。
-- `measurements.jsonl` / `summary.csv` / `comparisons.json` / `compile_counts.json`：逐次数据与汇总。
-- `runs/`：原始 stdout、RSS 时间线、NPZ、优化 HLO、profile、MOLGW 输入/输出；保留于 worktree。
-- `experiments/` 与 `harness-*.patch`：候选和计时辅助代码的独立修改。
-- `commands.txt`：smoke 与主要结果的复跑命令。
+- `manifest.json` / `environment.json` / `source-verification.json` record the baseline, actual paths, build and library hashes.
+- `cases/` and `runs/*/input.json` contain effective settings and original registered inputs. Metadata corrections are listed separately.
+- `measurements.jsonl` / `summary.csv` / `comparisons.json` / `compile_counts.json` contain individual measurements and summaries.
+- `runs/` holds raw stdout, RSS timelines, NPZ files, optimized HLO, profiles and MOLGW inputs and outputs in the worktree.
+- `experiments/` and `harness-*.patch` contain separate changes to the candidates and timing utilities.
+- `commands.txt` lists rerun commands for smoke tests and the main results.
 
-尚未验证：RSH、MGGA、大规模分子完整求解、GPU AD、NNAO 激发能训练/力损失、
-全 U-TDDFT geometry、性质反传峰值、真实训练 checkpoint，以及 ISDF/THC 的精度/成本。
-没有把 timeout、NaN、未收敛或缺少 lowering 的案例加入可信速度比。
+Untested areas include RSH, MGGA, complete solves for large molecules, GPU AD,
+NNAO excitation energy training and force losses, full U-TDDFT geometry response,
+peak memory for property backpropagation, trained checkpoints and ISDF/THC
+accuracy and cost. Reliable timing ratios exclude timeouts, NaNs, unconverged
+runs and cases with missing lowering.
 
-原工作区 tracked HEAD/diff 与 index **逐字节一致**。3772 个既有 untracked 文件中，
-以下 7 项在最终指纹核对时与起始状态不同：
+The original workspace retained **byte-for-byte identical** tracked HEAD,
+diff and index. Of 3772 pre-existing untracked files, the following
+7 differed between the initial and final fingerprints.
 
 - `graphify-out/.graphify_labels.json`
 - `graphify-out/GRAPH_REPORT.md`
@@ -318,6 +419,8 @@ DF preparation sharing 可作为局部简化，但现有数据仅毫秒级 eager
 - `tests/comparisons/nnao_dimer_controls/protocols.py`
 - `tests/nnao/test_dimer_controls.py`
 
-本任务没有直接写入这些文件，也未将它们迁入基线；不能据此宣称所有 untracked
-字节保持不变，亦未推断变化来源。现场保留，见 `original_workspace_verification.json`。
-未合并、推送或修改生产数值核。
+This study did not write those files directly or include them in the baseline.
+The differences prevent a claim of bytewise identity for all untracked files.
+Their cause remains undetermined. The original workspace was preserved.
+See `original_workspace_verification.json`. The study made no merge, push or
+change to production numerical kernels.

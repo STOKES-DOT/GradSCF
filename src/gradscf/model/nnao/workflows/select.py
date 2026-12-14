@@ -178,20 +178,26 @@ def main(argv=None):
         maximum_estimated_df_bytes=max(row['size_estimate']['df_bytes'] for row in all_rows))
     (output / 'selection.json').write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
     (output / 'README.md').write_text(
-        '# NNAO 第二阶段小样本训练选择\n\n'
-        'GMTKN55 v2 固定快照；200 个训练结构、50 个验证结构，模型从头初始化。'
-        '训练目标为收敛 RHF 总能量的变分最小化，不使用反应能参考标签。\n\n'
-        '筛选 CHNOF、中性、spin=0、偶电子、2–40 原子、被保留反应引用且无重合核的有限坐标。'
-        '精确坐标哈希去重；每个化学式最多两个几何，整式划分训练和验证，验证排除 pilot 已见化学式。'
-        '该划分不保证反应连通分组隔离，不用于完整 GMTKN55 反应能基准声明。\n\n'
-        '基组为全电子球谐 szp663_direct/core6；DF 辅助基组 def2-universal-jkfit。'
-        '单个 primitive packed DF 缓存估计上限 6 GiB；内存估计不包含临时张量和求导。'
-        '训练应按内存预算逐结构加载，不能将全部缓存常驻 GPU。\n\n'
-        '| 原子数 | Train | Validation |\n|---|---:|---:|\n'
+        '# NNAO training subset for stage two\n\n'
+        'This fixed GMTKN55 v2 snapshot contains 200 training structures and 50 validation '
+        'structures. Initialize the model from scratch and variationally minimize the converged '
+        'RHF total energy without reference reaction energies.\n\n'
+        'Structures must contain only C, H, N, O and F, have 2–40 atoms, be neutral with spin=0 '
+        'and an even electron count, and appear in a retained reaction. All coordinates must be '
+        'finite, with no coincident nuclei. Exact coordinate hashes remove duplicates. '
+        'Each formula contributes at most two geometries and belongs to one split. Validation '
+        'excludes formulas seen in the pilot. Connected reactions can span both splits, so this '
+        'subset cannot establish performance on the full GMTKN55 reaction energy benchmark.\n\n'
+        'The calculation uses all-electron spherical szp663_direct/core6 with the '
+        'def2-universal-jkfit auxiliary basis. The 6 GiB limit per packed primitive DF cache '
+        'excludes temporary arrays and differentiation. Load structures individually within '
+        'the memory budget and avoid keeping all caches on the GPU.\n\n'
+        '| Atom count | Train | Validation |\n|---|---:|---:|\n'
         '| 2–12 | 50 | 10 |\n| 13–19 | 65 | 20 |\n'
         '| 20–29 | 65 | 15 |\n| 30–40 | 20 | 5 |\n\n'
-        'selection.json 记录源文件和选择脚本哈希、seed=0、筛除原因与尺寸估算。'
-        '本步骤只进行结构选择，未运行 SCF 或训练。\n')
+        f'selection.json records source and selector hashes, seed={args.seed} (default 0), '
+        'rejection reasons and size estimates. This step selects structures only. '
+        'No SCF or training was run.\n')
     files = sorted(path for path in output.iterdir() if path.is_file())
     (output / 'SHA256SUMS').write_text(''.join(f'{sha256(path)}  {path.name}\n' for path in files))
     print(json.dumps(dict(train=len(result['train']), validation=len(result['validation']),

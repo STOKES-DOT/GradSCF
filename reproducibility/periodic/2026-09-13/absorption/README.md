@@ -1,29 +1,29 @@
-# 周期硅 Γ 点 TDDFT 吸收强度谱对比
+# Comparing Γ-point TDDFT absorption spectra of periodic silicon
 
-分别使用 GradSCF 与 PySCF 独立完成 SCF、TDDFT 和速度规范振子强度计算，再采用相同的单位面积高斯展宽。结果使用原始振子强度，没有按各自峰值或电子数重标定。
+GradSCF and PySCF each performed independent SCF, TDDFT, and velocity-gauge oscillator-strength calculations. The same unit-area Gaussian broadening was applied to both sets of raw oscillator strengths, without rescaling by peak height or electron count.
 
-## 量的定义与范围
+## Definitions and scope
 
-- 硅金刚石结构两原子原胞，常规晶格常数 5.43 Å；Γ 点采样。
-- PBE / GTH-SZV / GTH-PBE；FFT 网格 41³；Ewald precision=1e-10。
-- 当前基组空间全部 16 个单重激发，完整 TDDFT；SCF 能量阈值 1e-11 Ha，响应阈值 1e-8。
-- 速度算子为 p - i[r,V_NL]，包含 GTH 非局域修正。用固定 AO 傅里叶系数下非局域投影算子对均匀倒空间位移的导数实现，独立对照 PySCF 的解析矩阵。
-- f = 2/(3 omega) * sum_xyz |v_transition|²，omega 用 Hartree。限制性 X/Y 先采用单位辛范数，再包含 sqrt(2) 自旋因子。
-- Gaussian FWHM=0.30 eV；谱 S(E) 的单位为每原胞振子强度/eV，积分等于总振子强度。
-- 这是 Γ 点约定下的周期原胞强度谱；未计算 bulk k 积分、宏观吸收系数或介电函数，也未做基组/k 采样收敛验证。
+- Silicon in the diamond structure with a two-atom primitive cell, a conventional lattice constant of 5.43 Å, and Γ-point sampling.
+- PBE / GTH-SZV / GTH-PBE with a 41³ FFT grid and Ewald precision=1e-10.
+- Full TDDFT for all 16 singlet excitations in the current basis, with an SCF energy threshold of 1e-11 Ha and a response threshold of 1e-8.
+- The velocity operator p - i[r,V_NL] includes the GTH nonlocal correction. The implementation differentiates the nonlocal projector with respect to a uniform reciprocal-space shift at fixed AO Fourier coefficients. PySCF's analytic matrix provides an independent check.
+- f = 2/(3 omega) * sum_xyz |v_transition|², with omega in Hartree. Normalize the restricted X/Y amplitudes to unit symplectic norm before including the sqrt(2) spin factor.
+- Gaussian FWHM=0.30 eV. The spectrum S(E) gives oscillator strength per primitive cell per eV. Its integral equals the total oscillator strength.
+- The spectrum refers to the periodic primitive cell at Γ. The comparison excludes bulk k-point integration, the macroscopic absorption coefficient, the dielectric function, and convergence tests for basis size or k-point sampling.
 
-## 已验证结果
+## Verified results
 
-- 最大激发能误差：6.96009386e-11 eV。
-- 简并能级组总强度的最大误差：1.57260871e-10。
-- 最大绝对谱差：1.19656676e-08 eV^-1。
-- max|S_GradSCF-S_PySCF| / max(S_PySCF)：2.09657179e-10。
-- 总强度：GradSCF 22.880200218538，PySCF 22.880200218694。两条离散谱的数值积分均与对应总强度一致。
-- 总能量差：4.12381240e-12 Ha。
+- The maximum excitation energy error was 6.96009386e-11 eV.
+- The maximum error in summed oscillator strength per degenerate group was 1.57260871e-10.
+- The maximum absolute spectral difference was 1.19656676e-08 eV^-1.
+- The ratio max|S_GradSCF-S_PySCF| / max(S_PySCF) was 2.09657179e-10.
+- Total oscillator strengths were 22.880200218538 for GradSCF and 22.880200218694 for PySCF. Numerical integration of each discrete spectrum reproduced its corresponding total.
+- The total energy difference was 4.12381240e-12 Ha.
 
-简并子空间内的单个本征矢可任意旋转，因此强度以能级组求和进行比较。分组容差为 1e-5 eV；原始逐态数据仍全部保留。
+Individual eigenvectors can rotate freely within a degenerate subspace. The comparison therefore uses oscillator strengths summed over levels grouped with a tolerance of 1e-5 eV. All raw per-state data are retained.
 
-| 能级组能量 / eV | 简并度 | GradSCF 总 f | PySCF 总 f |
+| Group energy / eV | Degeneracy | GradSCF total f | PySCF total f |
 |---:|---:|---:|---:|
 | 2.60306181 | 3 | 1.647672193e-25 | 9.071371597e-21 |
 | 2.84851721 | 3 | 18.22555949 | 18.22555949 |
@@ -33,30 +33,30 @@
 | 16.62644543 | 3 | 0.03744302428 | 0.03744302428 |
 | 18.11576447 | 1 | 7.171855309e-29 | 1.667328766e-27 |
 
-最低的 2.6031 eV Γ 点激发组为暗态；明亮组位于 2.8485、4.3580 和 16.6264 eV。插图放大高能弱峰，纵轴仍为相同物理单位。
+The lowest Γ-point group at 2.6031 eV is dark. Bright groups occur at 2.8485, 4.3580, and 16.6264 eV. The inset enlarges the weak high-energy peak and preserves the physical units of the vertical axis.
 
-## 验证与复现
+## Validation and reproduction
 
-- 远程算子/归一化测试：2 passed，7.03 s。算子检查包含非零的非局域赝势修正，并检验 Hermitian 对称性。
-- 本地：1 passed，1 skipped；本地 PySCF 2.9 没有新周期强度 API，实际参考使用远程 PySCF 2.13。
-- 完整比较任务通过，耗时 216.22 s。远程 c20 CPU，亲和性 0–3，OMP/MKL/OPENBLAS 线程数 1，float64/complex128。软件版本与精确源码哈希见 metadata.json。
-- 已核对远程测试源码与当前工作区哈希一致；PNG 经过视觉检查；未运行全库/GPU回归。
+- Remote operator and normalization tests recorded 2 passed in 7.03 s. The operator check included a nonzero nonlocal pseudopotential correction and verified Hermiticity.
+- Local tests recorded 1 passed and 1 skipped. Local PySCF 2.9 lacks the new periodic oscillator-strength API. The reference used remote PySCF 2.13.
+- The full comparison passed in 216.22 s on the remote c20 CPU with affinity 0–3, OMP/MKL/OPENBLAS thread counts set to 1, and float64/complex128 precision. See metadata.json for software versions and exact source hashes.
+- The remote test source hashes matched the current workspace, and the PNG passed visual inspection. No full-suite or GPU regressions were run.
 
 ```sh
 PYTHONPATH=src JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 python tests/comparisons/compare_periodic_absorption.py --output artifacts/absorption-20260913
 python tests/comparisons/plot_periodic_absorption.py artifacts/absorption-20260913
 ```
 
-新增接口：td.oscillator_strength(gauge="velocity")、td.transition_velocity_dipole()、pbc.optics.broaden_spectrum(...)。强度接口目前仅接受限制性 Γ 点参考；无效、过期或未收敛响应会明确报错。
-GradSCF 返回物理复数跃迁速度，PySCF 的对应函数返回其虚部约定；整体本征矢相位不用于比较，强度与简并组总量才是比较对象。
+The new interfaces are td.oscillator_strength(gauge="velocity"), td.transition_velocity_dipole(), and pbc.optics.broaden_spectrum(...). The oscillator-strength interface currently accepts only restricted Γ-point references. It explicitly rejects invalid, stale, or unconverged responses.
+GradSCF returns the physical complex transition velocity. The corresponding PySCF function follows an imaginary-part convention. The comparison uses oscillator strengths and degenerate-group totals, which are independent of the overall eigenvector phase.
 
-## 文件
+## Files
 
-- absorption_comparison.png/pdf/svg：展宽谱、组强度棒谱与误差；包含高能弱峰放大图。
-- spectrum.csv / spectrum.npz：完整谱网格和数组。
-- transitions.csv：全部 16 态的能量与强度；简并态应结合 summary.json 的 groups 解释。
-- optics-tests.log、comparison.log：实际运行日志。
+- absorption_comparison.png/pdf/svg shows broadened spectra, grouped oscillator-strength sticks, and errors, with an inset for the weak high-energy peak.
+- spectrum.csv / spectrum.npz contain the full spectral grid and arrays.
+- transitions.csv contains energies and oscillator strengths for all 16 states. Interpret degenerate states using the groups in summary.json.
+- optics-tests.log and comparison.log contain the actual run logs.
 
-参考：[PySCF 周期速度规范强度实现](https://pyscf.org/_modules/pyscf/pbc/tdscf/rhf.html)。PySCF 同样对其周期振子强度的解释范围给出限制，此处未将其当作宏观吸收系数。
+See the [PySCF periodic velocity-gauge implementation](https://pyscf.org/_modules/pyscf/pbc/tdscf/rhf.html). PySCF also limits the interpretation of periodic oscillator strengths. The results here do not represent a macroscopic absorption coefficient.
 
-远程使用 /tmp/gradscf-absorption-20260913 隔离源码；没有生产 PySCF 调用、提交或推送。
+The remote calculation used isolated sources in /tmp/gradscf-absorption-20260913. The production code made no PySCF calls. No commit or push occurred.

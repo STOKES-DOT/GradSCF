@@ -1,37 +1,37 @@
-# GradSCF 的 LibintX 接入计划
+# LibintX integration plan for GradSCF
 
-## 接入边界
+## Integration scope
 
-GradSCF 默认使用 libcint。拟接入可选的 LibintX CUDA FP64 后端，固定上游版本，GradSCF 的适配与扩展放在独立构建目标中。通过 `with gradscf.gpu():` 为作用域内新建的积分计划和 SCF 对象绑定后端及设备。对象构造时解析后端，JIT 按后端、基组拓扑和算符缓存。遇到缺失的算符或导数时明确报错。[ValeevGroup LibintX 固定版本](https://github.com/ValeevGroup/libintx/tree/098ffa5e5df425ae78e4ed1302e3b4ec2735fe45)
+GradSCF uses libcint by default. The proposed optional LibintX CUDA FP64 backend pins the upstream revision and puts GradSCF adaptations and extensions in a separate build target. Use `with gradscf.gpu():` to bind the backend and device to integral plans and SCF objects created within the context. Resolve the backend at object construction and cache JIT compilations by backend, basis topology, and operator. Raise explicit errors for missing operators or derivatives. [Pinned ValeevGroup LibintX revision](https://github.com/ValeevGroup/libintx/tree/098ffa5e5df425ae78e4ed1302e3b4ec2735fe45)
 
-切入点是 `integrals.make_plan`、`make_auxiliary_plan` 和 SCF 的积分装配。六个分子求解器 RHF、UHF、GHF、RKS、UKS、GKS 复用现有求解逻辑。积分后端选择和 `jk_backend` 独立。核坐标、基组参数、ERI、密度和 Fock 按 JAX 的 CUDA 设备和流传递。
+Integration starts at `integrals.make_plan`, `make_auxiliary_plan`, and SCF integral assembly. The six molecular solvers RHF, UHF, GHF, RKS, UKS, and GKS reuse their existing solution logic. The integral backend and `jk_backend` are independent choices. Nuclear coordinates, basis parameters, ERIs, densities, and Fock matrices follow the CUDA device and stream selected by JAX.
 
-| J/K 模式 | 计算和存储 |
+| J/K mode | Computation and storage |
 | --- | --- |
-| `full` | 批量生成对称压缩的四中心积分，再由 JAX 构造 J/K。显式 ERI 的存储量按 O(N⁴) 增长 |
-| `direct` | 筛选壳四元组，分块计算并直接累加 J/K。前向保留 O(N²) 的矩阵和有界批大小的工作区，反向峰值单独实测 |
-| RI/DF | 计算二中心度量 V 和配对压缩的三中心张量 A，在 GPU 上经 V = LLᵀ 与三角求解得到 L⁻¹A。常驻因子约为 O(QN²)，度量约为 O(Q²) |
-| RI-J/direct-K | J 使用 RI，K 使用精确 direct。RSH 将 `omega` 传给长程交换路径 |
+| `full` | Generate symmetry-compressed four-center integrals in batches, then build J/K with JAX. Explicit ERI storage scales as O(N⁴). |
+| `direct` | Screen shell quartets, evaluate blocks, and accumulate J/K directly. The forward pass retains O(N²) matrices and workspace bounded by the batch size. Measure peak reverse-mode memory separately. |
+| RI/DF | Compute the two-center metric V and the pair-compressed three-center tensor A. Factor V = LLᵀ and use a triangular solve on the GPU to obtain L⁻¹A. Resident factors require about O(QN²) storage and the metric about O(Q²). |
+| RI-J/direct-K | Use RI for J and exact direct exchange for K. RSH passes `omega` to the long-range exchange path. |
 
-N 是轨道 AO 数，Q 是辅助 AO 数。原版 MD3/MD4 的高角动量输出使用球谐基，GradSCF 的分子 SCF 装配以 Cartesian AO 为准。s/p 可经归一化和分量重排接入原版批量核。Cartesian d/f 的迹分量需要真实 Cartesian 递推。试验把这一递推、一电子重叠、动能、核吸引和长程 erf(ωr)/r 放在 GradSCF CUDA 扩展中，共用上游 Boys 表。纯球谐和 Cartesian 的次序、归一化、AO 切片需分别验收。
+N counts orbital AOs and Q counts auxiliary AOs. Upstream MD3/MD4 returns spherical harmonics for higher angular momenta. GradSCF molecular SCF assembly uses Cartesian AOs. The upstream batched kernels can handle s/p after normalization and component reordering. The trace components of Cartesian d/f shells require a genuine Cartesian recurrence. The prototype implements this recurrence, one-electron overlap, kinetic energy, nuclear attraction, and long-range erf(ωr)/r in a GradSCF CUDA extension that shares the upstream Boys tables. Validate ordering, normalization, and AO slices separately for pure spherical and Cartesian functions.
 
-积分值由 JAX typed FFI 提交到 XLA 的 CUDA stream。第一阶 JVP 用升降角递推和线性收缩求中心、指数、收缩系数的方向导数。JAX 转置该线性收缩得到 VJP。RI 导数须经过二中心度量与白化，direct 须覆盖密度和基组参数的导数。整轮 SCF 能量的微分另行验收。
+JAX typed FFI submits integral evaluations to XLA's CUDA stream. The first-order JVP uses angular momentum raising and lowering recurrences and linear contractions to evaluate directional derivatives with respect to centers, exponents, and contraction coefficients. JAX transposes the linear contraction to obtain the VJP. RI derivatives must propagate through the two-center metric and whitening. Direct derivatives must include density and basis parameters. Validate differentiation of the complete SCF energy separately.
 
-## 原型验证结果
+## Prototype validation results
 
-2026 年 11 月 23 日的主清单有 19 个不同体系、29 个配置，覆盖六种求解器、LDA、GGA、meta-GGA、hybrid 和 RSH。24 核 CPU 基线全部收敛。V100 和 RTX 5090 各有 24 个在构建范围内的配置收敛，22 个配置在能量及原始 AO 密度、Fock、重叠矩阵的标准下严格通过，涉及 17 个不同体系。OH 与 NO 的简并取向差异做过轴向旋转诊断。轨道 s–f 和 RI 辅助 g 均有实卡证据。五个 g 辅助基算例来自独立 V100 补验，最大能量误差为 2.34 × 10⁻¹¹ Eh。CUDA 数值测试还覆盖一电子、二至四中心、长程 ERI、direct J/K 和选定参数的 JVP/VJP。
+The main test matrix on 2026-11-23 covered 19 distinct systems and 29 configurations across six solvers and LDA, GGA, meta-GGA, hybrid, and RSH functionals. Every baseline calculation converged on 24 CPU cores. On each of the V100 and RTX 5090, 24 configurations supported by the build converged. Of these, 22 configurations spanning 17 distinct systems passed the strict criteria for energy and the untransformed AO density, Fock, and overlap matrices. Axial rotations helped diagnose orientation differences in the degenerate states of OH and NO. Tests on physical GPUs covered orbital s–f shells and RI auxiliary g shells. A separate V100 run covered five auxiliary g-shell cases with a maximum energy error of 2.34 × 10⁻¹¹ Eh. CUDA numerical tests also covered one-electron integrals, two- through four-center integrals, long-range ERIs, direct J/K, and JVPs/VJPs for selected parameters.
 
-| 同配置的同步计时，24 核 EPYC 9654 对单卡 | V100-SXM2 | RTX 5090 |
+| Synchronized timings for matched configurations on 24 EPYC 9654 cores and one GPU | V100-SXM2 | RTX 5090 |
 | --- | ---: | ---: |
-| 首次 SCF 的 CPU/GPU 耗时比中位数 | 0.206× | 0.248× |
-| 重复 SCF 的 CPU/GPU 耗时比中位数 | 0.0774× | 0.1045× |
-| 氟化氢 cc-pVTZ RHF/direct 重复 SCF（CPU 为 0.301 s） | 24.97 s | 30.59 s |
+| Median CPU/GPU time ratio for the first SCF run | 0.206× | 0.248× |
+| Median CPU/GPU time ratio for repeated SCF runs | 0.0774× | 0.1045× |
+| Repeated SCF for hydrogen fluoride with cc-pVTZ RHF/direct (CPU time 0.301 s) | 24.97 s | 30.59 s |
 
-性能结论适用于试验中的 GradSCF 适配和算例。氟化氢算例有 50 个 AO，V100 重复 SCF 的 NVML 平均活跃率为 82.8%。已编译的定密度 direct J/K 中位耗时 1.390 s，35 个采样点的活跃率均为 100%，采样显存峰值为 1,712 MiB。NVML 活跃率代表核执行时间比例。SM occupancy、访存吞吐率和 FP64 吞吐率须另测。主对照作业为 CPU24 `132574`、V100 `132580`、5090 `132571`，补验为 g 辅助基 `132615` 和 V100 利用率 `132617`。
+These performance results apply to the GradSCF adaptation and cases tested. The hydrogen fluoride calculation used 50 AOs. NVML reported 82.8% mean GPU utilization during repeated SCF runs on the V100. The compiled fixed-density direct J/K calculation took a median 1.390 s. All 35 samples showed 100% utilization, and sampled device memory peaked at 1,712 MiB. NVML utilization measures the fraction of time spent executing kernels. SM occupancy, memory throughput, and FP64 throughput require separate measurements. The main comparison jobs were CPU24 `132574`, V100 `132580`, and 5090 `132571`. Supplemental jobs covered auxiliary g shells (`132615`) and V100 utilization (`132617`).
 
-## 恢复开发时的顺序
+## Order of work when development resumes
 
-1. **先固定积分边界和数值验收。** 以相同几何、基组、初猜和 FP64 设置，对照 libcint/PySCF 的一电子积分、2c/3c/4c、长程交换、J/K 与 SCF 能量。几何、指数和系数导数用有限差分及 JVP/VJP 内积恒等式验收。构建能力需区分角动量、Cartesian/球谐、算符及 AD 阶数。
-2. **优先降低 direct 的重复工作量。** 试验版在氟化氢算例对每次 J/K 枚举 50⁴ = 6,250,000 个有序 AO 四元组，对称唯一的四元组为 813,450 个。将四元组改为按壳签名分组，按置换对称性只求唯一块，融合 J/K 累加并加入 Schwarz 筛选。用零筛选与 CPU 的 J/K、密度增量和几何导数逐项对照，再打开筛选验收。
-3. **复用编译，再测单一体系。** 把同签名的批调度和 XLA 编译绑定到静态拓扑。水的 V100 full 在重复 SCF 仍记录 28 次 XLA 编译，约 2 s。以同步的定密度 J/K 和完整 SCF 分别计时，记录设备初始化、首次与重复运行、内核活跃率和峰值显存。先复跑氟化氢，再恢复多体系矩阵。
-4. **通过验收后再扩大可用范围。** 覆盖 s/p/d/f 轨道、含 g 的辅助基、多收缩、开壳层和不同 XC 类别。补齐普通与长程算符的能力检查，评估 RI 的近线性相关、梯度及整轮 SCF 微分，并用同一份源码快照完成 24 核 CPU、V100 与 5090 的对照。
+1. **Fix the integral interface and numerical criteria first.** Match geometry, basis, initial guess, and FP64 settings. Compare one-electron integrals, 2c/3c/4c integrals, long-range exchange, J/K, and SCF energies against libcint/PySCF. Validate geometry, exponent, and coefficient derivatives with finite differences and the JVP/VJP inner-product identity. Distinguish build capabilities by angular momentum, Cartesian/spherical representation, operator, and AD order.
+2. **Reduce repeated work in direct J/K first.** For hydrogen fluoride, the prototype enumerates 50⁴ = 6,250,000 ordered AO quartets per J/K build, of which 813,450 are unique under symmetry. Group quartets by shell signature, use permutation symmetry to evaluate only unique blocks, fuse J/K accumulation, and introduce Schwarz screening. Compare J/K, density increments, and geometry derivatives term by term against the CPU with screening disabled, then enable screening for acceptance tests.
+3. **Reuse compiled programs and retest one system.** Tie batch scheduling for identical signatures and XLA compilation to static topology. Repeated full SCF runs on water on the V100 still recorded 28 XLA compilations taking about 2 s. Time synchronized fixed-density J/K and full SCF separately. Record device initialization, first and repeated runs, kernel utilization, and peak device memory. Rerun hydrogen fluoride first, then restore the multisystem matrix.
+4. **Expand support after acceptance.** Cover s/p/d/f orbital shells, auxiliary bases with g shells, multiple contractions, open shells, and different XC classes. Complete capability checks for ordinary and long-range operators. Evaluate near-linear dependence in RI, gradients, and differentiation through the full SCF calculation. Use one source snapshot for comparisons across 24 CPU cores, the V100, and the 5090.
