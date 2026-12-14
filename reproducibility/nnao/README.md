@@ -12,7 +12,7 @@ SCF calculation or model training is performed by the archival tools.
 | Exact ordered 500-system training input, 500 XYZ files and coordinate tables | [paper/data/training/nnao500-20261021/](paper/data/training/nnao500-20261021/README.md) |
 | Original 1000-system candidate selections, element-scope revisions, and 500-system selection | [datasets/selection_archives/](datasets/selection_archives/) |
 | All located 24/50/200/500-system definitions | [dataset-catalog.json](dataset-catalog.json) |
-| Nine selected SZP/DZP/TZP × S/M/L trained models | [models/canonical-nine.json](models/canonical-nine.json) |
+| Nine selected SZP/DZP/TZP × S/M/L inference checkpoints | [checkpoint/](checkpoint/) |
 | Exact nine-model parameter hashes used by the basis-accuracy benchmark | [models/benchmark-nine.json](models/benchmark-nine.json) |
 | Searchable model configurations, sources, parameter hashes and paths | [models/catalog.csv](models/catalog.csv) |
 | Training logs, histories, diagnostics and calibration results from local workspaces | [results/local_campaigns/](results/local_campaigns/) |
@@ -58,7 +58,15 @@ current released payload identities are `data-manifest.json` and `verify_data.py
 
 ## Model parameters
 
-`models/canonical-nine.json` points to the nine formal training endpoints.
+The nine inference checkpoints are available in [checkpoint/](checkpoint/), with
+one `nnao_<basis>_<size>.npz` file per model. To download just these weights:
+
+```bash
+git lfs pull --include='reproducibility/nnao/checkpoint/*.npz'
+```
+
+[models/canonical-nine.json](models/canonical-nine.json) links to the model
+configuration and the archived copy for each checkpoint.
 The wider catalog also includes earlier experiments, diagnostic runs, and the
 L1/L2 architecture study. Use the catalog and per-model metadata to distinguish
 these roles. Duplicate parameter vectors share a hash-addressed payload.
