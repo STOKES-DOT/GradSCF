@@ -107,7 +107,7 @@ def davidson_ritz(op, cfg, initial_vectors=None, *, batch_size=None):
         return values, r, l, rr, lr, norms
 
     def body(state):
-        iteration, v, used, _, restarts = state
+        iteration, v, used, _, restarts, _ = state
         values, r, l, rr, lr, norms = project(v, used)
         done = jnp.all(norms <= cfg.atol) & jnp.all(jnp.isfinite(values))
 
@@ -169,9 +169,16 @@ def davidson_ritz(op, cfg, initial_vectors=None, *, batch_size=None):
         v, used = jax.lax.cond(
             done | (iteration + 1 >= cfg.maxiter), lambda args: args, expand, (v, used)
         )
-        return iteration + 1, v, used, done, restarts + restarted.astype(restarts.dtype)
+        # The final step (converged or exhausted) never expands the basis.
+        # Retain only selected vectors and guard norms, avoiding a second
+        # full-width A/AT projection and eigensolve after the loop.
+        last = values, r[:, :cfg.nroots], l[:, :cfg.nroots], norms[cfg.nroots:]
+        return iteration + 1, v, used, done, restarts + restarted.astype(restarts.dtype), last
 
-    iterations, basis, used, _, restarts = jax.lax.while_loop(
+    dtype = jnp.result_type(op.dtype, 1j)
+    initial = (jnp.zeros(width, dtype), jnp.zeros((n, cfg.nroots), dtype),
+               jnp.zeros((n, cfg.nroots), dtype), jnp.zeros(count - cfg.nroots, op.dtype))
+    iterations, _, used, _, restarts, last = jax.lax.while_loop(
         lambda state: (state[0] < cfg.maxiter) & ~state[3],
         body,
         (
@@ -180,15 +187,15 @@ def davidson_ritz(op, cfg, initial_vectors=None, *, batch_size=None):
             used,
             jnp.asarray(False),
             jnp.asarray(0, jnp.int32),
+            initial,
         ),
     )
-    values, right, left, _, _, norms = project(basis, used)
+    values, right, left, guards = last
     spectrum = jnp.where(jnp.arange(width) < used, values, jnp.nan + 0j)
-    guards = norms[cfg.nroots :]
     return IterativeRitz(
         spectrum,
-        right[:, : cfg.nroots],
-        left[:, : cfg.nroots],
+        right,
+        left,
         iterations,
         used,
         guards,
