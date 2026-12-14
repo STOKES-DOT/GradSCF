@@ -21,7 +21,9 @@ do
       tests/test_execution_correlated.py \
       tests/test_execution_gw_bse.py \
       tests/integrals/test_spdfg_execution.py \
-      tests/integrals/test_cuda_range_jk.py
+      tests/integrals/test_cuda_range_jk.py \
+      tests/integrals/test_device_rinv.py \
+      tests/integrals/test_projected_direct.py
   )
 done
 ```
@@ -44,7 +46,12 @@ one-electron implementation on CPU against an independent libcint reference.
 
 Standalone point and Gaussian Rinv tests cover 25 ordered pairs, moving the
 basis centers and potential origin together. CPU and hybrid exercise libcint.
-Strict CUDA skips these two cases because it has no standalone Rinv kernel.
+Strict CUDA checks the device recurrence for both potentials. The dedicated
+Rinv tests also exercise Hessian products and tiled partial AO views.
+The projected J/K tests differentiate contraction coefficients at fixed
+exponents and compare with CPU contracted derivatives and finite differences.
+These device-specific unit tests run against the process's first JAX device,
+independently of the molecular mode.
 
 The 625 classes validate shell-resolved contractions. They do not exhaust
 every individual ERI element, arbitrary basis set or every Cartesian product

@@ -110,9 +110,11 @@ RI-J/direct-K combinations where the SCF solver supports them. Older builds
 report a missing capability in strict mode. Full ERI, the atomic UHF guess,
 local HFX features and external functional callbacks are outside this contract.
 The direct GPU path supports density and geometry response through second
-order. Use CPU or hybrid for differentiated direct basis parameters.
-Unsupported basis transposes raise and a nonzero dynamic basis tangent in
-strict direct J/K produces a nonfinite result. Strict RI requires squared
+order. For contraction-coefficient derivatives at fixed exponents use
+[projected direct J/K](#fixed-exponent-coefficient-response). The contracted
+strict CUDA path rejects unsupported basis transposes and signals nonzero
+dynamic basis tangents with nonfinite values. Use CPU or hybrid for primitive
+exponent response in direct J/K. Strict RI requires squared
 Cholesky pivots above the configured threshold. A failed rank check raises
 in eager evaluation or yields NaNs under JIT.
 
@@ -142,8 +144,59 @@ In explicit auxiliary RI, `integral_storage` controls the whitened factors.
   Explicit storage choices that exceed the budget fail without changing
   the requested physical model.
 
+Hybrid fixed RI fits primitive integrals in auxiliary-shell panels to the
+available host workspace. The complete metric and one packed factor table
+must fit. A larger budget permits a single panel. Geometry AD keeps its
+differentiable metric solve and full workspace check.
+
 See [cross-device method and angular-momentum tests](tests/EXECUTION_MATRIX.md)
 for the supported comparisons, independent references and run commands.
+
+## Fixed-exponent coefficient response
+
+`IntegralPlan.projected_direct` evaluates J/K in a primitive basis and uses
+JAX to project both the density and the output matrices. The transformation
+contains the normalization of the raw contraction coefficients. Bind the
+provider inside the differentiated function to keep this dependence live.
+
+```python
+from dataclasses import replace
+import jax
+import jax.numpy as jnp
+from gradscf import integrals
+
+jax.config.update("jax_enable_x64", True)
+top, p = integrals.prepare_basis("H 0 0 0; H 0 0 .74", "3-21g", cart=False)
+plan = integrals.make_plan(top)
+density = jnp.eye(top.nao, dtype=jnp.float64)
+
+def energy(coefficients):
+    inputs = replace(p, coefficients=coefficients)
+    direct = plan.projected_direct(inputs, integral_device="gpu")
+    j, k = direct.get_jk(density, screening_threshold=0.)
+    return .5 * jnp.vdot(density, j - .5*k)
+
+value, d_coeff = jax.jit(jax.value_and_grad(energy))(p.coefficients)
+```
+
+The example holds the density fixed. Use `integral_device="cpu"` on a
+CPU-only installation. GPU calls require the native CUDA direct extension.
+The projected path stores primitive AO matrices and a contraction map.
+Screening applies to primitive shells, so use zero cutoff for exact
+comparisons with contracted J/K. Ordinary SCF and `plan.get_jk` retain
+the contracted implementation.
+
+## Standalone Coulomb potentials
+
+`plan.evaluate("rinv", p, origin=origin, zeta=None, integral_device="gpu")`
+evaluates a point potential at a three-vector origin in Bohr. A finite
+positive static `zeta` in Bohr⁻² selects a Gaussian source. The CUDA
+path covers s–g in Cartesian and real spherical representations, including
+coordinate and origin derivatives. The single-origin default `"auto"`
+follows the execution backend for supported shells. The Cartesian grid
+helper `integrals.rinv_matrices` keeps its CPU default for existing local
+HFX consumers. Pass `integral_device="gpu"` explicitly for tiled device
+evaluation. This standalone option does not enable strict local HFX or ECP.
 
 ## Explicit molecular density fitting
 
