@@ -19,3 +19,13 @@ def emit(label, value):
           name=label, value=a.tolist(), device=str(getattr(ready, "device", "host")))),
           flush=True)
     return ready
+
+
+def run_fitted(mf, auxbasis):
+    """Use the requested RI layout in opt-in cross-process comparisons."""
+    storage = os.getenv("GRADSCF_MATRIX_STORAGE", "auto")
+    mf.integral_storage = storage
+    mf.density_fit(auxbasis).run()
+    if storage in ("device", "packed"):
+        assert mf._scf_inputs.df_factors.ndim == (2 if storage == "packed" else 3)
+    return mf

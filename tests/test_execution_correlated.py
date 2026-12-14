@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from gradscf import cc, ci, fci, gto, mc, mp, scf
-from _method_metrics import emit
+from _method_metrics import emit, run_fitted
 
 
 _MODE = os.environ.get("GRADSCF_MATRIX_MODE")
@@ -24,10 +24,10 @@ _H5 = _H4 + "; H -.6 .3 9.7"
 def _reference(spin):
     assert _MODE in {"cpu", "strict", "hybrid"}
     mol = gto.M(atom=_H5 if spin else _H4, unit="Bohr", basis="sto-3g", cart=False, spin=spin)
-    mf = (scf.UHF if spin else scf.RHF)(
+    mf = run_fitted((scf.UHF if spin else scf.RHF)(
         mol, execution_device="gpu" if _MODE == "strict" else _MODE, strict_gpu=_MODE == "strict",
         conv_tol=1.e-12, conv_tol_grad=1.e-9, conv_tol_density=1.e-10, max_cycle=100,
-    ).density_fit("def2-universal-jkfit").run()
+    ), "def2-universal-jkfit")
     assert mf.converged and mf.mo_coeff.dtype == jnp.float64
     assert mf.mo_coeff.device.platform == ("cpu" if _MODE == "cpu" else "gpu")
     assert mf._scf_inputs.df_factors.device == mf.mo_coeff.device

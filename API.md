@@ -139,10 +139,29 @@ In explicit auxiliary RI, `integral_storage` controls the whitened factors.
   or UHF/UKS. Restricted RI-MP2 can project occupied–virtual factors in
   tiles. Its Qov output must fit on the device. General reference export,
   moving-basis derivatives and unrestricted host-factor MP2 are unsupported.
-- `"auto"` chooses a fitting layout in that order under managed budgets.
-  Host residency is only considered for eligible fixed hybrid inputs.
-  Explicit storage choices that exceed the budget fail without changing
-  the requested physical model.
+- `"auto"` checks the remaining workspace after SCF history, grid and
+  direct-exchange reservations. Explicit GPU and hybrid plans prefer
+  packed storage for RI-J when it fits and costs no more workspace than
+  dense storage. RI-K favors dense factors for repeated contractions.
+  If the estimated dense peak leaves less than one additional full
+  factor table free for layout conversions or compiler work, the planner
+  prefers packed factors when feasible. Host residency is considered only
+  for eligible fixed hybrid inputs. Explicit storage choices are respected
+  or rejected before construction when the estimate exceeds the budget.
+
+CUDA metric whitening partitions large right-hand sides by AO-pair
+columns. The device solve uses the transposed equation to avoid a full
+table layout conversion. Exchange from a general density is also tiled
+on CUDA, including the fallback for inconsistent orbital hints. Packed
+Coulomb contractions operate on triangular pairs. The exchange step
+expands only the current auxiliary panel. Resident J/K targets 256 MiB
+per panel and host streaming targets 64 MiB, both capped at 64 rows.
+These are workspace estimates. Device allocator, compiler and driver
+memory can raise measured process peaks above the estimate.
+
+For repeated calculations with ample GPU memory, compare the explicit
+`"device"` and `"packed"` options on the actual workflow. Their first
+execution and steady-state timings can favor different layouts.
 
 Hybrid fixed RI fits primitive integrals in auxiliary-shell panels to the
 available host workspace. The complete metric and one packed factor table

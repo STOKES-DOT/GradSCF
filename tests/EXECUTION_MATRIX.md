@@ -28,6 +28,17 @@ do
 done
 ```
 
+Set `GRADSCF_MATRIX_STORAGE=packed` or `device` to compare triangular
+and dense RI on the same orbital and auxiliary bases. Explicit storage
+enables def2-universal-jkfit on the supported mean-field and TD cases.
+ROHF, ROKS and CAM-B3LYP keep their direct references. The small GW
+examples use weigend. Set the variable to `auto` for automatic RI
+selection or leave it unset for the original direct mean-field matrix.
+The RI helper checks that each explicitly requested representation was
+actually produced. Use `tests/test_packed_ri_response.py` and
+`tests/integrals/test_ri_whitening.py` for dense-reference derivatives,
+including metric response, empty spin channels and partial final panels.
+
 For short allocations, run each file separately. Split the correlated file with
 `-k 'test_mp or test_singles or test_truncated_ci'` and its complement.
 Use `-s` to retain the JSON records marked `METHOD`, `SHELL`, `RANGE` and `RINV`.

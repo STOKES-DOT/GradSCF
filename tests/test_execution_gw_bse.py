@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from gradscf import bse, gto, gw, scf
-from _method_metrics import emit
+from _method_metrics import emit, run_fitted
 
 
 _MODE = os.environ.get("GRADSCF_MATRIX_MODE")
@@ -24,10 +24,10 @@ def _reference(spin):
     # H2 singlet and asymmetric H3 doublet with virtuals in both spin blocks.
     atom = "H 0 0 0; H 0 0 1.4" + ("; H .1 0 4.4" if spin else "")
     mol = gto.M(atom=atom, unit="Bohr", basis="sto-3g", spin=spin, cart=False)
-    mf = (scf.UHF if spin else scf.RHF)(
+    mf = run_fitted((scf.UHF if spin else scf.RHF)(
         mol, execution_device="gpu" if _MODE == "strict" else _MODE, strict_gpu=_MODE == "strict",
         conv_tol=1.e-11, conv_tol_density=1.e-9, conv_tol_grad=1.e-8, max_cycle=100,
-    ).density_fit("weigend").run()
+    ), "weigend")
     assert mf.converged and mf.mo_coeff.device.platform == ("cpu" if _MODE == "cpu" else "gpu")
     assert mf._scf_inputs.df_factors.device == mf.mo_coeff.device
     return mf
