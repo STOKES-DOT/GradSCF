@@ -29,16 +29,16 @@ def run_restricted_scf(
     *, h, s, x, energy_and_fock_builder, cfg, mo_occ_fixed, diis_basis,
     skip_first_fock_damping, density, mo_coeff, mo_occ, mo_energy, raw_fock,
     j_mat, k_mat, force_density_damping=False, density_convergence_tol=None,
-    eigenvalue_jitter=0., refresh_on_convergence=False, store_iterates=True,
+    eigenvalue_jitter=0., refresh_on_convergence=False, store_iterates=True, prepare=None,
 ):
     """Adapt restricted Fock data and optional iterate histories to solve_scf."""
     use_fock_damping = jnp.finfo(h.dtype).bits >= 64 and not force_density_damping
 
-    def evaluate(dm, coeff, energies, previous):
+    def evaluate(dm, coeff, energies, previous, *shared):
         old_density, old_j, old_k = ((None, None, None) if previous is None
                                     else (previous.density, previous.aux[1], previous.aux[2]))
         energy, xc, fock, coulomb, exchange = energy_and_fock_builder(
-            dm, coeff, mo_occ, energies, old_density, old_j, old_k)
+            dm, coeff, mo_occ, energies, old_density, old_j, old_k, *shared)
         return energy, fock, (xc, coulomb, exchange)
 
     config = SCFConfig(
@@ -54,7 +54,7 @@ def run_restricted_scf(
         refresh_on_convergence=refresh_on_convergence or cfg.jk_backend == "direct")
     zero = jnp.asarray(0., dtype=h.dtype)
     initial = SCFState(density, mo_coeff, mo_energy, zero, raw_fock, (zero, j_mat, k_mat))
-    result = solve_scf(initial, evaluate=evaluate,
+    result = solve_scf(initial, evaluate=evaluate, prepare=prepare,
         diagonalize=lambda f: _diagonalize_fock(f, x, eigenvalue_jitter=eigenvalue_jitter),
         density_from_coeff=lambda c: _build_density_from_occ(c, mo_occ_fixed),
         diis_error=lambda f, state: orthonormal_diis_error(f, state.density, s, diis_basis),
@@ -73,7 +73,7 @@ def run_unrestricted_scf(
     overlap, max_cycle, damping, conv_tol=None, conv_tol_density,
     conv_tol_grad=1e-7, orthogonalization_eps, convergence_metric="energy_and_residual",
     level_shift=0., eigenvalue_jitter=0., iterate_selection="final", orthogonalizer=None,
-    state_evaluator=None, initial_aux=(), refresh_on_convergence=False, return_state=False,
+    state_evaluator=None, initial_aux=(), refresh_on_convergence=False, return_state=False, prepare=None,
 ):
     """Adapt fixed spin occupations; retain the historical eleven-value result.
 
@@ -88,9 +88,9 @@ def run_unrestricted_scf(
     dtype = jnp.asarray(density_spin).dtype
     occupations = jnp.asarray(mo_occ_spin, dtype=dtype)
 
-    def evaluate(dm, coeff, energies, previous):
+    def evaluate(dm, coeff, energies, previous, *shared):
         if state_evaluator is not None:
-            return state_evaluator(dm, coeff, energies, previous)
+            return state_evaluator(dm, coeff, energies, previous, *shared)
         values = fock_builder(dm, coeff, energies)
         energy = values[2] if len(values) == 3 else jnp.asarray(jnp.nan, dtype=dtype)
         return energy, values[1], ()
@@ -103,7 +103,7 @@ def run_unrestricted_scf(
         damping=float(damping), energy_only=convergence_metric == "energy",
         refresh_on_convergence=bool(refresh_on_convergence))
     initial = SCFState(density_spin, mo_coeff_spin, mo_energy_spin, energy, raw, initial_aux)
-    result = solve_scf(initial, evaluate=evaluate,
+    result = solve_scf(initial, evaluate=evaluate, prepare=prepare,
         diagonalize=jax.vmap(lambda f: _diagonalize_fock(f, x, eigenvalue_jitter=eigenvalue_jitter)),
         density_from_coeff=lambda c: jax.vmap(_build_density_from_occ)(c, occupations),
         diis_error=lambda f, state: jax.vmap(

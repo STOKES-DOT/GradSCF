@@ -454,6 +454,7 @@ def _raw_fock_and_energy_for_state(
     nocc_a: int | None = None,
     nocc_b: int | None = None,
     jk_matrices: tuple[Array, Array, Array] | None = None,
+    prepared_xc=None,
 ) -> tuple[Array, Array, Array | None, Array | None]:
     if not compute_potential and bound_xc is not None:
         raise NotImplementedError("Energy-only evaluation is limited to the classic orbital objective.")
@@ -484,12 +485,14 @@ def _raw_fock_and_energy_for_state(
     include_hf_energy = bound_xc is None
     if bound_xc is None:
         alpha_eff = jnp.asarray(1.0 if rsh is not None else alpha, dtype=h.dtype)
-        xc_energy, potential = _unrestricted_xc_energy_and_matrices(
-            density_a=density_a, density_b=density_b, ao=ao, ao_deriv1=ao_deriv1,
-            weights=weights, cfg=cfg, xc_kind=xc_kind, grid_ao=grid_ao,
-            compute_potential=compute_potential,
-            mo_coeff_a=mo_coeff_a, mo_coeff_b=mo_coeff_b, mo_occ_a=mo_occ_a, mo_occ_b=mo_occ_b,
-            nocc_a=nocc_a, nocc_b=nocc_b)
+        if prepared_xc is None:
+            prepared_xc = _unrestricted_xc_energy_and_matrices(
+                density_a=density_a, density_b=density_b, ao=ao, ao_deriv1=ao_deriv1,
+                weights=weights, cfg=cfg, xc_kind=xc_kind, grid_ao=grid_ao,
+                compute_potential=compute_potential,
+                mo_coeff_a=mo_coeff_a, mo_coeff_b=mo_coeff_b, mo_occ_a=mo_occ_a, mo_occ_b=mo_occ_b,
+                nocc_a=nocc_a, nocc_b=nocc_b)
+        xc_energy, potential = prepared_xc
     else:
         molecule_state = _molecule_like_state_for_bound_xc(
             density_a=density_a,
@@ -734,7 +737,7 @@ def run_uks_from_integrals(
         mo_coeff_b_arg: Array,
         mo_energy_a_arg: Array,
         mo_energy_b_arg: Array,
-        jk_matrices=None,
+        jk_matrices=None, prepared_xc=None,
     ) -> tuple[Array, Array, Array, Array]:
         return _raw_fock_and_energy_for_state(
             density_a=density_a_arg,
@@ -762,6 +765,7 @@ def run_uks_from_integrals(
             dispersion_energy=dispersion_energy,
             direct_basis=direct_basis if cfg.jk_backend == "direct" or cfg.only_dfj else None,
             grid_ao=grid_ao, nocc_a=nalpha, nocc_b=nbeta, jk_matrices=jk_matrices,
+            prepared_xc=prepared_xc,
         )
 
     incremental = direct_basis is not None and (cfg.jk_backend == "direct" or cfg.only_dfj)
@@ -770,7 +774,14 @@ def run_uks_from_integrals(
         energy, xc, fa, fb = eval_state(*density_spin, *mo_coeff_spin, *mo_energy_spin)
         return energy, jnp.stack([fa, fb]), (xc, (), jnp.asarray(True))
 
-    def evaluate_incremental(density_spin, mo_coeff_spin, mo_energy_spin, previous):
+    def prepare_xc(dm, coeff, energies):
+        return _unrestricted_xc_energy_and_matrices(
+            density_a=dm[0], density_b=dm[1], ao=ao, ao_deriv1=ao_deriv1,
+            weights=weights, cfg=cfg, xc_kind=xc_kind, grid_ao=grid_ao,
+            compute_potential=True, mo_coeff_a=coeff[0], mo_coeff_b=coeff[1],
+            mo_occ_a=mo_occ_a, mo_occ_b=mo_occ_b, nocc_a=nalpha, nocc_b=nbeta)
+
+    def evaluate_incremental(density_spin, mo_coeff_spin, mo_energy_spin, previous, prepared_xc=None):
         from ..integrals.backends.native.jk import NativeDirectBasis
         delta = density_spin if previous is None else density_spin - previous.density
         # Dynamic S selects the subset; native rules handle its indicator response.
@@ -787,7 +798,7 @@ def run_uks_from_integrals(
             matrices = [current + last for current, last in zip(matrices, previous.aux[1])]
         matrices = tuple(matrices)
         energy, xc, fa, fb = eval_state(*density_spin, *mo_coeff_spin, *mo_energy_spin,
-                                       jk_matrices=matrices)
+                                       jk_matrices=matrices, prepared_xc=prepared_xc)
         return energy, jnp.stack([fa, fb]), (xc, matrices, jnp.asarray(previous is None))
 
     evaluator = evaluate_incremental if incremental else evaluate_plain
@@ -829,6 +840,7 @@ def run_uks_from_integrals(
         level_shift=float(cfg.level_shift),
         iterate_selection="best_rms",
         orthogonalizer=x, state_evaluator=evaluator,
+        prepare=prepare_xc if incremental and bound_xc is None else None,
         initial_aux=seed[2], refresh_on_convergence=incremental, return_state=True,
     )
     density_a, density_b = density_spin[0], density_spin[1]
