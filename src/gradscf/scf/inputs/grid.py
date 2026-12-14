@@ -193,11 +193,13 @@ def _scf_operator_reservation(df_factors=None, direct_basis=None, with_k=False,
             return None
         if len(shape) == 2 and min(shape) > 0:
             from math import isqrt
+            from gradscf.integrals.molecular.host_ri import HostRIFactors
             from gradscf.integrals.molecular.jk import packed_df_workspace_bytes
             n = (isqrt(8*shape[1]+1)-1)//2
             if n*(n+1)//2 != shape[1]:
                 return None
-            reserve = packed_df_workspace_bytes(n, shape[0], itemsize=item, with_k=with_k and not only_dfj)
+            reserve = packed_df_workspace_bytes(n, shape[0], itemsize=item, with_k=with_k and not only_dfj,
+                                                host=isinstance(df_factors, HostRIFactors))
         elif len(shape) == 3 and shape[1] == shape[2] and min(shape) >= 0:
             reserve = 2 * shape[0] * item
             if with_k and not only_dfj:

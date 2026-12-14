@@ -201,3 +201,47 @@ def test_host_ri_implicit_rhf_density_response_vs_reconverged_fd():
     np.testing.assert_allclose(value, zero, atol=1.e-12, rtol=0.)
     np.testing.assert_allclose(slope, (plus-minus)/(2*delta), atol=1.e-8, rtol=0.)
     np.testing.assert_allclose(curvature, (plus+minus-2*zero)/delta**2, atol=1.e-7, rtol=0.)
+
+
+def test_dense_exchange_tiled_fallback_matches_values_and_response(monkeypatch):
+    # Force the CUDA branch on CPU so its transposes also run in CPU-only CI.
+    p, c, _, dm = _problem()
+    b = density_fitting.unpack_factors(p[:17], len(c))
+    d = dm[0] + .13*c
+    monkeypatch.setattr(jk, "_DF_TILE_BYTES", 5*d.nbytes)
+    monkeypatch.setattr(jax.lax, "platform_dependent",
+                        lambda *xs, cuda, default: cuda(*xs))
+
+    def reference(factors, density):
+        return jnp.einsum("Qpr,rs,Qqs->pq", factors, density, factors)
+
+    def evaluate(apply):
+        def loss(factors, density):
+            k = apply(factors, density)
+            return jnp.sin(k).sum(), k
+
+        return jax.jit(lambda x, y: jax.jvp(
+            jax.value_and_grad(loss, (0, 1), has_aux=True),
+            (x, y), (jnp.cos(x), jnp.sin(y))))(b, d)
+
+    _check(evaluate(jk._density_exchange), evaluate(reference))
+    _check(jk._density_exchange(b, d+1j*c), reference(b, d+1j*c))
+
+
+def test_packed_exchange_budget_distinguishes_host_and_resident():
+    from gradscf.scf import ExecutionPlan
+    from gradscf.scf.inputs.grid import scf_operator_workspace_bytes
+
+    n, q = 576, 2712
+    stream = jk.packed_df_workspace_bytes(n, q, host=True)
+    resident = jk.packed_df_workspace_bytes(n, q)
+    assert stream < resident
+    assert jk._packed_df_layout(n, q, 8, True, host=True)[0] == 10
+    assert jk._packed_df_layout(n, q, 8, True)[0] == 40
+    costs = ExecutionPlan("hybrid").ri_costs(n, q)
+    assert costs["packed"] == q*n*(n+1)//2*8 + resident
+    assert costs["host"] == stream
+    # Check the grid planner without allocating the giant packed table.
+    from types import SimpleNamespace
+    factors = SimpleNamespace(shape=(q, n*(n+1)//2), dtype=np.float64)
+    assert scf_operator_workspace_bytes(df_factors=factors, with_k=True) == resident

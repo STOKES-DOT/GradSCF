@@ -169,8 +169,7 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
     # device-resident RI factors or force an avoidable transfer per SCF step.
     layout = "device"
     managed_ri = auxiliary_nao is not None and policy is not None and (
-        policy.mode == "hybrid" or policy.strict_gpu or policy.integral_storage != "auto"
-        or policy.max_gpu_memory is not None)
+        policy.compute_device == "gpu" or policy.integral_storage != "auto")
     if integral_device == "gpu":
         from gradscf.integrals._native import register_integrals
         if max(top.angular_momenta) > 4:
@@ -197,7 +196,8 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
             else:
                 from gradscf.integrals.molecular.host_ri import host_ri_rows
                 host_rows = host_ri_rows(top.nao, aux_top, host_available)
-        ri_options = dict(allow_host=allow_host, itemsize=itemsize, spin_channels=channels)
+        ri_options = dict(allow_host=allow_host, itemsize=itemsize, spin_channels=channels,
+                          with_k=not only_dfj and abs(recipe.exact_exchange.full_range) > 1.e-14)
         costs = policy.ri_costs(top.nao, auxiliary_nao, **ri_options)
     elif cfg.jk_backend == "df":
         fixed_workspace = _eri_workspace_bytes(top.nao, cfg, mode=mode, rsh=rsh,

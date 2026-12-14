@@ -90,3 +90,43 @@ def test_cuda_workspace_matches_static_pair_schedule():
     assert jk.cuda_jk_workspace_bytes(top, 1e-8) > device
     basis = NativeDirectBasis(plan, p, integral_device="gpu")
     assert _scf_operator_reservation(direct_basis=basis) == (device, 0)
+
+
+@pytest.mark.parametrize("mode", ["gpu", "hybrid"])
+def test_auto_ri_accounts_for_exchange_pressure_and_respects_overrides(mode):
+    from dataclasses import replace
+
+    plan = scf.ExecutionPlan(mode, strict_gpu=mode == "gpu")
+    n, q = 384, 1808
+    f = 8*q*n*n
+    costs = plan.ri_costs(n, q)
+    assert plan.ri_layout(n, q, 5*f)[0] == "device"
+    # Even if the nominal dense peak fits, leave space for a layout copy.
+    assert plan.ri_layout(n, q, costs["device"]+f-1)[0] == "packed"
+    assert plan.ri_layout(n, q, costs["device"]+f)[0] == "device"
+    assert plan.ri_layout(n, q, 5*f, with_k=False)[0] == "packed"
+    for layout in ("device", "packed"):
+        explicit = replace(plan, integral_storage=layout)
+        size = costs[layout]
+        assert explicit.ri_layout(n, q, size) == (layout, size)
+        with pytest.raises(ValueError, match="budget"):
+            explicit.ri_layout(n, q, size-1)
+    if mode == "gpu":
+        from gradscf.integrals.molecular.density_fitting import ri_whitening_workspace_bytes
+        assert costs["packed"] == ri_whitening_workspace_bytes(q, n*(n+1)//2)
+        with pytest.raises(ValueError, match="budget"):
+            plan.ri_layout(n, q, costs["packed"]-1)
+    else:
+        assert plan.ri_layout(n, q, costs["packed"]-1)[0] == "host"
+        with pytest.raises(ValueError, match="budget"):
+            plan.ri_layout(n, q, costs["packed"]-1, allow_host=False)
+
+
+def test_ri_j_only_and_cpu_costs_preserve_device_contract():
+    cpu = scf.ExecutionPlan("cpu")
+    assert cpu.ri_layout(192, 904, 4_000_000_000, with_k=False)[0] == "device"
+    gpu = scf.ExecutionPlan("gpu")
+    assert gpu.ri_layout(288, 1356, 8_000_000_000, with_k=False)[0] == "packed"
+    assert gpu.ri_layout(288, 1356, 8_000_000_000, with_k=True)[0] == "device"
+    assert gpu.ri_layout(576, 2712, 23_000_000_000)[0] == "packed"
+    assert "host" not in scf.ExecutionPlan("hybrid").ri_costs(512, 2048, allow_host=False)
