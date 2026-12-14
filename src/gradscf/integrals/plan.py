@@ -84,6 +84,23 @@ class IntegralPlan:
         )
         return overlap, kinetic, nuclear, dipole
 
+    def projected_direct(self, parameters, *, integral_device="auto"):
+        """Direct J/K with explicit contraction-coefficient response.
+
+        For fixed exponents, differentiate both density and output projections
+        in JAX. Primitive integrals follow integral_device and never form a
+        four-index tensor. Use zero screening for parity with contracted J/K.
+        Storage and cost now scale with the primitive AO count. The regular
+        get_jk path does not pay for this opt-in basis response.
+        """
+        from .basis.contraction import _single_primitive_shells, contraction_matrix
+        from .backends.native.jk import NativeDirectBasis, ProjectedNativeDirectBasis
+
+        transform = contraction_matrix(self.topology, parameters)
+        primitive, raw = _single_primitive_shells(self.topology, parameters)
+        direct = NativeDirectBasis(make_plan(primitive), raw, integral_device=integral_device)
+        return ProjectedNativeDirectBasis(direct, transform)
+
     def get_jk(self, parameters, density, *, screening_threshold=0., workers=1,
                with_j=True, with_k=True, omega=0., private_output_bytes=None, screen_density=None,
                integral_device="auto", _inputs=None):
@@ -127,8 +144,13 @@ class IntegralPlan:
                          integral_device=integral_device)
 
     def evaluate(self, operator, parameters, *, origin=None, ecps=None, aosym='s1', omega=0.0,zeta=None,
-                 shell_slice=None):
+                 shell_slice=None, integral_device="auto"):
         """Bind current values and evaluate an operator.
+
+        For standalone Rinv, `integral_device` selects the host libcint
+        engine ("cpu"), the CUDA-resident s–g recurrence ("gpu"), or the
+        corresponding native route at execution ("auto"). Use static
+        zeta in Bohr**-2, None or +inf for a point, zero for a zero matrix.
 
         Reference one-electron calls skip ERI layouts. Reference eager ERI
         calls still rebuild their layouts when binding the current parameters.
@@ -144,6 +166,8 @@ class IntegralPlan:
         quartets. On CUDA, bounded windows/products use the CPU shell engine.
         """
         omega = _validate_omega(omega)
+        if operator != "rinv" and integral_device != "auto":
+            raise ValueError("Explicit integral_device in evaluate applies only to rinv.")
         if shell_slice is not None:
             if operator != "eri":
                 raise ValueError("shell_slice applies only to ERI.")
@@ -182,18 +206,15 @@ class IntegralPlan:
                 raise ValueError("Integral origin must have shape (3,).")
         if operator == "dipole" and origin is None:
             origin = self._dipole_origin(parameters)
-        if operator=='rinv' and origin is None:
-            raise ValueError('rinv requires an explicit origin.')
+        if operator == "rinv":
+            if origin is None:
+                raise ValueError("rinv requires an explicit origin.")
+            from .libcint import _rinv
+            return _rinv(self, parameters, origin, zeta, integral_device)
         coords = jnp.concatenate([parameters.nuclear_coords, parameters.centers], axis=0)
         origin = jnp.zeros(3, dtype=jnp.float64) if origin is None else origin
         if operator != "eri":
             operands = self._direct_inputs(parameters)
-            if operator=='rinv':
-                from .libcint import static_zeta
-                width,zero=static_zeta(zeta)
-                if zero:return jnp.zeros((self.topology.nao,)*2,dtype=jnp.float64)
-                env, coefficients, exponents = operands
-                operands = env.at[7].set(width), coefficients, exponents
             return self._evaluate_one_electron(operator, operands, coords, origin)
         fixed = replace(parameters, centers=jnp.zeros_like(parameters.centers),
                         nuclear_coords=jnp.zeros_like(parameters.nuclear_coords))

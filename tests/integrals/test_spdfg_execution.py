@@ -133,10 +133,9 @@ def test_spdfg_blocks_and_geometry(cart):
 
 @pytest.mark.parametrize("cart", [True, False], ids=["cartesian", "spherical"])
 def test_rinv_high_shell_point_and_gaussian(cart):
-    """The standalone Rinv interface uses CPU libcint, including the hybrid bridge."""
+    """All 25 angular pairs, independent source motion and radial smoothing."""
     mode = os.getenv("GRADSCF_MATRIX_MODE", "cpu")
-    if mode == "strict":
-        pytest.skip("Standalone Rinv has no strict device kernel")
+    route = {"strict": "gpu", "cpu": "cpu", "hybrid": "cpu"}[mode]
     cpu = jax.devices("cpu")[0]
     target = cpu if mode == "cpu" else jax.devices("gpu")[0]
     with jax.default_device(cpu):
@@ -149,9 +148,9 @@ def test_rinv_high_shell_point_and_gaussian(cart):
         x += rng.normal(scale=.12, size=x.shape)
         u = rng.normal(scale=.1, size=x.shape)
 
-        def evaluate(p, y):
+        def evaluate(p, y, device="cpu"):
             updated = replace(p, centers=y[:-1])
-            return tuple(plan.evaluate("rinv", updated, origin=y[-1], zeta=z)
+            return tuple(plan.evaluate("rinv", updated, origin=y[-1], zeta=z, integral_device=device)
                          for z in (None, .16))
 
         values = evaluate(p, x)
@@ -159,8 +158,13 @@ def test_rinv_high_shell_point_and_gaussian(cart):
         slope = jax.tree.map(lambda plus, minus: (plus-minus)/(2*h),
                              evaluate(p, x+h*u), evaluate(p, x-h*u))
     with jax.default_device(target):
-        fn = jax.jit(lambda p, y, v: jax.jvp(lambda z: evaluate(p, z), (y,), (v,)))
-        actual, direction = fn(*jax.device_put((p, x, u), target))
+        fn = jax.jit(lambda p, y, v: jax.jvp(lambda z: evaluate(p, z, route), (y,), (v,)))
+        args = jax.device_put((p, x, u), target)
+        lowered = fn.lower(*args)
+        hlo = lowered.as_text().lower()
+        assert ("callback" in hlo) == (mode == "hybrid")
+        assert ("gradscf_integrals_cpu" in hlo) == (mode == "cpu")
+        actual, direction = lowered.compile()(*args)
     for op, val, ref, jv, fd in zip(("point", "gaussian"), actual, values, direction, slope, strict=True):
         assert val.device == jv.device == target
         print("RINV", json.dumps(dict(mode=mode, cart=cart, operator=op,

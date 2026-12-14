@@ -87,3 +87,20 @@ def test_split_keeps_input_precision_and_constant_placeholders():
         _, _, n, k, _, i, j, _ = shell
         np.testing.assert_array_equal(env[i:i+n], 1.)
         np.testing.assert_array_equal(env[j:j+n*k], 0.)
+
+
+def test_shared_direct_inputs_match_both_bindings_and_independent_tangents():
+    from gradscf.integrals.backends.native.packing import direct_and_one_electron
+
+    top, p = integrals.prepare_basis("H 0 0 0; H .3 .1 .7; O -.2 0 .1", "def2-svp")
+    plan = integrals.make_plan(top)
+    separate = lambda q: (plan._direct_inputs(q), plan.pack(q)[2])
+    combined = lambda q: direct_and_one_electron(plan, q)
+    u = jax.tree.map(jnp.zeros_like, p)
+    u = replace(u, coefficients=(jnp.ones_like(p.coefficients[0]), *u.coefficients[1:]),
+                centers=jnp.ones_like(u.centers))
+    for fn in (lambda f: f(p), lambda f: jax.jvp(f, (p,), (u,))):
+        expected = jax.tree.leaves(fn(separate))
+        actual = jax.tree.leaves(fn(combined))
+        for a, b in zip(expected, actual, strict=True):
+            np.testing.assert_allclose(a, b, atol=1.e-12, rtol=1.e-12)

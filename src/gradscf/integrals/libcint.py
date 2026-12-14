@@ -24,6 +24,40 @@ def static_zeta(zeta):
     return value,value==0.
 
 
+def _rinv(plan, parameters, origin, zeta, integral_device, *, binding=None):
+    """Route standalone potentials while retaining live basis leaves."""
+    from .backends.native.autodiff.common import validate_integral_device
+
+    validate_integral_device(integral_device)
+    origin = jnp.asarray(origin, dtype=jnp.float64)
+    if origin.shape != (3,):
+        raise ValueError("Integral origin must have shape (3,).")
+    width, zero = static_zeta(zeta)
+    if zero:
+        return jnp.zeros((plan.topology.nao,)*2, jnp.float64)
+
+    def host(point):
+        if binding is None:
+            env, c, a = plan._direct_inputs(parameters)
+            coords = jnp.concatenate((parameters.nuclear_coords, parameters.centers))
+        else:
+            _, _, env, coords, c, a = binding._operands(True)
+        operands = env.at[7].set(width), c, a
+        return plan._evaluate_one_electron("rinv", operands, coords, point)
+
+    limit = max(plan.topology.angular_momenta)
+    if integral_device == "cpu" or (integral_device == "auto" and limit > 4):
+        return host(origin)
+
+    def device(point):
+        from .backends.native.one_electron import rinv
+        return rinv(plan, parameters, point, width,
+                    weighted=None if binding is None else binding._weighted())
+
+    return jax.lax.platform_dependent(origin, cuda=device,
+                                      default=host if integral_device == "auto" else None)
+
+
 @dataclass(frozen=True)
 class CartesianBinding:
     plan: object
@@ -40,10 +74,14 @@ class CartesianBinding:
     def ordered(self):
         return self.selection==tuple(range(self.plan.topology.nao))
 
+    def _weighted(self):
+        p = self.parameters
+        return tuple(c * radial_primitive_norm(l, a)[:, None]
+                     for l, a, c in zip(self.plan.topology.angular_momenta, p.exponents, p.coefficients))
+
     def _operands(self,separate_parameters):
-        p=self.parameters;top=self.plan.topology
-        weighted=tuple(c*radial_primitive_norm(l,a)[:,None]
-                       for l,a,c in zip(top.angular_momenta,p.exponents,p.coefficients))
+        p=self.parameters
+        weighted=self._weighted()
         fixed=replace(p,centers=jnp.zeros_like(p.centers),nuclear_coords=jnp.zeros_like(p.nuclear_coords))
         if separate_parameters:
             fixed=replace(fixed,exponents=tuple(jnp.ones_like(a) for a in p.exponents))
@@ -53,6 +91,15 @@ class CartesianBinding:
         coords=jnp.concatenate((p.nuclear_coords,p.centers))
         return atm,bas,env,coords,jnp.concatenate(tuple(c.T.ravel() for c in weighted)),jnp.concatenate(p.exponents)
 
+    def rinv(self, origin, zeta=None, *, integral_device="auto"):
+        return self._select(_rinv(self.plan, self.parameters, origin, zeta, integral_device, binding=self))
+
+    def _select(self, value):
+        if self.ordered:
+            return value
+        ids = jnp.asarray(self.selection)
+        return value[..., ids[:, None], ids[None, :]]
+
     def evaluate(self,operator,*,origin=None,zeta=None,aosym='s1',shell_slice=None):
         if operator == 'nuclear' and not self.integer_nuclear_weights:
             weights = self.nuclear_weights
@@ -60,7 +107,7 @@ class CartesianBinding:
                 raise ValueError('Nuclear weights must be finite.')
             if not len(weights):
                 return jnp.zeros((len(self.selection),)*2, dtype=jnp.float64)
-            potentials = jax.lax.map(lambda point: self.evaluate('rinv', origin=point),
+            potentials = jax.lax.map(lambda point: self.rinv(point, integral_device="cpu"),
                                      self.parameters.nuclear_coords)
             return -jnp.einsum('a,aij->ij', weights, potentials)
         if operator=='eri':
@@ -94,34 +141,25 @@ class CartesianBinding:
                     raise ValueError('Dipole without explicit origin requires nonzero nuclear charges.')
                 origin=charges@self.parameters.nuclear_coords/jnp.sum(charges)
             else:origin=jnp.zeros(3)
+        if operator=='rinv':
+            return self.rinv(origin,zeta)
         from .backends.native.autodiff.evaluation import evaluate_differentiable
         atm,bas,env,coords,coefficients,exponents=self._operands(True)
-        if operator=='rinv':
-            width,zero=static_zeta(zeta)
-            if zero:return jnp.zeros((len(self.selection),)*2,dtype=jnp.float64)
-            env=env.at[7].set(width)
         value=evaluate_differentiable(operator,atm,bas,env,coefficients,coords,
             jnp.asarray(origin,dtype=jnp.float64),self.plan.topology.nao,cart=True,exponents=exponents)
-        if self.ordered:return value
-        ids=jnp.asarray(self.selection)
-        return value[...,ids[:,None],ids[None,:]]
+        return self._select(value)
 
-    def direct(self):
-        """Project shell-direct primitive J/K without a primitive four-tensor."""
-        from .basis.contraction import primitive_basis
-        from .backends.native.jk import NativeDirectBasis,ProjectedNativeDirectBasis
-        top=self.plan.topology;p=self.parameters
-        primitive,parameters=primitive_basis(top,p)
-        angular=tuple((l+1)*(l+2)//2 for l in top.angular_momenta)
-        rows=sum(n*m for n,m in zip(top.primitive_counts,angular))
-        transform=jnp.zeros((rows,top.nao),dtype=jnp.float64)
-        start=stop=0
-        for m,c in zip(angular,p.coefficients):
-            block=jnp.kron(c,jnp.eye(m))
-            transform=transform.at[start:start+block.shape[0],stop:stop+block.shape[1]].set(block)
-            start+=block.shape[0];stop+=block.shape[1]
-        return ProjectedNativeDirectBasis(NativeDirectBasis(make_plan(primitive),parameters),
-                                         transform[:,jnp.asarray(self.selection)])
+    def direct(self, *, integral_device="auto"):
+        """Project the existing Cartesian coefficients without renormalizing."""
+        from .basis.contraction import _single_primitive_shells, contraction_matrix, primitive_basis
+        from .backends.native.jk import NativeDirectBasis, ProjectedNativeDirectBasis
+        top, p = self.plan.topology, self.parameters
+        # Preserve the existing shell grouping and screening for legacy callers.
+        expand = _single_primitive_shells if integral_device == "gpu" else primitive_basis
+        primitive, parameters = expand(top, p)
+        transform = contraction_matrix(top, p, normalize=False)
+        direct = NativeDirectBasis(make_plan(primitive), parameters, integral_device=integral_device)
+        return ProjectedNativeDirectBasis(direct, transform[:, jnp.asarray(self.selection)])
 
 
 def bind_cartesian(basis,*,atom_coords=None,atom_charges=None):

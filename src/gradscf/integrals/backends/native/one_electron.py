@@ -1,4 +1,4 @@
-"""FP64 device-resident Gaussian moments for point-nucleus molecular SCF.
+"""FP64 device-resident Gaussian moments for molecular SCF and standalone Rinv.
 
 The static metadata uses libcint AO order. All live exponents, normalized
 contractions, nuclear positions and floating centers remain JAX operands.
@@ -58,22 +58,33 @@ def _indices(degree):
     return np.array(xyz, np.int32).T, np.array(steps, np.int32).reshape(-1, 4).T
 
 
-def _attraction(p, center, e, nuclei, charges):
-    if not len(charges):
+def _attraction(p, center, e, nuclei, charges, zeta=None):
+    if zeta is None and not len(charges):
         return jnp.zeros_like(p)
     degree = e.shape[-1] - 1
     (i, j, k), (axis, first, power, second) = _indices(degree)
     weights = e[0, i] * e[1, j] * e[2, k]
 
+    # Fixed finite Gaussian charge. ENV[7] == 0 denotes point Coulomb.
+    # Only the Coulomb recurrence uses the reduced exponent. The AO
+    # Hermite expansion and its 2*pi/p factor use the original p.
+    rho = p
+    if zeta is not None:
+        ratio = jnp.where(zeta == 0., 1., zeta / (zeta + p))
+        rho = p * ratio
+
     def atom(coordinate):
         delta = center - coordinate
-        f = _boys(degree, p * jnp.dot(delta, delta))
+        f = _boys(degree, rho * jnp.dot(delta, delta))
         r = jnp.zeros_like(weights)
         for m in range(degree, -1, -1):
             size = (degree-m+1)*(degree-m+2)*(degree-m+3)//6 - 1
             other = delta[axis[:size]]*r[first[:size]] + power[:size]*r[second[:size]]
-            r = jnp.concatenate((jnp.reshape((-2*p)**m * f[m], (1,)), other))
+            r = jnp.concatenate((jnp.reshape((-2*rho)**m * f[m], (1,)), other))
         return jnp.dot(r, weights)
+
+    if zeta is not None:
+        return 2*pi/p * jnp.sqrt(ratio) * atom(nuclei)
 
     # Batch nuclei as well as primitive pairs. A single atom per GPU
     # launch dominates even medium-sized molecules. Bound the Cartesian
@@ -93,7 +104,7 @@ def _attraction(p, center, e, nuclei, charges):
     return -2*pi/p * jax.lax.fori_loop(0, batches, jax.checkpoint(block), 0.)
 
 
-def _pair(limit, alpha, beta, a, b, la, lb, nuclei, charges, origin):
+def _pair(limit, alpha, beta, a, b, la, lb, nuclei, charges, origin, zeta):
     p = alpha + beta
     center = a + beta/p * (b-a)
     inv = .5 / p
@@ -113,6 +124,10 @@ def _pair(limit, alpha, beta, a, b, la, lb, nuclei, charges, origin):
     for i in range(limit):
         lowered = jnp.where(lb == i+2, e[:, 0], lowered)
         e = jnp.where((lb > i)[:, None], raise_power(e, center-b), e)
+    gaussian = jnp.exp(-alpha*beta/p * jnp.dot(a-b, a-b))
+    if zeta is not None:
+        rinv = _attraction(p, center, e, origin, charges, zeta)
+        return (gaussian * rinv)[None]
     base = e[:, 0]
     # E0 for b raised by two. The two extra coefficients beyond degree
     # 2*limit are never needed for the kinetic or dipole integral.
@@ -129,7 +144,7 @@ def _pair(limit, alpha, beta, a, b, la, lb, nuclei, charges, origin):
     if origin is not None:
         dipole = (center-origin)*overlap + volume*e1*area
         values = jnp.concatenate((values, dipole))
-    return values * jnp.exp(-alpha*beta/p * jnp.dot(a-b, a-b))
+    return values * gaussian
 
 
 @lru_cache(maxsize=32)
@@ -154,7 +169,7 @@ def _program(top, include_dipole):
     tile = min(count, 1024)
 
     @jax.jit
-    def compute(env, nuclei, origin):
+    def compute(env, nuclei, origin, zeta=None):
         centers = env[rows[:, 0, None] + np.arange(3)]
         prim = jnp.asarray(primitive)
         alpha = env[exponent]
@@ -168,13 +183,14 @@ def _program(top, include_dipole):
             i = jnp.floor((jnp.sqrt(8.*row+1.)-1.)*.5).astype(row.dtype)
             j = row - i*(i+1)//2
             a, b = prim[i], prim[j]
-            block = jax.vmap(partial(_pair, limit, nuclei=nuclei, charges=charges, origin=origin))(
+            block = jax.vmap(partial(_pair, limit, nuclei=nuclei, charges=charges, origin=origin, zeta=zeta))(
                 alpha[i], alpha[j], centers[a], centers[b], xyz[a], xyz[b])
             factor = weight[i]*weight[j] * jnp.where(i == j, .5, 1.)
             block = jnp.where((t < count)[:, None], block*factor[:, None], 0.)
             return result.at[:, a, b].add(block.T)
 
-        shape = (6 if include_dipole else 3, len(rows), len(rows))
+        outputs = 1 if zeta is not None else 6 if include_dipole else 3
+        shape = (outputs, len(rows), len(rows))
         # Retain neither per-pair moments nor a pair-by-nucleus tape in VJP.
         lower = jax.lax.fori_loop(0, (count+tile-1)//tile, jax.checkpoint(reduce_tile),
                                   jnp.zeros(shape, env.dtype))
@@ -182,16 +198,24 @@ def _program(top, include_dipole):
         if not top.cart and limit > 1:
             transform = cartesian_to_spherical(top)
             matrices = transform.T @ matrices @ transform
+        if zeta is not None:
+            return matrices[0]
         return matrices[0], matrices[1], matrices[2], matrices[3:] if include_dipole else None
 
     return compute
 
 
-def one_electron(plan, parameters, *, include_dipole, origin=None):
+def rinv(plan, parameters, origin, width, *, weighted=None):
+    """Positive Rinv. Internal width 0 denotes point Coulomb."""
+    env = (plan.pack(parameters) if weighted is None else plan._pack(parameters, weighted))[2]
+    return _program(plan.topology, False)(env, None, origin, width)
+
+
+def one_electron(plan, parameters, *, include_dipole, origin=None, _env=None):
     """Return S, T, point-nuclear attraction and optional dipole in the given frame."""
     if include_dipole and origin is None:
         origin = plan._dipole_origin(parameters)
     elif origin is not None and (not include_dipole or origin.shape != (3,)):
         raise ValueError("A three-vector origin requires include_dipole=True")
-    return _program(plan.topology, include_dipole)(
-        plan.pack(parameters)[2], parameters.nuclear_coords, origin)
+    env = plan.pack(parameters)[2] if _env is None else _env
+    return _program(plan.topology, include_dipole)(env, parameters.nuclear_coords, origin)

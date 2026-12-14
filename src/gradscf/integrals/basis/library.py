@@ -27,15 +27,17 @@ def prepare_basis(atom, basis, *, unit="Angstrom", charge=0, spin=0, cart=True):
             or np.any(charges != np.trunc(charges))):
         raise ValueError(charge_error)
 
-    def parse(blocks):
+    def parse(blocks, *, named=False):
         for block in blocks:
             l, rows = int(block[0]), block[1:]
             if not rows or not isinstance(rows[0], (list, tuple)):
                 raise ValueError("Expected nonrelativistic [l, [exponent, coefficients...], ...] shells.")
-            data = jnp.asarray(rows)
+            # Snapshot rows are host literals. Split them before device placement
+            # to avoid two compiled slices for every distinct shell shape.
+            data = np.asarray(rows) if named else jnp.asarray(rows)
             if data.ndim != 2 or data.shape[1] < 2:
                 raise ValueError("Each primitive requires an exponent and contraction coefficients.")
-            yield l, data[:, 0], data[:, 1:]
+            yield l, jnp.asarray(data[:, 0]), jnp.asarray(data[:, 1:])
 
     # Named shells share immutable leaves only within this binding. Each
     # occurrence still has a separate slot in the differentiable PyTree.
@@ -45,7 +47,7 @@ def prepare_basis(atom, basis, *, unit="Angstrom", charge=0, spin=0, cart=True):
         value = basis[symbol] if isinstance(basis, dict) else basis
         if isinstance(value, str):
             if symbol not in templates:
-                templates[symbol] = tuple(parse(load_basis_from_snapshot(value, symbol)))
+                templates[symbol] = tuple(parse(load_basis_from_snapshot(value, symbol), named=True))
             shells = templates[symbol]
         else:
             shells = parse(value)

@@ -51,14 +51,23 @@ def radial_primitive_norm(l, exponents):
     """PySCF radial primitive convention, differentiated w.r.t. exponents."""
     a = jnp.asarray(exponents)
     n = l + 1.5
-    return 1 / jnp.sqrt(math.gamma(n) / (2 * (2*a)**n))
+    return _radial_norm(a, n, math.gamma(n))
+
+
+def _radial_norm(a, order, gamma):
+    return 1 / jnp.sqrt(gamma / (2 * (2*a)**order))
 
 
 def normalized_shell_coefficients(l, exponents, coefficients):
     """Raw (nprim,nctr) coefficients -> normalized libcint environment values."""
     a, c = jnp.asarray(exponents), jnp.asarray(coefficients)
-    weighted = c * radial_primitive_norm(l, a)[:, None]
-    metric = math.gamma(l + 1.5) / (2 * (a[:, None] + a[None, :])**(l + 1.5))
+    return _normalized_radial(a, c, l + 1.5, math.gamma(l + 1.5))
+
+
+def _normalized_radial(a, c, order, gamma):
+    """One shell, with scalar radial constants that can be batched over l."""
+    weighted = c * _radial_norm(a, order, gamma)[:, None]
+    metric = gamma / (2 * (a[:, None] + a[None, :])**order)
     # Contract the metric first to avoid a batched outer product of
     # coefficient columns, even for a one-primitive shell.
     norm2 = jnp.einsum("pi,pq,qi->i", weighted, metric, weighted, optimize=[(0, 1), (0, 1)])
