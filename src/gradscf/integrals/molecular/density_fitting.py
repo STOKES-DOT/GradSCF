@@ -6,6 +6,7 @@ RI factors may also be cached at fixed exponents and projected in JAX.
 """
 
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 from numbers import Integral
 import jax
@@ -36,6 +37,11 @@ def _ri_device(destination, plan=None):
 def _check_lindep(lindep):
     if not np.isfinite(lindep) or lindep <= 0:
         raise ValueError("lindep must be finite and positive.")
+
+
+def _shell_widths(top):
+    return tuple(nc * ((l+1)*(l+2)//2 if top.cart else 2*l+1)
+                 for l, nc in zip(top.angular_momenta, top.contraction_counts))
 
 
 @dataclass(frozen=True)
@@ -211,9 +217,7 @@ class AuxiliaryPlan:
                        split=len(self.orbital.angular_momenta), integral_device=self.integral_device)
 
     def _auxiliary_shell_widths(self):
-        return tuple(nc * ((l+1)*(l+2)//2 if self.orbital.cart else 2*l+1)
-                     for l, nc in zip(self.auxiliary.angular_momenta,
-                                      self.auxiliary.contraction_counts))
+        return _shell_widths(self.auxiliary)
 
     def evaluate_geometry(self, parameters, auxiliary_parameters):
         """Return the Coulomb metric and packed 3c values with geometry AD.
@@ -369,15 +373,21 @@ class AuxiliaryPlan:
             return factor.whiten(three)
         return factor.whiten_differentiable(three)
 
-    def host_factors(self, parameters, auxiliary_parameters, *, lindep=1e-12):
-        """Return a NumPy packed fit without staging 2c or 3c arrays on GPU."""
+    def host_factors(self, parameters, auxiliary_parameters, *, lindep=1e-12, max_rows=None):
+        """Whiten fixed CPU integrals into a row-major table, optionally in panels."""
+        from .host_ri import _whiten_blocks
+
         _check_lindep(lindep)
         values = parameters, auxiliary_parameters
         if any(isinstance(v, jax.core.Tracer) for v in jax.tree_util.tree_leaves(values)):
             raise NotImplementedError("Host RI storage requires fixed geometry and basis parameters.")
         cpu = jax.devices("cpu")[0]
         with jax.default_device(cpu):
-            return self._fixed_factors(*jax.device_put(values, cpu), lindep)
+            rows = self.auxiliary.nao if max_rows is None else max_rows
+            metric, blocks = self.metric_and_blocks(*jax.device_put(values, cpu),
+                                                    max_rows=rows, lindep=lindep)
+            n = self.orbital.nao
+            return _whiten_blocks(metric, blocks, n*(n+1)//2)
 
     def factors(self, parameters, auxiliary_parameters, *, lindep=1e-12, metric_factor=None):
         """Whiten packed three-center integrals by the auxiliary Coulomb metric.
@@ -425,6 +435,7 @@ def make_auxiliary_plan(orbital, auxiliary, *, integral_device="auto"):
     return AuxiliaryPlan(orbital, auxiliary, make_plan(top), integral_device)
 
 
+@partial(jax.jit, static_argnames=("nao",))
 def unpack_factors(packed, nao):
     """Unpack only a three-index tensor, never a four-index ERI."""
     packed = jnp.asarray(packed)

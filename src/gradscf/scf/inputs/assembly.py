@@ -182,16 +182,21 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         if (cfg.jk_backend == "direct" or only_dfj) and not hasattr(
                 register_integrals(), "GradSCFLibintXJKCUDAV4"):
             raise RuntimeError("Strict direct J/K requires the CUDA v4 native library")
+    host_rows = None
     if managed_ri:
         spinor = hasattr(cfg, "collinear")
         allow_host = not spinor and not geometry_is_traced
         itemsize = 16 if spinor else 8
         channels = 2 if scf_history_matrices > 2 and not spinor else 1
         if policy.mode == "hybrid":
-            pairs = top.nao*(top.nao+1)//2
-            host_work = 8*(3*auxiliary_nao**2 + 3*auxiliary_nao*pairs)
-            if host_work > workspace_bytes(policy.max_memory, device="cpu"):
-                raise ValueError("CPU RI preparation exceeds the host max_memory budget")
+            host_available = workspace_bytes(policy.max_memory, device="cpu")
+            if geometry_is_traced:
+                pairs = top.nao*(top.nao+1)//2
+                if 8*(3*auxiliary_nao**2 + 3*auxiliary_nao*pairs) > host_available:
+                    raise ValueError("CPU RI preparation exceeds the host max_memory budget")
+            else:
+                from gradscf.integrals.molecular.host_ri import host_ri_rows
+                host_rows = host_ri_rows(top.nao, aux_top, host_available)
         ri_options = dict(allow_host=allow_host, itemsize=itemsize, spin_channels=channels)
         costs = policy.ri_costs(top.nao, auxiliary_nao, **ri_options)
     elif cfg.jk_backend == "df":
@@ -248,11 +253,18 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         from gradscf.dft.dispersion import wb97xd_dispersion_energy
         dispersion_energy = wb97xd_dispersion_energy(spec.symbols, spec.coords_bohr)
     # The direct action and one-electron calls consume the same live JAX operands.
-    direct_inputs = plan._direct_inputs(params) if needs_direct else None
+    direct_inputs = None
     if integral_device == "gpu":
         from gradscf.integrals.backends.native.one_electron import one_electron
-        s, kinetic, nuclear, dipole = one_electron(plan, params, include_dipole=include_dipole)
+        from gradscf.integrals.backends.native.packing import direct_and_one_electron
+        env = None
+        if needs_direct:
+            direct_inputs, env = direct_and_one_electron(plan, params)
+        s, kinetic, nuclear, dipole = one_electron(
+            plan, params, include_dipole=include_dipole, _env=env)
     else:
+        if needs_direct:
+            direct_inputs = plan._direct_inputs(params)
         s, kinetic, nuclear, dipole = plan.evaluate_scf_one_electron(
             params, include_dipole=include_dipole, _inputs=direct_inputs,
         )
@@ -263,14 +275,19 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         from gradscf.integrals.molecular.density_fitting import make_auxiliary_plan, unpack_factors
         ri = (make_auxiliary_plan(top, aux_top) if integral_device == "auto" else
               make_auxiliary_plan(top, aux_top, integral_device=integral_device))
-        if layout == "host":
+        if layout == "host" and host_rows is None:
+            raise NotImplementedError("Host RI requires fixed hybrid inputs")
+        if host_rows is not None:
             from gradscf.integrals.molecular.host_ri import HostRIFactors
-            factors = HostRIFactors(ri.host_factors(params, aux_params, lindep=cfg.df_tol), top.nao)
+            packed = ri.host_factors(params, aux_params, lindep=cfg.df_tol, max_rows=host_rows)
+            factors = (HostRIFactors(packed, top.nao, _owned=True) if layout == "host"
+                       else jax.device_put(packed, s.device))
+            del packed
         else:
             fit = ri.geometry_factors if geometry_is_traced else ri.factors
-            packed_factors = fit(params, aux_params, lindep=cfg.df_tol)
-            factors = packed_factors if layout == "packed" else unpack_factors(packed_factors, top.nao)
-            del packed_factors
+            factors = fit(params, aux_params, lindep=cfg.df_tol)
+        if layout == "device":
+            factors = unpack_factors(factors, top.nao)
         if (layout != "host" and policy is not None and policy.mode != "auto"
                 and not isinstance(factors, jax.core.Tracer)):
             factors = jax.device_put(factors, factors.device)
