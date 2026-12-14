@@ -57,10 +57,11 @@ PYTHONPATH=src python -m gradscf.integrals._native.build
 PYTHONPATH=src JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 python -m pytest -q tests/integrals/test_native_values.py
 ```
 
-The build verifies every vendored file before invoking CMake. It downloads
-nothing and writes generated headers/object files under `src/gradscf/integrals/_native/build/`; the
-private library goes into `src/gradscf/integrals/_native/lib/`. Both output directories
-are ignored by Git. An installed editable package does not need `PYTHONPATH`.
+CPU builds verify every pinned vendor file before invoking CMake.
+Native compilation downloads nothing. By default CMake uses a clean temporary
+build directory. Pass `--build-dir` to retain build products, using a separate
+directory for each compiler and architecture set. The private library goes
+into `src/gradscf/integrals/_native/lib/`. An installed editable package does not need `PYTHONPATH`.
 Rebuild against the installed JAX headers after changing JAX versions.
 Linux and macOS are supported build targets. `--jobs` defaults to 2 for
 compilation only. Integral
@@ -68,8 +69,9 @@ evaluation is serial by default and does not modify process-wide threading setti
 
 ## CUDA molecular grids
 
-With a CUDA-enabled JAX environment and the NVIDIA toolkit installed on Linux,
-build for the GPU's compute capability. This example targets V100 with CUDA 12:
+For normal installations use the separate `gradscf-cuda` plugin. Developers
+can still build a single CPU+CUDA library from a checkout on Linux. This
+command builds grids and electronic integrals for V100 with CUDA 12.
 
 ```sh
 PYTHONPATH=src python -m gradscf.integrals._native.build --cuda --cuda-architectures 70
@@ -135,12 +137,18 @@ the native library to use the additional leading cotangent dimension.
 
 ## CUDA direct J/K
 
-On Linux, supply a local [LibintX 098ffa5 source tree](https://github.com/ValeevGroup/libintx/tree/098ffa5e5df425ae78e4ed1302e3b4ec2735fe45)
-including its headers. This optional target uses the upstream Boys function
-and interpolation tables (LGPL-3.0-or-later). GradSCF implements the Cartesian
-Hermite recurrence, its directional derivatives and the direct contractions.
-The CPU build has no LibintX dependency. The V100 tests used CUDA 12.9, a
-C++20-capable CUDA host compiler and JAX FP64.
+The self-contained CUDA build uses GradSCF's FP64 Boys seeds with the
+existing Hermite recurrence, directional derivatives and direct contractions.
+At zero the moments are analytic. For positive arguments the upward path
+starts at F0 from erf, while the downward path starts at order m with the
+48-term positive Kummer series for T <= m+1. Geometric Hessian products
+require at most order 18. The legacy FFI names remain unchanged.
+
+To use upstream Boys interpolation tables instead, supply a local
+[LibintX 098ffa5 source tree](https://github.com/ValeevGroup/libintx/tree/098ffa5e5df425ae78e4ed1302e3b4ec2735fe45)
+including its headers. This optional backend requires a CUDA C++20 host
+toolchain and retains the upstream license and source checks. The CPU
+build has no LibintX dependency.
 
 ```sh
 PYTHONPATH=src python -m gradscf.integrals._native.build --cuda --cuda-architectures 70 --libintx-source "$LIBINTX_SOURCE"
@@ -206,7 +214,7 @@ tables require quadratic storage. There is no four-index ERI buffer.
 
 The [CUDA build](#cuda-direct-jk) exports `gradscf_libintx_ri_cuda_v1`.
 GradSCF's `csrc/libintx_ri.cu` uses the common Hermite recurrence and
-LibintX Boys tables for ordinary Coulomb integrals in FP64. A single
+the selected Boys evaluator for ordinary Coulomb integrals in FP64. A single
 auxiliary Gaussian is expanded against the constant function with no
 extra s normalization. The two-center metric is symmetric. Three-center
 values have shape `(naux, nao * (nao + 1) // 2)` with the lower triangle
