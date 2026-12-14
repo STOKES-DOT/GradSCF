@@ -8,7 +8,29 @@ from jax.lax import Precision
 from gradscf.ao2mo import eri_pair_matrix_to_mo_eri_slices
 from gradscf.integrals.molecular.eri import _metadata_arrays
 from gradscf.ao2mo.blocks import _mo_pair_products
-from gradscf.ao2mo import df_factors_to_mo_eri_slices
+from gradscf.integrals.molecular.jk import _sum_packed_df
+
+
+def _df_pt2_terms(factors, ao, orbo, orbv, eri_ovov=None):
+    """Accumulate OVOV and grid pair potentials from the same RI projection."""
+    def contract(block):
+        ov = jnp.einsum("Qpq,pi,qa->Qia", block, orbo, orbv, precision=Precision.HIGHEST)
+        grid = jnp.einsum("Qpq,gp,gq->gQ", block, ao, ao, precision=Precision.HIGHEST)
+        potential = jnp.einsum("gQ,Qjb->gjb", grid, ov, precision=Precision.HIGHEST)
+        eri = (jnp.einsum("Qia,Qjb->iajb", ov, ov, precision=Precision.HIGHEST)
+               if eri_ovov is None else None)
+        return eri, potential
+
+    if factors.ndim == 2:
+        pair = orbo.shape[1], orbv.shape[1]
+        dtype = jnp.result_type(factors, orbo, orbv)
+        initial = (jnp.zeros(pair*2, dtype) if eri_ovov is None else None,
+                   jnp.zeros((ao.shape[0], *pair), jnp.result_type(dtype, ao)))
+        eri, potential = _sum_packed_df(factors, ao.shape[1], initial, contract)
+    else:
+        eri, potential = contract(factors)
+    return eri if eri_ovov is None else eri_ovov, potential
+
 
 def _local_pt2_feature_from_restricted_orbitals(
     ao: Any,
@@ -51,17 +73,12 @@ def _local_pt2_feature_from_restricted_orbitals(
     eps_vir = mo_energy_arr[nocc_int:]
 
     eri_ovov_arr = None if eri_ovov is None else jnp.asarray(eri_ovov)
+    pair_potential = None
+    if df_factors is not None and jnp.asarray(df_factors).size:
+        eri_ovov_arr, pair_potential = _df_pt2_terms(
+            jnp.asarray(df_factors), ao_arr, orbo, orbv, eri_ovov_arr)
     if eri_ovov_arr is None:
-        if df_factors is not None:
-            factors = jnp.asarray(df_factors)
-            if factors.size != 0:
-                eri_ovov_arr, _, _ = df_factors_to_mo_eri_slices(
-                    factors,
-                    mo_coeff_arr,
-                    nocc_int,
-                    include_oovv=False,
-                )
-        if eri_ovov_arr is None and eri_pair_matrix is not None:
+        if eri_pair_matrix is not None:
             pair = jnp.asarray(eri_pair_matrix)
             if pair.size != 0:
                 eri_ovov_arr, _, _ = eri_pair_matrix_to_mo_eri_slices(
@@ -106,29 +123,7 @@ def _local_pt2_feature_from_restricted_orbitals(
     rho_v = jnp.einsum("rp,pa->ra", ao_arr, orbv, precision=Precision.HIGHEST)
     rho_ov = jnp.einsum("ri,ra->ria", rho_o, rho_v, precision=Precision.HIGHEST)
 
-    if df_factors is not None and jnp.asarray(df_factors).size != 0:
-        factors = jnp.asarray(df_factors)
-        grid_aux = jnp.einsum(
-            "Qpq,gp,gq->gQ",
-            factors,
-            ao_arr,
-            ao_arr,
-            precision=Precision.HIGHEST,
-        )
-        qjb = jnp.einsum(
-            "Qrs,rj,sb->Qjb",
-            factors,
-            orbo,
-            orbv,
-            precision=Precision.HIGHEST,
-        )
-        pair_potential = jnp.einsum(
-            "gQ,Qjb->gjb",
-            grid_aux,
-            qjb,
-            precision=Precision.HIGHEST,
-        )
-    elif eri_pair_matrix is not None and jnp.asarray(eri_pair_matrix).size != 0:
+    if pair_potential is None and eri_pair_matrix is not None and jnp.asarray(eri_pair_matrix).size != 0:
         pair = jnp.asarray(eri_pair_matrix)
         rows, cols, _, multiplicity = _metadata_arrays(
             int(mo_coeff_arr.shape[0]),
@@ -143,7 +138,7 @@ def _local_pt2_feature_from_restricted_orbitals(
             ov,
             precision=Precision.HIGHEST,
         )
-    else:
+    elif pair_potential is None:
         rep = jnp.asarray(rep_tensor)
         pair_potential = jnp.einsum(
             "gp,gq,pqrs,rj,sb->gjb",
@@ -209,17 +204,12 @@ def _local_pt2_feature_and_fock_response_from_restricted_orbitals(
     eps_vir = mo_energy_arr[nocc_int:]
 
     eri_ovov_arr = None if eri_ovov is None else jnp.asarray(eri_ovov)
+    pair_potential = None
+    if df_factors is not None and jnp.asarray(df_factors).size:
+        eri_ovov_arr, pair_potential = _df_pt2_terms(
+            jnp.asarray(df_factors), ao_arr, orbo, orbv, eri_ovov_arr)
     if eri_ovov_arr is None:
-        if df_factors is not None:
-            factors = jnp.asarray(df_factors)
-            if factors.size != 0:
-                eri_ovov_arr, _, _ = df_factors_to_mo_eri_slices(
-                    factors,
-                    mo_coeff_arr,
-                    nocc_int,
-                    include_oovv=False,
-                )
-        if eri_ovov_arr is None and eri_pair_matrix is not None:
+        if eri_pair_matrix is not None:
             pair = jnp.asarray(eri_pair_matrix)
             if pair.size != 0:
                 eri_ovov_arr, _, _ = eri_pair_matrix_to_mo_eri_slices(
@@ -263,29 +253,7 @@ def _local_pt2_feature_and_fock_response_from_restricted_orbitals(
     rho_o = jnp.einsum("rp,pi->ri", ao_arr, orbo, precision=Precision.HIGHEST)
     rho_v = jnp.einsum("rp,pa->ra", ao_arr, orbv, precision=Precision.HIGHEST)
 
-    if df_factors is not None and jnp.asarray(df_factors).size != 0:
-        factors = jnp.asarray(df_factors)
-        grid_aux = jnp.einsum(
-            "Qpq,gp,gq->gQ",
-            factors,
-            ao_arr,
-            ao_arr,
-            precision=Precision.HIGHEST,
-        )
-        qjb = jnp.einsum(
-            "Qrs,rj,sb->Qjb",
-            factors,
-            orbo,
-            orbv,
-            precision=Precision.HIGHEST,
-        )
-        pair_potential = jnp.einsum(
-            "gQ,Qjb->gjb",
-            grid_aux,
-            qjb,
-            precision=Precision.HIGHEST,
-        )
-    elif eri_pair_matrix is not None and jnp.asarray(eri_pair_matrix).size != 0:
+    if pair_potential is None and eri_pair_matrix is not None and jnp.asarray(eri_pair_matrix).size != 0:
         pair = jnp.asarray(eri_pair_matrix)
         rows, cols, _, multiplicity = _metadata_arrays(int(mo_coeff_arr.shape[0]), ao_arr.dtype)
         grid_pair = ao_arr[:, rows] * ao_arr[:, cols] * multiplicity[None, :]
@@ -297,7 +265,7 @@ def _local_pt2_feature_and_fock_response_from_restricted_orbitals(
             ov,
             precision=Precision.HIGHEST,
         )
-    else:
+    elif pair_potential is None:
         rep = jnp.asarray(rep_tensor)
         pair_potential = jnp.einsum(
             "gp,gq,pqrs,rj,sb->gjb",
@@ -415,15 +383,9 @@ def _local_pt2_feature_from_unrestricted_orbitals(
     factors = None if df_factors is None else jnp.asarray(df_factors)
     rep = None if rep_tensor is None else jnp.asarray(rep_tensor)
 
+    pair_potential = None
     if factors is not None and factors.size != 0:
-        b_ov = jnp.einsum(
-            "Qpq,pi,qa->Qia",
-            factors,
-            occ_coeff,
-            vir_coeff,
-            precision=Precision.HIGHEST,
-        )
-        direct_spatial = jnp.einsum("Qia,Qjb->iajb", b_ov, b_ov, precision=Precision.HIGHEST)
+        direct_spatial, pair_potential = _df_pt2_terms(factors, ao_arr, occ_coeff, vir_coeff)
     elif pair is not None and pair.size != 0:
         rows, cols, _, _ = _metadata_arrays(int(mo_coeff_arr.shape[1]), ao_arr.dtype)
         ov = _mo_pair_products(occ_coeff, vir_coeff, rows, cols)
@@ -476,28 +438,7 @@ def _local_pt2_feature_from_unrestricted_orbitals(
     rho_v = jnp.einsum("rp,pa->ra", ao_arr, vir_coeff, precision=Precision.HIGHEST)
     rho_ov = jnp.einsum("ri,ra->ria", rho_o, rho_v, precision=Precision.HIGHEST)
 
-    if factors is not None and factors.size != 0:
-        grid_aux = jnp.einsum(
-            "Qpq,gp,gq->gQ",
-            factors,
-            ao_arr,
-            ao_arr,
-            precision=Precision.HIGHEST,
-        )
-        qjb = jnp.einsum(
-            "Qrs,rj,sb->Qjb",
-            factors,
-            occ_coeff,
-            vir_coeff,
-            precision=Precision.HIGHEST,
-        )
-        pair_potential = jnp.einsum(
-            "gQ,Qjb->gjb",
-            grid_aux,
-            qjb,
-            precision=Precision.HIGHEST,
-        )
-    elif pair is not None and pair.size != 0:
+    if pair_potential is None and pair is not None and pair.size != 0:
         rows, cols, _, multiplicity = _metadata_arrays(int(mo_coeff_arr.shape[1]), ao_arr.dtype)
         grid_pair = ao_arr[:, rows] * ao_arr[:, cols] * multiplicity[None, :]
         ov = _mo_pair_products(occ_coeff, vir_coeff, rows, cols)
@@ -508,7 +449,7 @@ def _local_pt2_feature_from_unrestricted_orbitals(
             ov,
             precision=Precision.HIGHEST,
         )
-    else:
+    elif pair_potential is None:
         pair_potential = jnp.einsum(
             "gp,gq,pqrs,rj,sb->gjb",
             ao_arr,

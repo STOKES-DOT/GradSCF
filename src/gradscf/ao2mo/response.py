@@ -6,7 +6,7 @@ import jax.numpy as jnp
 from jax.lax import Precision
 from jaxtyping import Array
 
-from gradscf.ao2mo.blocks import _mo_pair_products
+from gradscf.ao2mo.blocks import _mo_pair_products, transform_eri_blocks
 from gradscf.integrals.molecular.eri import _metadata_arrays
 
 
@@ -22,6 +22,11 @@ def df_factors_to_mo_eri_slices(
     orbo = coeff[:, :nocc_int]
     orbv = coeff[:, nocc_int:]
     factors = jnp.asarray(df_factors)
+    if factors.ndim == 2:
+        # The packed AO pair is symmetric. Project OV only once per tile.
+        requests = ((0, 1, 0, 1), (0, 0, 1, 1)) if include_oovv else ((0, 1, 0, 1),)
+        blocks = transform_eri_blocks((orbo, orbv), requests, df_factors=factors)
+        return blocks[0], blocks[0].swapaxes(2, 3), blocks[1] if include_oovv else None
     b_ov = jnp.einsum("Qpq,pi,qa->Qia", factors, orbo, orbv, precision=Precision.HIGHEST)
     b_vo = jnp.einsum("Qpq,pa,qi->Qai", factors, orbv, orbo, precision=Precision.HIGHEST)
     eri_ovov = jnp.einsum("Qia,Qjb->iajb", b_ov, b_ov, precision=Precision.HIGHEST)
