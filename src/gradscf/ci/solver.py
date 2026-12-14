@@ -319,8 +319,7 @@ def solve_cis_response(molecule, *, singlet=True, frozen=None, config=None,
         operator_min_bytes=plan.action_bytes,device=inputs['device'])
     vind, diagonal, _ = build_restricted_tda_operator(
         active_reference, functional, singlet=singlet,
-        response_kernel_options=ResponseKernelOptions(
-            two_electron_mode="direct", max_memory=maximum))
+        response_kernel_options=ResponseKernelOptions(max_memory=maximum))
     action_bytes = max(plan.action_bytes,getattr(getattr(vind,'memory_plan',None),'action_bytes',0))
     if action_bytes != plan.action_bytes:
         shared,_,_ = _plan_eigenpairs(no*nv,diagonal.dtype,config,maximum,resident,

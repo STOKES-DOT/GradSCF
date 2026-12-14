@@ -67,7 +67,20 @@ def _metadata(atoms, basis, cart, split):
     return rows, indices, order, weights, exponents, n
 
 
-def cuda_ri_rule(atm, bas, cart, split, layout, shape, *, derivative=0, suffix="", projection_mode=None):
+def register_ri_product(primitive, host, output_shape, atm, bas, cart, split, layout, shape, *,
+                        integral_device, **options):
+    """Use the same device policy and output signature for every RI primitive."""
+    from .autodiff.common import register_cpu_product
+
+    rule = None
+    if integral_device != "cpu":
+        rule = cuda_ri_rule(atm, bas, cart, split, layout, shape, **options,
+                            strict_shape=output_shape if integral_device == "gpu" else None)
+    register_cpu_product(primitive, host, output_shape, cuda_rule=rule, integral_device=integral_device)
+
+
+def cuda_ri_rule(atm, bas, cart, split, layout, shape, *, derivative=0, suffix="",
+                 projection_mode=None, strict_shape=None):
     """Lower RI values, basis products, geometry products or a linear MO map."""
     geometry = suffix.startswith("geometry")
     project = suffix.startswith("project")
@@ -107,6 +120,10 @@ def cuda_ri_rule(atm, bas, cart, split, layout, shape, *, derivative=0, suffix="
                      hasattr(register_integrals(), "GradSCFLibintXRIGeometryCUDA") if geometry else
                      cuda_projection_available() if project else cuda_ri_available())
         if not available or not supports_cuda_ri(angular, contractions):
+            if strict_shape is not None:
+                if not available:
+                    raise RuntimeError(f"Rebuild the CUDA integral extension for {target}.")
+                raise NotImplementedError("GPU RI requires s–g shells and at most 65535 Cartesian AOs.")
             return host()
         rows, indices, order, weights, exponents, n = _metadata(atoms, basis, cart or lift, split)
         valid = (env[8] == 0.) & jnp.all(jnp.isfinite(env)) & jnp.all(env[exponents] > 0.)
@@ -155,6 +172,10 @@ def cuda_ri_rule(atm, bas, cart, split, layout, shape, *, derivative=0, suffix="
                 result = .5 * (result + result.T)
             return result[offsets] if pull and derivative else result
 
+        if strict_shape is not None:
+            # Invalid dynamic parameters cannot enter CUDA or dispatch to CPU.
+            invalid = lambda: jnp.full(strict_shape(env, *args), jnp.nan, dtype=env.dtype)
+            return jax.lax.cond(valid, device, invalid)
         return jax.lax.cond(valid, device, host)
 
     return lower
@@ -188,14 +209,14 @@ def _apply_packed(packed, left):
 
 
 @lru_cache(maxsize=32)
-def _project(atoms, basis, cart, split, m, n, width, retain, *, moving=False):
+def _project(atoms, basis, cart, split, m, n, width, retain, *, moving=False, integral_device="auto"):
     """Linear MO projection, its transpose, and contracted coordinate products.
 
     At geometry order d, the forward map consumes C and d directions.
     Its MO transpose replaces C with a panel cotangent. Its coordinate
     transpose takes C, the panel cotangent and d-1 remaining directions.
     """
-    from .autodiff.common import batch_product, register_cpu_product
+    from .autodiff.common import batch_product
     from ...molecular.density_fitting import unpack_factors
 
     atm, bas = np.asarray(atoms, np.int32), np.asarray(basis, np.int32)
@@ -261,7 +282,8 @@ def _project(atoms, basis, cart, split, m, n, width, retain, *, moving=False):
                 if order == 2:
                     raise NotImplementedError("Third RI geometry derivatives are not supported")
             if retain and not order and not mode and not isinstance(vectors[0], ad.Zero):
-                packed = evaluate(atm, bas, env, (m, n*(n+1)//2), layout=3, cart=cart, split=split)
+                packed = evaluate(atm, bas, env, (m, n*(n+1)//2), layout=3, cart=cart, split=split,
+                                  integral_device=integral_device)
                 return jax.jvp(partial(_apply_packed, packed), primals[1:], tangents[1:])
             value = op.bind(*primals)
             terms = []
@@ -314,9 +336,9 @@ def _project(atoms, basis, cart, split, m, n, width, retain, *, moving=False):
             return tuple(result)
 
         suffix = "project_vjp" if mode else "project"
-        rule = cuda_ri_rule(atm, bas, cart, split, 3, shape, suffix=suffix,
+        register_ri_product(op, host, output_shape, atm, bas, cart, split, 3, shape,
+                            integral_device=integral_device, suffix=suffix,
                             projection_mode=mode if order else None)
-        register_cpu_product(op, host, output_shape, cuda_rule=rule)
         ad.primitive_jvps[op] = jvp
         ad.primitive_transposes[op] = transpose
         batching.primitive_batchers[op] = partial(batch_product, op)
@@ -327,18 +349,20 @@ def _project(atoms, basis, cart, split, m, n, width, retain, *, moving=False):
     return ops[0, 0].bind
 
 
-def project(atm, bas, env, left, *, naux, cart, split, ad_cache_bytes=64 << 20):
+def project(atm, bas, env, left, *, naux, cart, split, ad_cache_bytes=64 << 20,
+            integral_device="auto"):
     from gradscf._memory import validate_reserved_bytes
 
     n = left.shape[0]
     limit = validate_reserved_bytes(ad_cache_bytes, name="ad_cache_bytes")
     retain = naux * (n*(n+1)//2) * env.dtype.itemsize <= limit
-    return _project(_key(atm), _key(bas), cart, split, naux, *left.shape, retain)(env, left)
+    return _project(_key(atm), _key(bas), cart, split, naux, *left.shape, retain,
+                    integral_device=integral_device)(env, left)
 
 
 @lru_cache(maxsize=32)
-def _value(atoms, basis, shape, layout, cart, split):
-    from .autodiff.common import batch_product, register_cpu_product
+def _value(atoms, basis, shape, layout, cart, split, integral_device):
+    from .autodiff.common import batch_product
 
     atm, bas = np.asarray(atoms, np.int32), np.asarray(basis, np.int32)
     primitive = core.Primitive(f"gradscf_ri_{layout}c")
@@ -346,13 +370,13 @@ def _value(atoms, basis, shape, layout, cart, split):
     def host(env):
         return evaluate_compact(atm, bas, env, shape, layout=layout, cart=cart, split=split)
 
-    register_cpu_product(primitive, host, lambda env: shape,
-                         cuda_rule=cuda_ri_rule(atm, bas, cart, split, layout, shape))
+    register_ri_product(primitive, host, lambda env: shape, atm, bas, cart, split, layout, shape,
+                        integral_device=integral_device)
     batching.primitive_batchers[primitive] = partial(batch_product, primitive)
     return primitive.bind
 
 
-def evaluate(atm, bas, env, shape, *, layout, cart, split=0):
+def evaluate(atm, bas, env, shape, *, layout, cart, split=0, integral_device="auto"):
     if layout not in (2, 3) or jnp.asarray(env).dtype != jnp.float64:
         raise ValueError("Native RI requires layout 2 or 3 and float64 ENV.")
-    return _value(_key(atm), _key(bas), tuple(shape), layout, cart, split)(env)
+    return _value(_key(atm), _key(bas), tuple(shape), layout, cart, split, integral_device)(env)

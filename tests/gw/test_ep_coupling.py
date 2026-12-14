@@ -73,6 +73,8 @@ def test_model_validation_under_jit_and_shapes():
     np.testing.assert_allclose(jax.jit(checked)(0.1), 0.1)
     with pytest.raises(Exception, match='positive'):
         jax.jit(checked)(-0.1).block_until_ready()
+    # A failed asynchronous GPU callback must not poison later valid models.
+    np.testing.assert_allclose(jax.jit(checked)(0.2), 0.2)
     with pytest.raises(ValueError, match='shape'):
         validate_model(PhononModel(jnp.ones(2), jnp.ones((1, 1, 1))))
     with pytest.raises(ValueError, match='Hermitian'):

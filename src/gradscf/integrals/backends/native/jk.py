@@ -9,7 +9,7 @@ import numpy as np
 from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 from ..._native import register_integrals
-from .autodiff.common import MAX_GEOMETRY_TARGETS, batch_density
+from .autodiff.common import MAX_GEOMETRY_TARGETS, batch_density, validate_integral_device
 
 
 _DIRECT_JK_PRIVATE_MAX_BYTES = 64 * 1024**2
@@ -148,14 +148,18 @@ class NativeDirectBasis:
     graph. Mutable host parameters are copied into immutable JAX arrays;
     subsequent caller edits require a new provider. Only static topology and
     programs are globally cached; this numerical preparation belongs here.
+    The static integral device follows values, density and geometry products.
+    CPU selection allows CPU shell contractions inside CUDA computations.
     """
 
     plan: object
     parameters: object
     private_output_bytes: int | None = None
     _prepared: object = field(default=None, repr=False, compare=False)
+    integral_device: str = field(default="auto", kw_only=True)
 
     def __post_init__(self):
+        validate_integral_device(self.integral_device)
         if self.private_output_bytes is not None:
             object.__setattr__(self, 'private_output_bytes', _private_output_limit(self.private_output_bytes))
         prepared = self._prepared
@@ -174,20 +178,23 @@ class NativeDirectBasis:
 
     def tree_flatten(self):
         # Canonical raw state only: any tree update must rederive preparation.
-        return (self.parameters,), (self.plan.topology, self.plan.backend, self.private_output_bytes)
+        return (self.parameters,), (self.plan.topology, self.plan.backend,
+                                    self.private_output_bytes, self.integral_device)
 
     @classmethod
     def tree_unflatten(cls, metadata, children):
         from ...plan import make_plan
 
-        topology, backend, *quota = metadata
+        topology, backend, *options = metadata
         plan = make_plan(topology, backend=backend)
         # Unflatten also handles abstract values and tangent trees. Never
         # normalize their parameters or perform array operations here.
         result = object.__new__(cls)
         object.__setattr__(result, 'plan', plan)
         object.__setattr__(result, 'parameters', children[0])
-        object.__setattr__(result, 'private_output_bytes', quota[0] if quota else None)
+        object.__setattr__(result, 'private_output_bytes', options[0] if options else None)
+        device = validate_integral_device(options[1] if len(options) > 1 else "auto")
+        object.__setattr__(result, 'integral_device', device)
         object.__setattr__(result, '_prepared', None)
         return result
 
@@ -207,10 +214,13 @@ class NativeDirectBasis:
             self.parameters, density, screening_threshold=screening_threshold,
             workers=workers, with_j=with_j, with_k=with_k,
             private_output_bytes=self.private_output_bytes,
+            integral_device=self.integral_device,
             _inputs=None if self._prepared is None else self._prepared[2], **range_options,
         )
 
     def response_eri_pair_matrix(self):
+        if self.integral_device == "gpu":
+            raise NotImplementedError("The packed ERI response cache requires CPU integrals.")
         return self.plan.evaluate("eri", self.parameters, aosym="s4")
 
     @property
@@ -240,9 +250,15 @@ class NativeDirectBasis:
             with_j=with_j, with_k=with_k, **range_options)
         parameters_traced = any(isinstance(value, jax.core.Tracer) for value in
                                 jax.tree.leaves(self.parameters))
-        if (omega or parameters_traced or not (with_j or with_k) or cache_bytes < self.eri_cache_nbytes
+        if (self.integral_device == "gpu" or omega or parameters_traced or not (with_j or with_k)
+                or cache_bytes < self.eri_cache_nbytes
                 or screening_threshold > 0):
             return direct
+        if self.integral_device == "cpu":
+            # A hybrid action must never build a discarded s8 cache on GPU.
+            device = getattr(self.parameters.centers, "device", None) or jax.config.jax_default_device
+            if getattr(device, "platform", None) == "gpu":
+                return direct
 
         @jax.custom_jvp
         def evaluate(parameters):
@@ -336,8 +352,9 @@ def _prepare_direct_basis(provider):
     return provider
 
 
-@lru_cache(maxsize=4)
-def _zero_basis_tangent(message="Direct J/K supports density AD only; basis/geometry derivatives are not implemented."):
+@lru_cache(maxsize=16)
+def _zero_basis_tangent(message="Direct J/K supports density AD only; basis/geometry derivatives are not implemented.",
+                        *, strict=False):
     """Accept materialized zero tangents, never an active basis derivative.
 
     custom_root can instantiate symbolic zeros in closed-over constants.
@@ -351,12 +368,19 @@ def _zero_basis_tangent(message="Direct J/K supports density AD only; basis/geom
             raise NotImplementedError(message)
         return np.asarray(0., dtype=tangent.dtype)
 
-    primitive.def_impl(check)
+    def device_check(tangent):
+        # A strict CUDA program cannot use a host assertion to inspect a
+        # materialized closure zero. Make invalid dynamic directions nonfinite.
+        return jnp.where(jnp.any(tangent != 0), jnp.nan, 0.).astype(tangent.dtype)
+
+    def host_check(tangent):
+        return jax.pure_callback(check, jax.ShapeDtypeStruct((), tangent.dtype),
+                                 tangent, vmap_method="sequential")
+
+    primitive.def_impl(device_check if strict else check)
     primitive.def_abstract_eval(lambda tangent: jax.core.ShapedArray((), tangent.dtype))
     mlir.register_lowering(primitive, mlir.lower_fun(
-        lambda tangent: jax.pure_callback(check, jax.ShapeDtypeStruct((), tangent.dtype),
-                                          tangent, vmap_method="sequential"),
-        multiple_results=False))
+        device_check if strict else host_check, multiple_results=False))
 
     def jvp(primals, tangents):
         value = primitive.bind(primals[0])
@@ -377,7 +401,8 @@ def _zero_basis_tangent(message="Direct J/K supports density AD only; basis/geom
 
 
 @lru_cache(maxsize=32)
-def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k, private_output_bytes, screened=False):
+def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
+                     private_output_bytes, screened=False, integral_device="auto"):
     from .autodiff.common import register_cpu_product
 
     atoms = np.asarray(atoms_key, dtype=np.int32)
@@ -412,14 +437,16 @@ def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k
         )
 
     from .autodiff.libintx_jk import cuda_jk_rule
-    cuda_rule = cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k)
+    cuda_rule = cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k,
+                             strict=integral_device == "gpu")
     register_cpu_product(primitive, apply, lambda env, d, *s: _jk_shape(d, nops),
-                         cuda_rule=partial(cuda_rule, False))
+                         cuda_rule=partial(cuda_rule, False), integral_device=integral_device)
 
     def jvp(primals, tangents):
         env, d, *reference = primals
         de, dd, *_ = tangents  # The discrete reference indicator has a.e. zero derivative.
-        basis_zero = None if isinstance(de, ad.Zero) else _zero_basis_tangent().bind(de)
+        basis_zero = (None if isinstance(de, ad.Zero) else
+                      _zero_basis_tangent(strict=integral_device == "gpu").bind(de))
         value = primitive.bind(env, d, *reference)
         tangent = (
             ad.Zero(jax.core.ShapedArray(value.shape, value.dtype))
@@ -435,14 +462,17 @@ def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k
 
 
 @lru_cache(maxsize=32)
-def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k, private_output_bytes, screened=False):
+def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
+                           private_output_bytes, screened=False, integral_device="auto"):
     from .autodiff.direct_jk import geometry_products
 
     atoms = np.asarray(atoms_key, dtype=np.int32)
     offsets = atoms[:, 1, None] + np.arange(3)[None, :]
-    operator = _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k, private_output_bytes, screened)
+    operator = _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
+                                private_output_bytes, screened, integral_device)
     geometry, _ = geometry_products(atoms_key, basis_key, cart, with_j, with_k, workers=workers,
-                                 cutoff=cutoff, private_output_bytes=private_output_bytes)
+                                    cutoff=cutoff, private_output_bytes=private_output_bytes,
+                                    integral_device=integral_device)
 
     def pack(env, coordinates):
         return env.at[offsets].set(coordinates, unique_indices=True)
@@ -464,7 +494,8 @@ def _direct_geometry_value(atoms_key, basis_key, cart, cutoff, workers, with_j, 
         terms = []
         if not isinstance(denv, ad.Zero):
             zero = _zero_basis_tangent(
-                "Direct J/K basis exponent/coefficient derivatives are not implemented").bind(denv)
+                "Direct J/K basis exponent/coefficient derivatives are not implemented",
+                strict=integral_device == "gpu").bind(denv)
             terms.append(jnp.zeros_like(primal) + zero)
         if not isinstance(ddensity, ad.Zero):
             # The recursive value retains the geometry response of a density
@@ -548,7 +579,7 @@ def _validate_selection(with_j, with_k):
 
 def direct_jk(atm, bas, env, density, *, cart, cutoff=0.0, workers=1,
               with_j=True, with_k=True, coordinates=None, coefficients=None, exponents=None,
-              private_output_bytes=None, screen_density=None):
+              private_output_bytes=None, screen_density=None, integral_device="auto"):
     """Contract J/K; IntegralPlan supplies coordinates separately for geometry AD.
 
     A raw packed ENV remains a fixed-basis input. IntegralPlan supplies
@@ -561,6 +592,7 @@ def direct_jk(atm, bas, env, density, *, cart, cutoff=0.0, workers=1,
     reference. None or cutoff=0 retains the original linear operator/ABI.
     """
     _validate_selection(with_j, with_k)
+    validate_integral_device(integral_device)
     if isinstance(workers, bool) or not isinstance(workers, Integral) or workers < 1:
         raise ValueError("workers must be a positive integer.")
     private_output_bytes = _private_output_limit(private_output_bytes)
@@ -580,14 +612,15 @@ def direct_jk(atm, bas, env, density, *, cart, cutoff=0.0, workers=1,
         raise ValueError("Direct J/K requires float64 environment.")
     if not (with_j or with_k):
         return jnp.zeros_like(d), jnp.zeros_like(d)
-    operator = _direct_operator(
+    # All wrappers must bind the same static topology, policy and primal mask.
+    options = (
         tuple(map(tuple, np.asarray(atm).tolist())),
         tuple(map(tuple, np.asarray(bas).tolist())),
         bool(cart),
         float(cutoff),
         int(workers),
         bool(with_j), bool(with_k),
-        private_output_bytes, bool(reference),
+        private_output_bytes, bool(reference), integral_device,
     )
     flat = d.reshape(-1, n, n)
     count = len(flat)
@@ -611,20 +644,14 @@ def direct_jk(atm, bas, env, density, *, cart, cutoff=0.0, workers=1,
         if coordinates.shape != (len(atm), 3):
             raise ValueError("Direct J/K coordinates must contain every nuclear and basis-center atom.")
         screen = reference[0] if reference else jnp.zeros((0, n, n), dtype=env.dtype)
-        out = basis_value(tuple(map(tuple, np.asarray(atm).tolist())),
-                          tuple(map(tuple, basis.tolist())), bool(cart), float(cutoff),
-                          int(workers), bool(with_j), bool(with_k), private_output_bytes,
-                          bool(reference))(env, coefficients, exponents, coordinates, real, screen)
+        out = basis_value(*options)(env, coefficients, exponents, coordinates, real, screen)
     elif coordinates is None:
-        out = operator.bind(env, real, *reference)
+        out = _direct_operator(*options).bind(env, real, *reference)
     else:
         coordinates = jnp.asarray(coordinates, dtype=env.dtype)
         if coordinates.shape != (len(atm), 3):
             raise ValueError("Direct J/K coordinates must contain every nuclear and basis-center atom.")
-        out = _direct_geometry_value(
-            tuple(map(tuple, np.asarray(atm).tolist())),
-            tuple(map(tuple, np.asarray(bas).tolist())), bool(cart), float(cutoff),
-            int(workers), bool(with_j), bool(with_k), private_output_bytes, bool(reference))(env, coordinates, real, *reference)
+        out = _direct_geometry_value(*options)(env, coordinates, real, *reference)
     if jnp.iscomplexobj(d):
         out = out[:, :count] + 1j * out[:, count:]
     out = out.reshape(int(with_j) + int(with_k), *d.shape)

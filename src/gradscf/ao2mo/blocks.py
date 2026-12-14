@@ -10,7 +10,7 @@ from jaxtyping import Array
 from gradscf._memory import (DEFAULT_MAX_MEMORY_MB, array_device, array_storage_bytes,
                              validate_memory_mb, validate_reserved_bytes, workspace_bytes)
 from gradscf.integrals.molecular.eri import _metadata_arrays
-from .df import _df_pairs, _transform_df_blocks
+from .df import _df_pairs, _df_requests, _transform_df_blocks
 
 
 def transform_eri_block(
@@ -57,6 +57,10 @@ def transform_eri_block(
     representation, source = _array_source(nao, eri, eri_pair_matrix, df_factors)
 
     coefficients = (c, d, e, f)
+    if representation == "df" and source.ndim == 2:
+        request = (0, 1, 0, 1) if c is e and d is f else (0, 1, 2, 3)
+        return _df_requests(source, coefficients, (request,), {},
+                            validate_memory_mb(max_memory), reserved_bytes)[request]
     shape = tuple(x.shape[1] for x in coefficients)
     dtype = jnp.result_type(source, *coefficients)
     block_size = _eri_block_size(source, coefficients, representation, max_memory,
@@ -124,6 +128,9 @@ def transform_eri_blocks(
 
     representation, source = _array_source(cs[0].shape[0], eri, eri_pair_matrix, df_factors)
     unique = tuple(dict.fromkeys(requests))
+    if representation == "df" and source.ndim == 2:
+        values = _df_requests(source, cs, unique, {}, max_memory, reserved_bytes)
+        return tuple(values[r] for r in requests)
     selected = {r: tuple(cs[i] for i in r) for r in unique}
     sizes = {r: prod(c.shape[1] for c in selected[r]) *
                 jnp.result_type(source, *selected[r]).itemsize for r in unique}
@@ -172,8 +179,8 @@ def _array_source(nao, eri, eri_pair_matrix, df_factors):
             raise ValueError("eri_pair_matrix must be a square s4 AO pair matrix")
         return "packed", source
     source = jnp.asarray(df_factors)
-    if source.ndim != 3 or source.shape[1:] != (nao, nao):
-        raise ValueError("df_factors must have shape (naux, nao, nao)")
+    if source.shape[1:] not in ((nao, nao), (nao*(nao+1)//2,)):
+        raise ValueError("df_factors must have shape (naux, nao, nao) or (naux, npair)")
     return "df", source
 
 

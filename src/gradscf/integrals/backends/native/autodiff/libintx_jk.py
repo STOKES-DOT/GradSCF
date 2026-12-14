@@ -1,4 +1,4 @@
-"""CUDA direct J/K values and coordinate products on a shared shell-pair plan."""
+"""CUDA direct J/K values and coordinate/basis products on a shared shell-pair plan."""
 from functools import lru_cache
 
 import jax
@@ -11,6 +11,19 @@ from ....basis.representation import _spherical_transform
 
 
 _PAIR_CACHE_BYTES = 256 << 20
+
+
+def cuda_range_available():
+    """Only range-aware builds may consume a positive PTR_RANGE_OMEGA."""
+    handle = register_integrals()
+    return (hasattr(handle, "GradSCFLibintXJKCUDAV4")
+            and hasattr(handle, "GradSCFLibintXSchwarzCUDA")
+            and hasattr(handle, "GradSCFLibintXJKRangeCUDA"))
+
+
+def cuda_basis_available():
+    """Pre-basis plugins keep their existing value and geometry contracts."""
+    return hasattr(register_integrals(), "GradSCFLibintXJKBasisCUDA")
 
 
 def _grouped_pairs(ao, basis):
@@ -35,6 +48,26 @@ def _cache_size(nproducts, max_l, derivative, second):
     width = 3 + (1 + second) * (7 + (1 + derivative) * coefficients)
     words = int(nproducts) * width
     return words if words <= _PAIR_CACHE_BYTES // 8 else 0
+
+
+def cuda_jk_workspace_bytes(top, cutoff=0.):
+    """Estimate CUDA shell schedules, Cartesian buffers and active pair cache."""
+    lengths = top.primitive_counts
+    sizes = [(l+1)*(l+2)//2*c for l, c in zip(top.angular_momenta, top.contraction_counts)]
+    n = sum(sizes)
+    if n > 65535 or max(top.angular_momenta) > 4:
+        raise NotImplementedError("Strict CUDA J/K requires s through g and at most 65535 Cartesian AOs")
+    # Sum over unique AO pairs of the two contraction lengths' product.
+    count = sum(k*s for k, s in zip(lengths, sizes))
+    squares = sum(k*k*s for k, s in zip(lengths, sizes))
+    products = (count*count + squares)//2
+    words = max(_cache_size(products, max(top.angular_momenta), d, h)
+                for d, h in ((False, False), (True, False), (True, True)))
+    pairs = n*(n+1)//2
+    metadata = 32*n + 12*pairs
+    if cutoff:
+        metadata += 16*len(sizes)**2 + 24*pairs
+    return metadata + 8*(words + 3*n*n + (0 if top.cart else n*top.nao))
 
 
 def _screened_order(groups, bounds):
@@ -89,7 +122,8 @@ def _schedule(atoms_key, basis_key, cart):
     return ao, _grouped_pairs(ao, basis), transform, offsets, projection, exponents
 
 
-def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
+def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k, *, strict=False,
+                 parameter=None):
     """Apply the primal mask to values, directions and independent adjoints."""
     max_l = max((row[1] for row in basis_key), default=0)
     nops = int(with_j) + int(with_k)
@@ -102,10 +136,15 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
         # The CUDA pair index is int32. Reject oversize schedules before
         # constructing any quadratic metadata, including the spherical map.
         if max_l > 4 or ncart > 65535 or not density.size:
+            if strict:
+                raise NotImplementedError("GPU direct J/K requires s–g shells, at most 65535 "
+                                          "Cartesian AOs and nonempty densities.")
+            return host()
+        if parameter is not None and not cuda_basis_available():
             return host()
         handle = register_integrals()
         if not hasattr(handle, "GradSCFLibintXJKCUDAV4"):
-            if hasattr(handle, "GradSCFLibintXSchwarzCUDA") or hasattr(handle, "GradSCFLibintXJKGeometryCUDA"):
+            if strict or hasattr(handle, "GradSCFLibintXSchwarzCUDA") or hasattr(handle, "GradSCFLibintXJKGeometryCUDA"):
                 raise RuntimeError("Rebuild the LibintX CUDA extension for the direct J/K ABI.")
             return host()
         ao, (pairs, groups, ends), transform, offsets, projection, exponents = _schedule(
@@ -118,7 +157,10 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
         tangent = vectors[0] if len(vectors) == 2 else empty
         vector = vectors[-1] if vectors else empty
 
-        words = _cache_size(ends[-1], max_l, bool(vector.size), bool(tangent.size))
+        # Independent primitive products must retain each coefficient, even
+        # at zero. They cannot consume the contracted value/gradient cache.
+        words = (0 if parameter is not None else
+                 _cache_size(ends[-1], max_l, bool(vector.size), bool(tangent.size)))
 
         def device():
             meta, schedule = jnp.asarray(ao), jnp.asarray(pairs)
@@ -154,23 +196,47 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k):
             else:
                 payload = vector
                 shape = (nops, *dm.shape)
-            op = jax.ffi.ffi_call("gradscf_libintx_jk_cuda_v4",
+            mode = 2 if density_pull else int(transpose)
+            target = "gradscf_libintx_jk_cuda_v4"
+            if parameter is not None:
+                kind, slots = parameter
+                mode = (3 if kind == "coefficient" else 5) + int(transpose)
+                target = "gradscf_libintx_jk_basis_cuda_v1"
+                if not transpose:
+                    payload = jnp.zeros_like(env).at[slots].set(vector, unique_indices=True)
+            op = jax.ffi.ffi_call(target,
                 (jax.ShapeDtypeStruct(shape, env.dtype), jax.ShapeDtypeStruct((words,), env.dtype)),
                 vmap_method="sequential")
             output, _ = op(meta, schedule, env, dm, bounds, tangent, payload,
                            with_j=np.int32(with_j), with_k=np.int32(with_k),
-                           transpose=np.int32(2 if density_pull else transpose), max_l=np.int32(max_l),
+                           transpose=np.int32(mode), max_l=np.int32(max_l),
                            cutoff=np.float64(cutoff))
             if transpose:
+                if parameter is not None:
+                    return output[0, slots]
                 return output if vector.ndim == 5 else output[0]
             return output if t is None else t.T @ output @ t
 
         # PTR_RANGE_OMEGA is dynamic. Preserve native input diagnostics even
         # when zero screening weights would otherwise skip every integral.
-        valid = ((env[8] == 0.) & jnp.all(jnp.isfinite(env)) & jnp.all(env[exponents] > 0.)
+        # Old CUDA v4 kernels always compute ordinary Coulomb integrals.
+        # Preserve the original host branch for nonzero omega in those builds.
+        omega = env[8]
+        eligible = ((omega >= 0.) & (omega <= np.sqrt(np.finfo(np.float64).max)/2)
+                    if cuda_range_available() else omega == 0.)
+        valid = (eligible & jnp.all(jnp.isfinite(env)) & jnp.all(env[exponents] > 0.)
                  & jnp.all(jnp.isfinite(density)))
         for value in args:
             valid &= jnp.all(jnp.isfinite(value))
+        if strict:
+            # Never lower a host callback. Invalid dynamic inputs must not
+            # reach the CUDA kernel, even when all quartets are screened.
+            if transpose:
+                shape = (parameter[1].shape if parameter is not None
+                         else (*vector.shape[:-4], *env.shape))
+            else:
+                shape = density.shape[1:] if density.ndim == 4 else (nops, *density.shape)
+            return jax.lax.cond(valid, device, lambda: jnp.full(shape, jnp.nan, dtype=env.dtype))
         return jax.lax.cond(valid, device, host)
 
     return lower

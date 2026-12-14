@@ -2,6 +2,7 @@
 
 import sys as _sys
 
+from .execution import ExecutionPlan
 from .reference import as_reference
 from . import autodiff as differentiable
 from .autodiff import (
@@ -58,6 +59,7 @@ from .molecules import QuadratureGrid, RestrictedMolecule, UnrestrictedMolecule
 from .diagnostics import RestrictedSCFDiagnostics, restricted_scf_diagnostics
 
 __all__ = [
+    "ExecutionPlan",
     'as_reference',
     'StabilityAttempt',
     'SCFStabilizationResult',

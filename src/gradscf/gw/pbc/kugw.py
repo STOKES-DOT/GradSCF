@@ -26,11 +26,9 @@ from ...integrals.periodic.fft import get_jk
 from ..freq import scaled_legendre_grid
 from ..g0w0 import _qp_loop, _requested_orbitals
 from ..outer_response import require_occupation_gap
-from ..polarizability import rho_response_iw
-from ..screened import screened_w_imag_axis
 from ..types import GWResult
 from .product_basis import gamma_product_factors, _require_paired_lehmann
-from .krgw import _validate_gw_reference
+from .krgw import _gamma_screening, _validate_gw_reference
 
 
 def g0w0_cd_gamma_unrestricted(
@@ -105,28 +103,22 @@ def g0w0_cd_gamma_unrestricted(
     ef_a, ef_b = fermi(e_a, nocc_a), fermi(e_b, nocc_b)
     freqs, wts = scaled_legendre_grid(nw)
 
-    def response_fn(omega):
-        return rho_response_iw(omega, e_a, b_ov_a, spin_factor=2.0, conjugate=True) + rho_response_iw(
-            omega, e_b, b_ov_b, spin_factor=2.0, conjugate=True
-        )
-
-    wmn_a = screened_w_imag_axis(b_a, response_fn, freqs, conjugate=True)
-    wmn_b = screened_w_imag_axis(b_b, response_fn, freqs, conjugate=True)
-    static_a = screened_w_imag_axis(b_a, response_fn, jnp.zeros(1), conjugate=True)[0]
-    static_b = screened_w_imag_axis(b_b, response_fn, jnp.zeros(1), conjugate=True)[0]
     channels = ((e_a, b_ov_a, 1.0), (e_b, b_ov_b, 1.0))
+    transition, (b_a, b_b), (wa, wb), _, _ = _gamma_screening(channels, (b_a, b_b), freqs, None)
+    if transition is not None:
+        channels = ()
 
     qp_a, sig_a, mask_a, conv_a, residual_a, weight_a, diagnostics_a = _qp_loop(
-        mo_energy=e_a, b_mn=b_a, channels=channels, wmn=wmn_a, freqs=freqs, wts=wts,
+        mo_energy=e_a, b_mn=b_a, channels=channels, wmn=wa[1:], freqs=freqs, wts=wts,
         ef=ef_a, eta=float(eta), delta_v=delta_v_a, nocc=nocc_a, orbs=orbs,
         diff_mode=diff_mode, conjugate=True,
-        wmn_static=static_a, return_diagnostics=True,
+        wmn_static=wa[0], transition=transition, return_diagnostics=True,
     )
     qp_b, sig_b, mask_b, conv_b, residual_b, weight_b, diagnostics_b = _qp_loop(
-        mo_energy=e_b, b_mn=b_b, channels=channels, wmn=wmn_b, freqs=freqs, wts=wts,
+        mo_energy=e_b, b_mn=b_b, channels=channels, wmn=wb[1:], freqs=freqs, wts=wts,
         ef=ef_b, eta=float(eta), delta_v=delta_v_b, nocc=nocc_b, orbs=orbs,
         diff_mode=diff_mode, conjugate=True,
-        wmn_static=static_b, return_diagnostics=True,
+        wmn_static=wb[0], transition=transition, return_diagnostics=True,
     )
     return GWResult(
         mo_energy=jnp.stack([qp_a, qp_b]),

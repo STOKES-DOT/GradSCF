@@ -1,5 +1,7 @@
 """Local isolated real eigenpairs using the shared implicit-root response."""
 
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 
@@ -28,14 +30,32 @@ def attach_pair_response(operator, values, right, left, *, config, valid,
         raise ValueError("Non-Hermitian pair response exceeds max_dense (n+1)")
     reserved_bytes = validate_reserved_bytes(reserved_bytes)
 
-    def tangent_solve(action, rhs):
+    def tangent_solve(action, rhs, *, planned=config, **budget):
         def column(index, value):
             def apply(vector):
                 block = jnp.zeros_like(rhs).at[:, index].set(vector)
                 return action(block)[:, index]
-            return checked_linear_solve(apply, value, config=config,
-                                        converged=valid)[0]
-        return jax.vmap(column, in_axes=(0, 1), out_axes=1)(jnp.arange(k), rhs)
+            return checked_linear_solve(apply, value, config=planned,
+                                        converged=valid, **budget)[0]
+
+        if not budget:
+            return jax.vmap(column, in_axes=(0, 1), out_axes=1)(jnp.arange(k), rhs)
+
+        # Each root has an independent Jacobian block. Stage one checked
+        # inverse and transpose it per column, keeping both serial loops
+        # inside the implicit solve so AD never transposes the scan itself.
+        inverse = jax.jit(column)
+
+        def solve(_, values, *, transpose=False):
+            def apply(i):
+                value = values[:, i]
+                if transpose:
+                    return jax.linear_transpose(partial(inverse, i), value)(value)[0]
+                return inverse(i, value)
+            return jax.lax.map(apply, jnp.arange(k)).T
+
+        return jax.lax.custom_linear_solve(
+            action, rhs, solve=solve, transpose_solve=partial(solve, transpose=True))
 
     def phase(residual, seed, *held):
         if max_memory is None:
@@ -81,16 +101,7 @@ def attach_pair_response(operator, values, right, left, *, config, valid,
             resident_bytes=resident+m*item, operator_min_bytes=scratch)
         budget = dict(max_memory=max_memory, reserved_bytes=resident,
                       operator_min_bytes=scratch)
-
-        def sequential(action, rhs):
-            def solve(index):
-                def apply(vector):
-                    block = jnp.zeros_like(rhs).at[:, index].set(vector)
-                    return action(block)[:, index]
-                return checked_linear_solve(apply, rhs[:, index], config=planned,
-                    converged=valid, **budget)[0]
-            return jax.lax.map(solve, jnp.arange(k)).T
-        return sequential, budget
+        return partial(tangent_solve, planned=planned, **budget), budget
 
     def right_residual(state):
         r, omega = state[:-1], state[-1]

@@ -113,3 +113,15 @@ def test_ao2mo_preflight_uses_declared_target_before_contraction(monkeypatch, re
     with pytest.raises(ValueError, match="resident.*budget"):
         jax.jit(lambda cs, source: ao2mo.transform_eri_block(
             cs, max_memory=1., **source))(coefficients, options)
+
+
+def test_cached_solver_limit_tracks_capacity_without_keying_on_every_byte(monkeypatch):
+    from gradscf import _memory
+
+    capacities = iter((256_000_000, 145_999_999, 145_999_998, 72_000_000, 0))
+    monkeypatch.setattr(_memory, "available_memory_bytes", lambda device: next(capacities))
+    values = [_memory.compiled_memory_mb(200., "cpu") for _ in range(4)]
+    assert values[0] == 200.
+    assert 0. < values[3] <= 72. < values[1] == values[2] <= 145.999998
+    with pytest.raises(ValueError, match="No memory"):
+        _memory.compiled_memory_mb(200., "cpu")

@@ -197,3 +197,28 @@ def test_iterative_configuration_guards():
             config=NonHermitianSolverConfig(method="davidson"),
             initial_vectors=jnp.ones((5, 2)),
         )
+
+
+@pytest.mark.parametrize("maxiter", [1, 80])
+def test_no_repeated_final_full_width_projection(maxiter):
+    from gradscf.solvers.eigen.nonhermitian_davidson import davidson_ritz
+
+    a, _, exact = problem(24)
+    calls = []
+
+    def project(x):
+        jax.debug.callback(lambda: calls.append(1), ordered=True)
+        return a @ x
+
+    op = LinearOperator(a.shape, a.dtype, lambda x: a @ x,
+                        diagonal=jnp.diag(a), matmat=project, transpose_matvec=lambda x: a.T @ x)
+    cfg = NonHermitianSolverConfig(method="davidson", nroots=2, max_space=16,
+                                    maxiter=maxiter, atol=1.e-9)
+    result = jax.jit(lambda: davidson_ritz(op, cfg))()
+    jax.effects_barrier()
+    assert len(calls) == int(result.iterations)
+    assert result.right.shape == result.left.shape == (24, 2)
+    if maxiter == 1:
+        assert np.all(np.isfinite(result.spectrum[:2]))
+    else:
+        np.testing.assert_allclose(result.spectrum[:2], exact[:2], atol=2.e-9)

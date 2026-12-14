@@ -24,8 +24,16 @@ def register_eager_dispatch(primitive):
     primitive.def_impl(dispatch)
 
 
-def register_cpu_product(primitive, call, shape, *, skip_zero_direction=False, cuda_rule=None):
-    """Use the CPU shell kernel unless a specialized CUDA rule applies."""
+def validate_integral_device(integral_device):
+    if not isinstance(integral_device, str) or integral_device not in ("auto", "cpu", "gpu"):
+        raise ValueError("integral_device must be a static 'auto', 'cpu' or 'gpu'.")
+    return integral_device
+
+
+def register_cpu_product(primitive, call, shape, *, skip_zero_direction=False, cuda_rule=None,
+                         integral_device="auto"):
+    """Bind the integral route once per primitive, independently of the SCF device."""
+    validate_integral_device(integral_device)
     # Eager calls must also dispatch through the platform-specific lowering.
     register_eager_dispatch(primitive)
     primitive.def_abstract_eval(lambda *args: jax.core.ShapedArray(shape(*args), jnp.float64))
@@ -44,7 +52,11 @@ def register_cpu_product(primitive, call, shape, *, skip_zero_direction=False, c
             evaluate = implementation
         return mlir.lower_fun(evaluate, multiple_results=False)
 
-    mlir.register_lowering(primitive, lowering(call), platform="cpu")
+    def reject_cpu(*args):
+        raise RuntimeError(f"{primitive.name} requires GPU execution but was lowered on CPU.")
+
+    mlir.register_lowering(primitive, lowering(reject_cpu if integral_device == "gpu" else call),
+                           platform="cpu")
     host_call = jax.jit(call)
 
     def callback(*args):
@@ -52,11 +64,13 @@ def register_cpu_product(primitive, call, shape, *, skip_zero_direction=False, c
         return np.asarray(host_call(*(jax.device_put(arg, cpu) for arg in args)))
 
     def via_host(*args):
+        if integral_device == "gpu":
+            raise NotImplementedError(f"{primitive.name} has no native GPU route for this request.")
         return jax.pure_callback(callback, jax.ShapeDtypeStruct(shape(*args), jnp.float64),
                                  *args, vmap_method="sequential")
 
     def cuda(*args):
-        if cuda_rule is not None:
+        if integral_device != "cpu" and cuda_rule is not None:
             return cuda_rule(via_host, *args)
         return via_host(*args)
 

@@ -369,44 +369,36 @@ def basis_from_molecule_spec(
     AO construction path.
     """
 
-    aos: list[CartesianAO] = []
-    shells: list[ContractedShell] = []
-    for atom_idx, sym in enumerate(spec.symbols):
-        value = basis[sym] if isinstance(basis, dict) else basis
-        shells_raw = load_basis_from_snapshot(value, sym) if isinstance(value, str) else value
-        center = jnp.asarray(spec.coords_bohr[atom_idx], dtype=jnp.float64)
-        for shell in shells_raw:
+    def templates(raw):
+        for shell in raw:
             l = int(shell[0])
             if l > max_l:
                 raise NotImplementedError(
                     f"Current JAX integral implementation supports l<= {max_l}, got l={l}."
                 )
-            primitive_rows = shell[1:]
-            exponents_np, coeff_rows = _normalize_raw_shell_coefficients(l, primitive_rows)
+            exponents_np, coeff_rows = _normalize_raw_shell_coefficients(l, shell[1:])
             exponents = jnp.asarray(exponents_np, dtype=jnp.float64)
-            for ctr in range(coeff_rows.shape[1]):
-                coeff = jnp.asarray(coeff_rows[:, ctr], dtype=jnp.float64)
-                angulars = tuple(cartesian_angular_tuples(l))
-                shell_start = len(aos)
-                for angular in angulars:
-                    aos.append(
-                        CartesianAO(
-                            center=center,
-                            angular=angular,
-                            exponents=exponents,
-                            coefficients=coeff,
-                        )
-                    )
-                shell_stop = len(aos)
-                shells.append(
-                    ContractedShell(
-                        center=center,
-                        angulars=angulars,
-                        exponents=exponents,
-                        coefficients=coeff,
-                        ao_indices=np.arange(shell_start, shell_stop, dtype=np.int32),
-                    )
-                )
+            angulars = tuple(cartesian_angular_tuples(l))
+            for column in coeff_rows.T:
+                yield angulars, exponents, jnp.asarray(column, dtype=jnp.float64)
+
+    named = {}
+    aos: list[CartesianAO] = []
+    shells: list[ContractedShell] = []
+    for atom_idx, sym in enumerate(spec.symbols):
+        value = basis[sym] if isinstance(basis, dict) else basis
+        if isinstance(value, str):
+            if sym not in named:
+                named[sym] = tuple(templates(load_basis_from_snapshot(value, sym)))
+            entries = named[sym]
+        else:
+            entries = templates(value)
+        center = jnp.asarray(spec.coords_bohr[atom_idx], dtype=jnp.float64)
+        for angulars, exponents, coeff in entries:
+            start = len(aos)
+            aos.extend(CartesianAO(center, angular, exponents, coeff) for angular in angulars)
+            shells.append(ContractedShell(center, angulars, exponents, coeff,
+                                          np.arange(start, len(aos), dtype=np.int32)))
 
     return CartesianBasis(
         aos=tuple(aos),

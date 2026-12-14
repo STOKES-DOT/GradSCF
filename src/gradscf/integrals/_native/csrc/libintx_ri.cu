@@ -77,7 +77,7 @@ __device__ void single(Expansion<L,Scalar,Deriv>& t, const AO& a, int i, const d
 }
 
 template<int L>
-__device__ double metric(const ::libintx::cuda::Boys& boys, const RI& w,
+__device__ double metric(const BoysSeed& boys, const RI& w,
                          const AO& a, const AO& b) {
   double value=0.;
   const double norm=2.*kPi*kPi*a.scale()*b.scale();
@@ -95,7 +95,7 @@ __device__ double metric(const ::libintx::cuda::Boys& boys, const RI& w,
 // Derivative 1 acts on normalized orbital coefficients. Derivative 2
 // raises one Cartesian leg by two, with the original scale and projection.
 template<int L,int Derivative>
-__device__ double vertex(const ::libintx::cuda::Boys& boys, const RI& w, size_t slot,
+__device__ double vertex(const BoysSeed& boys, const RI& w, size_t slot,
                          const AO& a, const AO& b, const AO& c, double weight) {
   const double norm=2.*kPi*kPi*a.scale()*b.scale()*c.scale()*weight;
   double value=0.;
@@ -135,7 +135,7 @@ __device__ double vertex(const ::libintx::cuda::Boys& boys, const RI& w, size_t 
 // center has zero weight and zero displacement derivative. The same
 // Hermite gradient and directional derivative as direct J/K apply.
 template<int L,class Scalar,bool Metric,class Result>
-__device__ void geometry(const ::libintx::cuda::Boys& boys, const RI& w, Result& grad,
+__device__ void geometry(const BoysSeed& boys, const RI& w, Result& grad,
                          const AO& a, const AO& b, const AO& c, double weight) {
   Expansion<L,Scalar,true> left,right;
   const double norm=2.*kPi*kPi*a.scale()*b.scale()*weight*(Metric ? 1.:c.scale());
@@ -155,7 +155,7 @@ __device__ void geometry(const ::libintx::cuda::Boys& boys, const RI& w, Result&
 }
 
 template<int L, int Derivative, bool Metric=false>
-__global__ void ri_kernel(::libintx::cuda::Boys boys, RI w, size_t count) {
+__global__ void ri_kernel(BoysSeed boys, RI w, size_t count) {
   const int n=Metric ? w.m:w.n;
   const size_t pairs=size_t(n)*(n+1)/2;
   for (size_t id=size_t(blockIdx.x)*blockDim.x+threadIdx.x;id<count;
@@ -246,7 +246,7 @@ cudaError_t LaunchRI(cudaStream_t stream,const int32_t* ao,const int32_t* indice
   const RI work{ao,indices,order,projection,env,vector,tangent,operand,output,ncart,nenv,width,n,m,columns,pull,mo_pull};
   const size_t count=n ? size_t(m)*n*(n+1)/2 : size_t(m)*(m+1)/2;
   const int blocks=int(std::min<size_t>((count+127)/128,262144));
-  const auto& boys=::libintx::cuda::boys();
+  const auto& boys=boys_seed();
   if (derivative>=5) {
     if (tangent) ri_kernel<4,6><<<blocks,128,0,stream>>>(boys,work,count);
     else ri_kernel<4,5><<<blocks,128,0,stream>>>(boys,work,count);

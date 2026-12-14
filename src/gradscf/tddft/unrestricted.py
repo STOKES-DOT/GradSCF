@@ -393,25 +393,33 @@ def _unrestricted_df_mo_response_action(
     alpha = jnp.asarray(hybrid_fraction, dtype=dtype)
     factors = jnp.asarray(df_factors, dtype=dtype)
 
-    def spin_factors(orbo: Array, orbv: Array):
+    def spin_factors(block, orbo: Array, orbv: Array):
         orbo = jnp.asarray(orbo, dtype=dtype)
         orbv = jnp.asarray(orbv, dtype=dtype)
-        b_ov = jnp.einsum("Qpq,pi,qa->Qia", factors, orbo, orbv, precision=Precision.HIGHEST)
-        b_vo = jnp.einsum("Qpq,pa,qi->Qai", factors, orbv, orbo, precision=Precision.HIGHEST)
+        b_ov = jnp.einsum("Qpq,pi,qa->Qia", block, orbo, orbv, precision=Precision.HIGHEST)
+        b_vo = (b_ov.swapaxes(1, 2) if factors.ndim == 2 else
+                jnp.einsum("Qpq,pa,qi->Qai", block, orbv, orbo, precision=Precision.HIGHEST))
         if include_exchange:
-            b_oo = jnp.einsum("Qpq,pi,qj->Qij", factors, orbo, orbo, precision=Precision.HIGHEST)
-            b_vv = jnp.einsum("Qpq,pa,qb->Qab", factors, orbv, orbv, precision=Precision.HIGHEST)
+            b_oo = jnp.einsum("Qpq,pi,qj->Qij", block, orbo, orbo, precision=Precision.HIGHEST)
+            b_vv = jnp.einsum("Qpq,pa,qb->Qab", block, orbv, orbv, precision=Precision.HIGHEST)
         else:
             b_oo = None
             b_vv = None
         return b_ov, b_vo, b_oo, b_vv, int(orbo.shape[1]), int(orbv.shape[1])
 
-    fac_a = spin_factors(orbo_alpha, orbv_alpha)
-    fac_b = spin_factors(orbo_beta, orbv_beta)
+    def project(block):
+        return (spin_factors(block, orbo_alpha, orbv_alpha),
+                spin_factors(block, orbo_beta, orbv_beta))
+
+    cached = None if factors.ndim == 2 else project(factors)
+
+    def amplitudes(values, nocc, nvir):
+        # Infer the batch from the leading axes even for an empty spin channel.
+        return jnp.asarray(values, dtype=dtype).reshape(int(np.prod(np.shape(values)[:-2])), nocc, nvir)
 
     def aux_projection(fac, values: Array, *, bottom_density: bool) -> Array:
         b_ov, b_vo, _, _, nocc, nvir = fac
-        x = jnp.asarray(values, dtype=dtype).reshape(-1, nocc, nvir)
+        x = amplitudes(values, nocc, nvir)
         if bottom_density:
             return jnp.einsum("Qia,nia->nQ", b_ov, x, precision=Precision.HIGHEST)
         return jnp.einsum("Qai,nia->nQ", b_vo, x, precision=Precision.HIGHEST)
@@ -426,13 +434,14 @@ def _unrestricted_df_mo_response_action(
 
     def exchange_projection(fac, values: Array, *, bottom_density: bool, bottom_projection: bool) -> Array:
         b_ov, b_vo, b_oo, b_vv, nocc, nvir = fac
-        x = jnp.asarray(values, dtype=dtype).reshape(-1, nocc, nvir)
+        x = amplitudes(values, nocc, nvir)
         if bottom_density == bottom_projection:
             assert b_oo is not None and b_vv is not None
             return jnp.einsum("Qij,Qab,njb->nia", b_oo, b_vv, x, precision=Precision.HIGHEST)
         return jnp.einsum("Qaj,Qib,njb->nia", b_vo, b_ov, x, precision=Precision.HIGHEST)
 
-    def action(
+    def contract(
+        fac_a, fac_b,
         alpha_values: Array,
         beta_values: Array,
         *,
@@ -459,6 +468,18 @@ def _unrestricted_df_mo_response_action(
                 bottom_projection=bottom_projection,
             ).reshape(beta_shape)
         return out_alpha, out_beta
+
+    def action(alpha_values, beta_values, *, bottom_density, bottom_projection):
+        def apply(panels):
+            return contract(*panels, alpha_values, beta_values, bottom_density=bottom_density,
+                            bottom_projection=bottom_projection)
+
+        if cached is not None:
+            return apply(cached)
+        # Reuse each auxiliary block across both spins without retaining full Qvv.
+        from ..integrals.molecular.jk import _sum_packed_df
+        initial = (jnp.zeros_like(alpha_values, dtype=dtype), jnp.zeros_like(beta_values, dtype=dtype))
+        return _sum_packed_df(factors, orbo_alpha.shape[0], initial, lambda block: apply(project(block)))
 
     return action
 

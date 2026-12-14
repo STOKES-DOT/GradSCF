@@ -10,6 +10,15 @@ from ._memory import tree_storage_bytes
 _CacheInfo = namedtuple('CacheInfo', 'hits misses maxsize currsize')
 
 
+def static_controls(*options):
+    """Array-valued solver controls are valid eager inputs but cannot key a JIT."""
+    try:
+        hash(options)
+    except TypeError:
+        return False
+    return True
+
+
 def array_cache(*, maxsize, max_bytes, payload_bytes=None):
     """LRU by entries and retained array bytes, with no numerical JAX state.
 

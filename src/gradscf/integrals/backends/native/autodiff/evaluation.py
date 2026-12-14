@@ -23,7 +23,7 @@ _OPERATORS = {"overlap": 0, "kinetic": 1, "nuclear": 2, "dipole": 3, "rinv": 5,
 
 
 @lru_cache(maxsize=64)
-def _integral_function(operator, atoms_key, basis_key, nao, cart, split):
+def _integral_function(operator, atoms_key, basis_key, nao, cart, split, integral_device="auto"):
     atoms = np.asarray(atoms_key, dtype=np.int32)
     basis = np.asarray(basis_key, dtype=np.int32)
     offsets = atoms[:, 1, None] + np.arange(3)[None, :]
@@ -78,11 +78,13 @@ def _integral_function(operator, atoms_key, basis_key, nao, cart, split):
         return env.at[origin_start:origin_start+3].set(origin)
 
     linear, adjoint, second, second_adjoint = coefficient_products(
-        operator, atoms, basis, ncoeff, shape, cart, split, _OPERATORS[operator])
+        operator, atoms, basis, ncoeff, shape, cart, split, _OPERATORS[operator],
+        integral_device=integral_device)
 
     exponent_linear, exponent_adjoint = exponent_products(
         operator, atoms, basis, active, active_exponents, shape, cart, split,
-        _OPERATORS[operator], auxiliary_dim if operator == "three_center" else 1)
+        _OPERATORS[operator], auxiliary_dim if operator == "three_center" else 1,
+        integral_device=integral_device)
 
     def pack_exponents(env, exponents):
         return env.at[active_exponents].set(exponents, unique_indices=True)
@@ -92,7 +94,8 @@ def _integral_function(operator, atoms_key, basis_key, nao, cart, split):
         env = pack_exponents(env, exponents)
         packed = pack_geometry(pack_coefficients(env, coefficients), coords, origin)
         if operator == "three_center":
-            return evaluate_compact(atoms, basis, packed, shape, layout=3, cart=cart, split=split)
+            return evaluate_compact(atoms, basis, packed, shape, layout=3, cart=cart, split=split,
+                                    integral_device=integral_device)
         return evaluate_values(operator, atoms, basis, packed, nao, cart)
 
     @partial(value.defjvp, symbolic_zeros=True)
@@ -131,7 +134,7 @@ def _integral_function(operator, atoms_key, basis_key, nao, cart, split):
 
 
 def evaluate_differentiable(operator, atm, bas, fixed_env, coefficients, coords, origin,
-                          nao, cart=True, split=0, *, exponents=None):
+                          nao, cart=True, split=0, *, exponents=None, integral_device="auto"):
     """Evaluate with coefficient JVP/VJP/second products and exponent JVP/VJP.
 
     ``fixed_env`` retains fixed control/auxiliary data, with active coefficient
@@ -175,5 +178,5 @@ def evaluate_differentiable(operator, atm, bas, fixed_env, coefficients, coords,
         if exponents.dtype != jnp.float64 or exponents.shape != (int(active[:, 2].sum()),):
             raise ValueError("Exponents must be a float64 vector matching the active primitives")
     atoms_key, basis_key = tuple(map(tuple, atoms.tolist())), tuple(map(tuple, basis.tolist()))
-    return _integral_function(operator, atoms_key, basis_key, nao, bool(cart), split)(
+    return _integral_function(operator, atoms_key, basis_key, nao, bool(cart), split, integral_device)(
         fixed_env, coefficients, coords, origin, exponents)

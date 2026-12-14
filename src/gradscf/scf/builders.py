@@ -32,6 +32,8 @@ def _validate_reference_grid_options(config, *, cart, compute_local_hfx_features
     if config.grid_screen_tol > 0 and xc_type(local_xc_spec(config.xc_spec)) != "HF":
         raise NotImplementedError(
             "Response export for screened XC is not implemented; use grid_screen_tol=0.")
+    if compute_local_hfx_features and getattr(config.execution_plan, "strict_gpu", False):
+        raise NotImplementedError("Strict GPU cannot evaluate local HFX Rinv features")
     if compute_local_hfx_features and not cart:
         raise NotImplementedError("Local HFX reference features require Cartesian AOs.")
 
@@ -158,6 +160,15 @@ def complete_restricted_response_inputs(inputs, spec, basis, *, cart=True,
                     ao_deriv1=jnp.zeros((4, 0, nao), dtype=inputs.ao_deriv1.dtype))
     if inputs.dipole_integrals is not None:
         return inputs
+    if getattr(cfg.execution_plan, "strict_gpu", False):
+        from ..integrals.backends.native.one_electron import one_electron
+        if type(direct) is NativeDirectBasis:
+            plan, parameters = direct.plan, direct.parameters
+        else:
+            if topology is None:
+                topology, parameters = prepare_basis(spec, basis, cart=cart)
+            plan = make_plan(topology)
+        return replace(inputs, dipole_integrals=one_electron(plan, parameters, include_dipole=True)[3])
     if type(direct) is NativeDirectBasis:
         return replace(inputs, dipole_integrals=direct.plan.evaluate("dipole", direct.parameters))
     if topology is None:

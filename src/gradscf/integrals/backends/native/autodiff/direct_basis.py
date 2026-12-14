@@ -16,11 +16,12 @@ import numpy as np
 from ...._native import register_integrals
 from .common import batch_product, register_cpu_product, register_eager_dispatch, register_target_batch
 from .direct_jk import geometry_products
+from .libintx_jk import cuda_basis_available, cuda_jk_rule
 
 
 @lru_cache(maxsize=32)
 def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
-                private_output_bytes, screened):
+                private_output_bytes, screened, integral_device="auto"):
     from ..jk import (_density_transpose, _direct_operator, _jk_shape, _register_density_rules,
                       _zero_basis_tangent)
 
@@ -34,9 +35,10 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
         raise ValueError("Direct coordinate, coefficient, exponent and control storage must be independent")
     nops = int(with_j)+int(with_k)
     operator = _direct_operator(atoms_key, basis_key, cart, cutoff, workers,
-                                with_j, with_k, private_output_bytes, screened)
+                                with_j, with_k, private_output_bytes, screened, integral_device)
     push_env, pull_env = geometry_products(atoms_key, basis_key, cart, with_j, with_k,
-                                 workers=workers, cutoff=cutoff, private_output_bytes=private_output_bytes)
+                                          workers=workers, cutoff=cutoff, private_output_bytes=private_output_bytes,
+                                          integral_device=integral_device)
 
     def pack(env, c, a, r):
         return (env.at[coefficients].set(c, unique_indices=True)
@@ -50,7 +52,7 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
         result = 0.
         for tangent in tangents:
             if not isinstance(tangent, (ad.Zero, SymbolicZero)):
-                result = result + _zero_basis_tangent(message).bind(tangent)
+                result = result + _zero_basis_tangent(message, strict=integral_device == "gpu").bind(tangent)
         return result
 
     mixed = {}
@@ -137,7 +139,7 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
             # Nested geometry JVPs can materialize a zero basis tangent
             # inside custom_root. Only the mixed push has that last slot.
             register_cpu_product(primitive, partial(mixed_call, kind, size, mode), shape,
-                                 skip_zero_direction=(mode == 0))
+                                 skip_zero_direction=(mode == 0), integral_device=integral_device)
             batching.primitive_batchers[primitive] = partial(batch_product, primitive)
             ad.primitive_jvps[primitive] = partial(mixed_derivative, primitive)
             ad.primitive_transposes[primitive] = partial(mixed_transpose, products, mode)
@@ -180,7 +182,10 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
         base = (env, c, a, r, density, reference)
         for kind, tangent in (("coefficient", dc), ("exponent", da)):
             if not isinstance(tangent, ad.Zero):
-                if order == 2:
+                if integral_device == "gpu":
+                    terms.append(jnp.zeros_like(primal)+guard((tangent,),
+                        f"GPU direct J/K does not support {kind} derivatives"))
+                elif order == 2:
                     terms.append(jnp.zeros_like(primal)+guard((tangent,),
                         "Direct J/K third mixed geometry/basis derivatives are not implemented"))
                 elif is_pull:
@@ -245,6 +250,11 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
 
         register_target_batch(geometry_pull[order])
 
+    def cuda_call(kernel, transpose, via_host, env, c, a, r, density, reference, vector):
+        def host(*_):
+            return via_host(env, c, a, r, density, reference, vector)
+        return kernel(transpose, host, pack(env, c, a, r), density, reference, vector)
+
     families = {}
     for kind, size in (("coefficient", len(coefficients)), ("exponent", len(exponents))):
         push = core.Primitive(f"gradscf_direct_jk_{kind}_jvp")
@@ -276,11 +286,16 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
                             with_j=np.int32(with_j), with_k=np.int32(with_k),
                             workers=np.int32(workers))
 
+        kernel = cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k,
+                              strict=integral_device == "gpu",
+                              parameter=(kind, coefficients if kind == "coefficient" else exponents))
         register_cpu_product(push, partial(call, False, kind, size),
                              lambda env, c, a, r, density, reference, vector: (nops, *density.shape),
-                             skip_zero_direction=True)
+                             skip_zero_direction=True, cuda_rule=partial(cuda_call, kernel, False),
+                             integral_device=integral_device)
         register_cpu_product(pull, partial(call, True, kind, size),
-                             lambda *args, size=size: (size,))
+                             lambda *args, size=size: (size,), cuda_rule=partial(cuda_call, kernel, True),
+                             integral_device=integral_device)
         for primitive in (push, pull):
             batching.primitive_batchers[primitive] = partial(batch_product, primitive)
 
@@ -341,10 +356,16 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
         if not isinstance(denv, ad.Zero):
             terms.append(jnp.zeros_like(primal)+guard((denv,),
                 "Direct J/K basis AD requires fixed environment control data"))
-        if not isinstance(dc, ad.Zero):
-            terms.append(families["coefficient"][0].bind(*primals, dc))
-        if not isinstance(da, ad.Zero):
-            terms.append(families["exponent"][0].bind(*primals, da))
+        for kind, tangent in (("coefficient", dc), ("exponent", da)):
+            if isinstance(tangent, ad.Zero):
+                continue
+            # Old plugins must still accept closure zeros from custom_root
+            # without silently discarding any nonzero basis direction.
+            if integral_device == "gpu" and not cuda_basis_available():
+                terms.append(jnp.zeros_like(primal)+guard((tangent,),
+                    f"GPU direct J/K does not support {kind} derivatives"))
+            else:
+                terms.append(families[kind][0].bind(*primals, tangent))
         if not isinstance(dr, ad.Zero):
             terms.append(geometry_push[1].bind(*primals, dr))
         if not isinstance(dd, ad.Zero):

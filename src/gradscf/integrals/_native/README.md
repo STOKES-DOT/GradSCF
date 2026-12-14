@@ -57,10 +57,11 @@ PYTHONPATH=src python -m gradscf.integrals._native.build
 PYTHONPATH=src JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 python -m pytest -q tests/integrals/test_native_values.py
 ```
 
-The build verifies every vendored file before invoking CMake. It downloads
-nothing and writes generated headers/object files under `src/gradscf/integrals/_native/build/`; the
-private library goes into `src/gradscf/integrals/_native/lib/`. Both output directories
-are ignored by Git. An installed editable package does not need `PYTHONPATH`.
+CPU builds verify every pinned vendor file before invoking CMake.
+Native compilation downloads nothing. By default CMake uses a clean temporary
+build directory. Pass `--build-dir` to retain build products, using a separate
+directory for each compiler and architecture set. The private library goes
+into `src/gradscf/integrals/_native/lib/`. An installed editable package does not need `PYTHONPATH`.
 Rebuild against the installed JAX headers after changing JAX versions.
 Linux and macOS are supported build targets. `--jobs` defaults to 2 for
 compilation only. Integral
@@ -68,8 +69,9 @@ evaluation is serial by default and does not modify process-wide threading setti
 
 ## CUDA molecular grids
 
-With a CUDA-enabled JAX environment and the NVIDIA toolkit installed on Linux,
-build for the GPU's compute capability. This example targets V100 with CUDA 12:
+For normal installations use the separate `gradscf-cuda` plugin. Developers
+can still build a single CPU+CUDA library from a checkout on Linux. This
+command builds grids and electronic integrals for V100 with CUDA 12.
 
 ```sh
 PYTHONPATH=src python -m gradscf.integrals._native.build --cuda --cuda-architectures 70
@@ -91,6 +93,33 @@ point's owner. Set `GRADSCF_NATIVE_THREADS=4` to let up to four XLA CPU
 workers process disjoint tiles. Each worker reuses tile-local distances
 and products. Both native partitions evaluate every atom pair.
 
+## Molecular device selection
+
+See [the execution and storage API](../../../../API.md#molecular-execution-and-storage).
+The low-level `integral_device` policy is static PyTree metadata. `auto`
+retains the established lowering choices. `cpu` permits an explicit host
+bridge for a GPU consumer. `gpu` rejects unavailable routes instead of
+executing the host branch. The policy is carried by direct providers and
+auxiliary plans, including their derivative and supported AO-to-MO routes.
+
+In strict molecular SCF, `backends/native/one_electron.py` evaluates
+overlap, kinetic, point-nucleus attraction and dipole matrices on device.
+The kernel works on triangular primitive pairs, batches nuclei, and uses
+Hermite moments with FP64 Boys functions. It descends from a positive
+series at small arguments and uses upward recursion in the upper tail.
+The Boys JVP uses the next order. Recomputing the pair tiles under AD
+bounds the saved recurrence data. The kernel reuses the existing normalized
+basis representation and the Cartesian-to-real-spherical transformation
+through g. The CPU FFI described below remains the default for the raw
+operator API.
+
+The storage design draws on the distinction between resident and staged
+three-center factors in [GPU4PySCF DF](https://github.com/pyscf/gpu4pyscf/blob/9cb9973888d5316653806d6926cc83067490a7ea/gpu4pyscf/df/df.py#L188-L285)
+and the grouped work buffers of [LibintX's J engine](https://github.com/ValeevGroup/libintx/blob/dd5bb8b9536c913afea3260a1ef68dae4ce1dc0e/src/libintx/gpu/jengine/md/jengine.cc#L306-L391).
+GradSCF uses JAX tile reductions and synchronous host-panel reads. Those
+references add no runtime dependencies. The native build still uses the
+pinned LibintX revision below.
+
 ## One-electron geometry pullbacks
 
 For overlap, kinetic energy, nuclear attraction, dipole and Rinv,
@@ -108,12 +137,18 @@ the native library to use the additional leading cotangent dimension.
 
 ## CUDA direct J/K
 
-On Linux, supply a local [LibintX 098ffa5 source tree](https://github.com/ValeevGroup/libintx/tree/098ffa5e5df425ae78e4ed1302e3b4ec2735fe45)
-including its headers. This optional target uses the upstream Boys function
-and interpolation tables (LGPL-3.0-or-later). GradSCF implements the Cartesian
-Hermite recurrence, its directional derivatives and the direct contractions.
-The CPU build has no LibintX dependency. The V100 tests used CUDA 12.9, a
-C++20-capable CUDA host compiler and JAX FP64.
+The self-contained CUDA build uses GradSCF's FP64 Boys seeds with the
+existing Hermite recurrence, directional derivatives and direct contractions.
+At zero the moments are analytic. For positive arguments the upward path
+starts at F0 from erf, while the downward path starts at order m with the
+48-term positive Kummer series for T <= m+1. Geometric Hessian products
+require at most order 18. The legacy FFI names remain unchanged.
+
+To use upstream Boys interpolation tables instead, supply a local
+[LibintX 098ffa5 source tree](https://github.com/ValeevGroup/libintx/tree/098ffa5e5df425ae78e4ed1302e3b4ec2735fe45)
+including its headers. This optional backend requires a CUDA C++20 host
+toolchain and retains the upstream license and source checks. The CPU
+build has no LibintX dependency.
 
 ```sh
 PYTHONPATH=src python -m gradscf.integrals._native.build --cuda --cuda-architectures 70 --libintx-source "$LIBINTX_SOURCE"
@@ -123,8 +158,24 @@ PYTHONPATH=src JAX_PLATFORMS=cuda,cpu JAX_ENABLE_X64=1 python -m pytest -q tests
 Restart Python after rebuilding. On a CUDA device this enables direct
 Coulomb and exchange values, density response, and first and second
 geometry products for Cartesian and real spherical s–g shells. The existing
-`plan.get_jk` and SCF interfaces select the kernels. Long-range ERIs,
-basis-parameter products and higher angular momenta retain the CPU path.
+`plan.get_jk` and SCF interfaces select the kernels. A build exporting
+`GradSCFLibintXJKRangeCUDA` also accepts the fixed positive range parameter
+of `erf(omega*r12)/r12`. At each primitive quartet the Boys transformation
+uses `tau = omega / sqrt(omega**2 + rho)`, a prefactor `tau` and an effective
+exponent `rho * tau**2`. The same transformation applies to Schwarz bounds
+and center derivatives. The zero sentinel retains the ordinary Coulomb operator.
+There is no omega derivative. Automatic placement on an older v4 library
+uses CPU for positive omega. Strict mode rejects that combination. Rebuild
+the CUDA library and restart Python to enable the new capability.
+
+The optional `GradSCFLibintXJKBasisCUDA` symbol adds first derivatives on
+the same direct traversal. For coefficients the kernel omits the
+differentiated factor, so derivatives at zero coefficients are retained.
+For an exponent the negative squared distance raises one Cartesian leg
+by two powers on each axis, preserving the unraised AO scale. JAX also
+differentiates the radial normalization. The gggg products require Boys
+orders through 18. The contraction uses the original physical screening
+mask. Dense ERIs and mixed basis/geometry derivatives remain separate.
 GPU atomic sums can differ in the last few bits.
 
 The device recurrence in `libintx_eri.cuh` is independent of the
@@ -165,11 +216,23 @@ A batch of up to eight independent cotangents can reuse each selected
 integral block. Larger batches are tiled. The pair schedule and screening
 tables require quadratic storage. There is no four-index ERI buffer.
 
+## Occupied RI exchange
+
+`csrc/ri_exchange.cu` consumes a real projected panel X in auxiliary, AO,
+occupied-orbital order. Each thread block accumulates a 32-by-32 tile of
+the lower triangle of the Gram matrix. It mirrors off-diagonal tiles and
+writes separate results for at most eight partitions. The JAX caller sums
+these contributions. It bounds the extra output by the difference between
+the full-density and occupied-projection workspaces. The custom JVP is
+the sum of the cross product and its transpose. Density-based physical
+response and inconsistent-orbital checks retain their existing semantics.
+The routine is optional for ABI v1 and requires no new link dependency.
+
 ## CUDA auxiliary RI
 
 The [CUDA build](#cuda-direct-jk) exports `gradscf_libintx_ri_cuda_v1`.
 GradSCF's `csrc/libintx_ri.cu` uses the common Hermite recurrence and
-LibintX Boys tables for ordinary Coulomb integrals in FP64. A single
+the selected Boys evaluator for ordinary Coulomb integrals in FP64. A single
 auxiliary Gaussian is expanded against the constant function with no
 extra s normalization. The two-center metric is symmetric. Three-center
 values have shape `(naux, nao * (nao + 1) // 2)` with the lower triangle
@@ -188,8 +251,9 @@ compute `metric = plan.metric_factor(p, aux)` once, then differentiate
 basis. The three-center products support coefficient JVPs, VJPs and
 Hessian actions, and first-order exponent JVPs and VJPs. Auxiliary
 primitive parameters and higher exponent products remain unsupported.
-The host selects the metric rank and computes its Cholesky or spectral
-factor. The ordinary CUDA path whitens packed three-center values on
+The default fixed-geometry path selects the metric rank and computes its
+Cholesky or spectral factor on the host. Strict GPU uses the full-rank
+device Cholesky contract below. The ordinary CUDA path whitens packed three-center values on
 device. [Streamed GW](../../gw/README.md#streamed-native-ri) projects
 each raw block first.
 
@@ -432,12 +496,12 @@ Cartesian ERI shell windows retain coordinate products through order four;
 spherical windows, packed s4/s8 buffers and bounded slabs retain the separate
 first/second-order boundary. Packed values and coordinate products are produced
 in their requested layout, without gathering a full ERI tensor. Shell-direct J/K
-has its own density/coordinate rules, described below. ECP geometry AD
-remains unsupported.
+has its own density/coordinate rules, described below. The CPU ECP entry point
+does not expose geometry AD.
 
 CPU kernels provide the default integral products. The optional CUDA kernels
 above cover specific J/K, RI and slab products. Selected bounded and
-one-electron calls still use a CPU callback from CUDA. Periodic FFT/GTH
+raw one-electron calls still use a CPU callback from CUDA outside strict molecular SCF. Periodic FFT/GTH
 and spinor methods have separate interfaces.
 An explicitly requested full-s1 ERI output still requires O(nao^4) storage.
 
@@ -568,9 +632,9 @@ gradient = jax.jit(jax.grad(kinetic_from_log_scales))(beta)
 
 Joint first-order exponent/coefficient differentiation is supported. Exponent
 Hessians and mixed exponent/coefficient/geometry derivatives fail explicitly;
-pure coefficient HVP support is unchanged. Direct ECP, packed/slab ERI
-basis AD, direct-J/K primitive exponent AD, auxiliary-basis AD and GPU-native
-integral FFI remain unsupported. Tests compare
+pure coefficient HVP support is unchanged. Packed/slab ERI basis AD and
+auxiliary-basis AD remain unsupported. See the separate direct J/K and
+device ECP contracts above and below. Tests compare
 Cartesian/spherical s-through-g products against finite differences and verify
 the complete log-exponent/coefficient gradient through reconverged implicit
 DF-RHF. A small H2 joint Adam test establishes variational descent, not shared
@@ -578,13 +642,23 @@ MACE training or basis-set accuracy across molecules.
 
 ## Scalar ECP boundary
 
-Scalar ECP values use the dedicated vendored C kernel through the same plan
-facade. Preserve the supplied ECP terms, removed-core electron counts and
-effective nuclear charges; an unsupported derivative must not change this to
-an all-electron Hamiltonian. Direct ECP geometry/exponent and native ECP basis
-products are not implemented. The existing NNAO coefficient path computes
-fixed primitive ECP matrices and differentiates their normalized JAX contraction.
-It does not establish ECP force-loss or mixed geometry/basis support.
+The default scalar ECP matrix uses the vendored C kernel through f.
+Its raw output remains value-only. NNAO can contract fixed primitive ECP
+matrices with live coefficients. Preserve the removed-core electron counts
+and effective nuclear charges.
+
+An explicit GPU request uses `backends/native/ecp.py` through g. The
+local terms integrate polynomial Gaussian products with Gauss-Hermite
+moments for radial powers 2, 4 and 6. For nonlocal channels through g,
+the displaced Gaussian is projected using the finite angular orders that
+survive integration. The 110-point Lebedev rule integrates the resulting
+angular polynomials through degree 16. Radial integration follows the
+nested Gauss-Chebyshev mapping in the vendored `nr_ecp.c` with 255 and
+511 nonzero-weight nodes. The matrix becomes nonfinite if the two grids
+disagree beyond 1e-10 absolute plus 1e-11 relative, or if a narrow
+unresolved primitive has a non-negligible contribution bound. This check
+does not certify errors for arbitrary basis sets. There is no spin-orbit
+ECP, ECP parameter response or automatic replacement of molecular inputs.
 
 ## Why these upstream files
 

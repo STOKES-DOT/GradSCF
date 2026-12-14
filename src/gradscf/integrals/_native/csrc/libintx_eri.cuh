@@ -6,14 +6,48 @@
 #include <math_constants.h>
 #include <cmath>
 #include <type_traits>
+#ifdef GRADSCF_USE_LIBINTX_BOYS
 #include "libintx/boys/cuda/chebyshev.h"
 #include "libintx/cuda/forward.h"
+#endif
 
 namespace gradscf::libintx_ffi {
 namespace {
 
 constexpr int kMaxL = 4;  // gggg needs Boys orders 0 through 17 (gradient) or 18 (HVP)
 constexpr double kPi = 3.14159265358979323846;
+
+#ifdef GRADSCF_USE_LIBINTX_BOYS
+using BoysSeed = ::libintx::cuda::Boys;
+inline decltype(auto) boys_seed() { return ::libintx::cuda::boys(); }
+#else
+// F_m(t) = exp(-t)/(2m+1) * 1F1(1, m+3/2, t). Only the downward
+// branch requests m>0, with t<=m+1 and m<=18. Cache the FP64 series
+// denominators in constant memory to avoid a division in every term.
+constexpr int kSeriesTerms = 48;
+struct Reciprocals { double v[4*kMaxL+3+kSeriesTerms]; };
+__host__ __device__ constexpr Reciprocals half_inverses() {
+  Reciprocals result{};
+  for (int i=0; i<4*kMaxL+3+kSeriesTerms; ++i) result.v[i]=1./(i+.5);
+  return result;
+}
+__constant__ Reciprocals inverse_half=half_inverses();
+
+struct BoysSeed {
+  __device__ double compute(double t, int m) const {
+    if (m==0) {
+      const double root=sqrt(t);  // radial_terms handles t == 0
+      return .5*sqrt(kPi)*erf(root)/root;
+    }
+    double series=1.;
+#pragma unroll 8
+    for (int j=kSeriesTerms; j>0; --j)
+      series=1.+t*inverse_half.v[m+j]*series;
+    return .5*inverse_half.v[m]*exp(-t)*series;
+  }
+};
+inline BoysSeed boys_seed() { return {}; }
+#endif
 
 struct AO {
   int center, exponent, coefficient, count, power[3], shell;
@@ -216,11 +250,11 @@ struct Gradient { double v[4][3]; };
 // derivative) and the original three-center gradient for the mixed term.
 struct ProjectedGradient : Gradient { double value, first[3][3]; };
 
-// One LibintX seed suffices for a quartet. Recur down at small T and
+// One Boys seed suffices for a quartet. Recur down at small T and
 // up at large T, where the subtraction in the upward recurrence is safe.
 // For Hessian products dF_m/dT = -F_{m+1} requires one extra order.
 template<class Scalar>
-__device__ void radial_terms(const ::libintx::cuda::Boys& boys, double rho,
+__device__ void radial_terms(const BoysSeed& boys, double rho,
                              Scalar rr, int last, Scalar* radial) {
   constexpr bool dual=std::is_same_v<Scalar,Dual>;
   const int top=last+dual;
@@ -249,10 +283,10 @@ __device__ void radial_terms(const ::libintx::cuda::Boys& boys, double rho,
 }
 
 template<int MaxL, class Scalar, bool deriv, class Result>
-__device__ void add_primitive(const ::libintx::cuda::Boys& boys,
+__device__ void add_primitive(const BoysSeed& boys,
     const AO& a, const AO& b, const AO& c, const AO& d,
     const Expansion<MaxL,Scalar,deriv>& left, const Expansion<MaxL,Scalar,deriv>& right,
-    double norm, Result& out) {
+    double norm, Result& out, double omega=0.) {
   const auto& p=left.pair;
   const auto& q=right.pair;
   const auto *f=left.coeff, *g=right.coeff;
@@ -274,7 +308,15 @@ __device__ void add_primitive(const ::libintx::cuda::Boys& boys,
     count+=dims[l];
   }
   const double sum=p.p+q.p;
-  const double rho=p.p*(q.p/sum);
+  double rho=p.p*(q.p/sum);
+  // For erf(omega*r12)/r12 the Boys upper limit is tau. Rescaling
+  // the integration variable replaces rho by tau^2*rho at every order.
+  // With fixed exponents and omega neither factor has a center tangent.
+  if (omega>0.) {
+    const double tau=omega/sqrt(omega*omega+rho);
+    rho*=tau*tau;
+    norm*=tau;
+  }
   const double arg=rho*primal(rr);
   if (!(arg>=0. && isfinite(arg))) {
     if constexpr (deriv) out.v[0][0]=CUDART_NAN;
@@ -346,7 +388,7 @@ __device__ void add_primitive(const ::libintx::cuda::Boys& boys,
 }
 
 template<int MaxL, class Scalar, class Result, bool Cached=false>
-__device__ Result quartet(const ::libintx::cuda::Boys& boys, const AO& a,
+__device__ Result quartet(const BoysSeed& boys, const AO& a,
                            const AO& b, const AO& c, const AO& d, const double* env,
                            const double* tangent, const void* cache=nullptr,
                            int bra=0, int ket=0) {
@@ -362,19 +404,20 @@ __device__ Result quartet(const ::libintx::cuda::Boys& boys, const AO& a,
   };
   Result out={};
   const double norm=2.*kPi*kPi*a.scale()*b.scale()*c.scale()*d.scale();
+  const double omega=env[8];  // libcint PTR_RANGE_OMEGA, shared with Schwarz
   for (int i=0; i<a.count; ++i) for (int j=0; j<b.count; ++j) {
     const auto& p=product(a,b,i,j,bra);
     if (primal(p.pair.weight)==0.) continue;
     for (int k=0; k<c.count; ++k) for (int l=0; l<d.count; ++l) {
       const auto& q=product(c,d,k,l,ket);
-      if (primal(q.pair.weight)!=0.) add_primitive(boys,a,b,c,d,p,q,norm,out);
+      if (primal(q.pair.weight)!=0.) add_primitive(boys,a,b,c,d,p,q,norm,out,omega);
     }
   }
   return out;
 }
 
 template<int MaxL>
-__device__ double quartet_value(const ::libintx::cuda::Boys& boys, const AO& a,
+__device__ double quartet_value(const BoysSeed& boys, const AO& a,
                                 const AO& b, const AO& c, const AO& d, const double* env) {
   return quartet<MaxL,double,double>(boys,a,b,c,d,env,nullptr);
 }

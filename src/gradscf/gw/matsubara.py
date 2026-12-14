@@ -176,7 +176,11 @@ def _reference_self_energy(b, b_ref, energy, coeff, occupation, mu, gref_iw, ref
     in_eigenbasis = jnp.einsum("sik,wks,skj->wij", coupling, weight, coupling)
     sigma = jnp.einsum("pi,wij,qj->wpq", coeff, in_eigenbasis, coeff)
     # The purely thermal/intraband bosonic zero mode is constant in tau.
-    return sigma - jnp.einsum("Pik,wkl,Qlj,PQ->wij", b, gref_iw, b, reference["static"])
+    # Only G is complex. Keep both channels in one real contraction so
+    # the auxiliary pair product never requests an f64 x f64 -> c128 GEMM.
+    channels = jnp.stack((gref_iw.real, gref_iw.imag))
+    static = jnp.einsum("Pik,awkl,Qlj,PQ->awij", b, channels, b, reference["static"])
+    return sigma - jax.lax.complex(static[0], static[1])
 
 
 def _bubble_difference_inu(g_tau, gref_tau, b, cosine):

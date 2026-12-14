@@ -1,207 +1,207 @@
-# SCF 分阶段性能诊断
+# SCF performance by stage
 
-2026-11-04。生产起点 `d8c9c183`，隔离分支 `perf/bse-tddft-grid3-20261101`。
-本轮只新增诊断工具及报告，未修改生产数值内核、积分近似、网格或正式矩阵。
+2026-11-04. Production baseline `d8c9c183`, isolated branch `perf/bse-tddft-grid3-20261101`.
+This round added diagnostic tools and reports only. The production numerical kernels, integral approximations, grids and formal test matrix were unchanged.
 
-**本例最明确的前向成本来源是 GKS conventional packed 交换 K 收缩。**
-同输入 warm K 中位数16.294s，J为2.557s，XC为1.001s，spinor对角化含前后变换为0.128s。
-将独立 K 探针的工作区由64MB改为2048MB后，K为9.812s，最大数值差6.66e-16Ha。
-这是局部调度收益；没有对生产 SCF 实施优化，也没有端到端加速或 AD 等价验收结论。
+**The largest forward cost in this case was the conventional GKS exchange contraction K with packed integrals.**
+For identical inputs, median warm times were 16.294 s for K, 2.557 s for J, 1.001 s for XC and 0.128 s for spinor diagonalization including the surrounding transformations.
+Increasing the workspace for the isolated K probe from 64 MB to 2048 MB reduced the time to 9.812 s with a maximum numerical difference of 6.66e-16 Ha.
+This gain applies to local scheduling. Production SCF was unchanged, and neither end-to-end speedup nor AD equivalence was established.
 
-## 1. 资源、版本与实际执行
+## 1. Resources, versions and execution
 
-原矩阵在521个原始配置完成后暂停，确认无孤立日志或活动科学 worker，没有中断案例。
-诊断作业115855依赖原115757结束；后继115856依赖诊断结束，三者串行。
-始终只有一份 NV5090×1、64逻辑CPU、256GiB 分配在运行。
+The original matrix paused after 521 original configurations finished. No orphaned logs or active calculation workers remained, and no case was interrupted.
+Diagnostic job 115855 waited for the original job 115757 to finish. The successor 115856 waited for the diagnostic job. All three ran sequentially.
+Only one allocation of 1 NV5090, 64 logical CPUs and 256 GiB was active at a time.
 
-诊断分配从17:30:04至17:58:35，约28分31秒，时限30分钟。
-四子进程实测墙钟合计1710.332s；此前同一工程资源内的smoke为12.221s，总计1722.554s。
-原矩阵已在115856恢复。GPU仅属于分配资源，所有本次数值计算均为 CPU；不报告GPU性能。
+The diagnostic allocation ran from 17:30:04 to 17:58:35, about 28 min 31 s, with a 30 min limit.
+The four subprocesses took 1710.332 s of wall time in total. An earlier smoke test within the same project allocation took 12.221 s, bringing the recorded total to 1722.554 s.
+The original matrix resumed in 115856. All numerical work in this diagnostic ran on CPU. The GPU was reserved but unused, so no GPU performance is reported.
 
-环境为 n006 / AMD EPYC9654、Python3.11.15、JAX/jaxlib0.10.0、NumPy2.4.4。
-生产源码来自 `candidate-roundoff-20261104`，四进程记录的86个相关Python源码哈希一致。
-实际加载库为该目录下 `src/gradscf/integrals/_native/lib/libgradscf_integrals.so`，SHA256：
+The environment on n006 used an AMD EPYC 9654, Python 3.11.15, JAX/jaxlib 0.10.0 and NumPy 2.4.4.
+The production source came from `candidate-roundoff-20261104`. All four processes recorded identical hashes for the 86 relevant Python source files.
+The loaded library was `src/gradscf/integrals/_native/lib/libgradscf_integrals.so` in that directory, with SHA256 digest
 
 ```text
 ce51d885d4b65e753b5f56863470f1f1bb9c41d4b0762e47df5128e0d0b8feb8
 ```
 
-主要8逻辑CPU进程实际绑定CPU0..7，分别为8个物理核；OMP/BLAS为1，libcint请求8个workers。
-旧正式矩阵的CPU8 step绑定0..3和192..195，是4物理核的8个SMT线程。
-因此旧709.015s与本次559.886s不属于相同资源拓扑，不能称为优化收益。
-CPU64对照绑定0..31和192..223，并请求64个native workers；其SCF未在600s内返回完整结果。
+The main 8-logical-CPU process was bound to CPUs 0..7 on 8 distinct physical cores. OMP/BLAS used 1 thread and libcint requested 8 workers.
+The CPU8 step of the earlier formal matrix used CPUs 0..3 and 192..195, corresponding to 8 SMT threads on 4 physical cores.
+The earlier 709.015 s and the current 559.886 s therefore reflect different resource topologies and cannot establish an optimization gain.
+The CPU64 control used CPUs 0..31 and 192..223 and requested 64 native workers. Its SCF calculation did not return a complete result within 600 s.
 
-所有时间均以秒记录并同步结果；MB/GB为十进制，分配和RSS保护阈值的GiB为二进制。
-RSS guard为200GiB，单step预留240GiB，软件 `max_memory=180000` MB；三者含义不同。
+All timings are in seconds with results synchronized. MB and GB are decimal. GiB is binary for allocations and RSS guard thresholds.
+The RSS guard was 200 GiB, the reservation per step was 240 GiB and the software setting was `max_memory=180000` MB. These limits serve different purposes.
 
-## 2. 体系与计时协议
+## 2. System and timing protocol
 
-主体系是对苯醌阴离子 C6H4O2−，charge−1、spin1，Cartesian def2-TZVP，PBE0，grid_level3。
-空间AO312、spinor维数624、电子数57，网格152104点。初猜hcore，最多200周期，
-能量/密度RMS/轨道梯度门槛分别1e-10Ha、1e-8、1e-7Ha。
+The main system was the p-benzoquinone anion C6H4O2−, with charge −1, spin 1, Cartesian def2-TZVP, PBE0 and grid_level 3.
+It had 312 spatial AOs, a spinor dimension of 624, 57 electrons and 152104 grid points. The hcore initial guess was used with up to 200 cycles.
+The thresholds for energy, density RMS and orbital gradient were 1e-10 Ha, 1e-8 and 1e-7 Ha, respectively.
 
-| 阶段 | 实际任务 | 结果 |
+| Stage | Work performed | Result |
 |---|---|---|
-| GKS8 clean | 未插桩、完整conventional SCF | 25周期收敛，facade559.885869s |
-| GKS8 diagnostic | 显式固定5周期、cProfile、CPU trace、准备阶段同步hooks及微核 | facade161.748993s，全部诊断约453.43s |
-| UKS8 RI diagnostic | 真正weigend 2c/3c RI、完整SCF，带同步hooks/cProfile | 25周期收敛，facade85.826772s |
-| GKS64 clean | 原GKS任务，仅改线程/绑核配置 | 600s墙钟超时，未得到完整SCF验收结果 |
+| GKS8 clean | Full conventional SCF without instrumentation | Converged in 25 cycles, facade time 559.885869 s |
+| GKS8 diagnostic | Fixed 5 cycles, cProfile, CPU trace, synchronized preparation hooks and microkernels | Facade time 161.748993 s, about 453.43 s for all diagnostics |
+| UKS8 RI diagnostic | Full SCF with explicit weigend 2c/3c RI, synchronized hooks and cProfile | Converged in 25 cycles, facade time 85.826772 s |
+| GKS64 clean | Original GKS task with only thread count and affinity changed | Wall-time limit reached at 600 s, no complete SCF result for acceptance |
 
-GKS clean能量−381.2340642402313Ha，轨道梯度8.26933e-8，通过原门槛。
-fixed5只覆盖5次有效advance，另有scan前的初始Fock/XC与对角化；它不是总共5次Fock。
-其能量−378.9197030735884Ha、梯度1.79496，明确未收敛、`scientific_pass=false`。
-原始与有效输入分别保存，没有修改正式配置或把这个探针纳入收敛/速度比较。
+The clean GKS energy was −381.2340642402313 Ha and the orbital gradient was 8.26933e-8, meeting the original thresholds.
+The fixed5 run covered 5 effective advance steps. The initial Fock/XC evaluation and diagonalization preceded the scan, so the total exceeded 5 Fock evaluations.
+Its energy of −378.9197030735884 Ha and gradient of 1.79496 indicated nonconvergence, with `scientific_pass=false`.
+The original and effective inputs were saved separately. The formal configuration was unchanged, and this probe was excluded from convergence and speed comparisons.
 
-每个facade时间包含对象构造、积分/网格准备、首次编译和求解，排除imports、basis-dimension
-preflight、证书与状态I/O。外层guard覆盖整个进程。clean没有hooks/cProfile/trace。
-diagnostic同步点改变调度、融合或等待落账，不能直接与clean取比值。
-微核以固定5周期返回态为输入，独立lower/compile/首次执行/warm，所有数组作为动态参数。
+Each facade time includes object construction, integral and grid preparation, first compilation and solution. It excludes imports, basis-dimension preflight, certificate I/O and status I/O.
+The outer guard covers the entire process. Clean runs used no hooks, cProfile or trace.
+Diagnostic synchronization can change scheduling, fusion or the attribution of waiting time, precluding direct ratios with clean runs.
+Microkernels took the state returned after the fixed 5 cycles as input. Lowering, compilation, first execution and warm runs were measured separately with all arrays passed as dynamic arguments.
 
-UKS使用RI及实数分自旋表示、流式网格；GKS使用conventional及复数spinor表示、常驻AO。
-两者能量分别为−381.2336077809417和−381.2340642402313Ha，不是相同积分近似，
-不将85.8/559.9或旧117/709称作隔离的GKS/UKS实现倍率。
+UKS used RI, separate real spin channels and a streamed grid. Conventional GKS used complex spinors and resident AOs.
+Their energies were −381.2336077809417 and −381.2340642402313 Ha, respectively. The integral approximations differed.
+Neither 85.8/559.9 nor the earlier 117/709 isolates the relative speed of the GKS and UKS implementations.
 
-## 3. 积分与准备阶段
+## 3. Integrals and preparation
 
-以下均为诊断运行的**同步inclusive跨度**，包含相应首次编译/绑定；父子行不能相加。
-例如auxiliary factors已包含2c/3c，GKS输入组装已包含ERI和网格/AO。
+These **synchronized inclusive intervals** from diagnostic runs include the relevant first compilation and binding costs. Parent and child rows overlap.
+For example, auxiliary factors include 2c/3c integrals, and GKS input assembly includes ERIs and grid/AO preparation.
 
-| 边界 | GKS conventional / s | UKS true RI / s |
+| Boundary | GKS conventional / s | UKS true RI / s |
 |---|---:|---:|
-| 输入组装总计 | 34.785332 | 8.257115 |
+| Total input assembly | 34.785332 | 8.257115 |
 | `_build_common` | 34.404505 | 7.850294 |
-| 基组准备 | 0.336718 | 0.340709，另有辅助基准备0.149586 |
-| 网格/AO context | 2.612996 | 0.569073 |
-| 其中分子网格生成 | 0.128298 | 0.120648 |
-| 常驻AO及一阶导数求值 | 2.032024 | 流式，不在此处一次性求值 |
+| Basis preparation | 0.336718 | 0.340709 plus 0.149586 for the auxiliary basis |
+| Grid/AO context | 2.612996 | 0.569073 |
+| Of which molecular grid generation | 0.128298 | 0.120648 |
+| Resident AO values and first derivatives | 2.032024 | Streamed, no full evaluation at this stage |
 | overlap | 2.540375 | 2.514191 |
 | kinetic | 0.332528 | 0.307127 |
 | nuclear attraction | 0.460444 | 0.433773 |
-| s4四中心ERI | 27.428933 | 不使用 |
-| 辅助基factor准备 | 不使用 | 2.391897 |
-| 其中2c/3c积分 | 不使用 | 1.619570 |
-| RI factor unpack | 不使用 | 0.436179 |
+| s4 four-center ERIs | 27.428933 | Unused |
+| Auxiliary factor preparation | Unused | 2.391897 |
+| Of which 2c/3c integrals | Unused | 1.619570 |
+| RI factor unpack | Unused | 0.436179 |
 | dipole | 0.383816 | 0.360293 |
 
-overlap是较早触发FFI/JIT的入口，其2.54s不是纯重叠积分算术时间。
-本轮不把native积分生成、分配、布局和首次编译进一步伪拆为不存在的计时。
-SCF没有四指标AO→MO变换；该项明确为not_applicable，而不是测得0秒。
+Overlap is an early FFI/JIT entry point, so its 2.54 s includes costs beyond the integral arithmetic.
+The instrumentation did not separately time native integral generation, allocation, layout and first compilation.
+SCF performs no four-index AO→MO transformation here. That entry is explicitly marked not_applicable and has no measured duration of 0 s.
 
-## 4. SCF与固定输入收缩
+## 4. SCF and fixed-input contractions
 
-| 同步边界 | GKS fixed5 / s | UKS RI完整25周期 / s |
+| Synchronized boundary | GKS fixed5 / s | UKS RI, all 25 cycles / s |
 |---|---:|---:|
-| solver外层总跨度 | 126.932679 | 77.548795 |
-| 初始energy/Fock | 23.382934 | 5.323715 |
-| 其中初始generalized JK | 19.433703 | 未以该接口测量 |
-| 其中初始J-only | 2.767500 | 未独立测量 |
-| 其中初始四spin K | 16.506863 | 未独立测量 |
-| 其中初始XC | 3.801381 | 与流式求值融合 |
-| **直接`solve_scf`跨度** | **101.902090** | **67.708556** |
-| 末次raw Fock重评估 | 不另列 | 3.556829 |
+| Total outer solver interval | 126.932679 | 77.548795 |
+| Initial energy/Fock | 23.382934 | 5.323715 |
+| Of which initial generalized JK | 19.433703 | Not measured through this interface |
+| Of which initial J-only | 2.767500 | Not measured separately |
+| Of which initial K for four spin blocks | 16.506863 | Not measured separately |
+| Of which initial XC | 3.801381 | Fused with streamed evaluation |
+| **Directly measured `solve_scf` interval** | **101.902090** | **67.708556** |
+| Final raw Fock reevaluation | Not listed separately | 3.556829 |
 
-两列周期数和数学算法不同，不横向计算速度比。初始评估含首次编译，不是warm。
-`solve_scf`是直接同步测量，不是从facade相减推测；但它仍包含编译、迭代与等待。
+The cycle counts and mathematical algorithms differ, so no speed ratio is computed across columns. Initial evaluations include first compilation.
+The `solve_scf` interval was measured directly with synchronization, independently of facade timing. It includes compilation, iterations and waiting.
 
-### 4.1 显式编译后的微核
+### 4.1 Microkernels after explicit compilation
 
-大项3次warm，小矩阵10次；样本完整同步。下面不是生产scan可直接相加的时间分区。
+Large operations used 3 warm runs and small matrices used 10. Each sample was fully synchronized. These independent timings overlap in the production scan.
 
-| 固定输入边界 | warm中位数 / s | 样本数 | 独立compile / s |
+| Fixed-input boundary | Warm median / s | Samples | Separate compile / s |
 |---|---:|---:|---:|
 | packed J-only | 2.556542 | 3 | 0.096207 |
-| 四spin blocks K，生产默认调度 | **16.293958** | 3 | 0.068078 |
-| K，2048MB及block_size上限16 | **9.812284** | 3 | 0.064467 |
+| K for four spin blocks, production default schedule | **16.293958** | 3 | 0.068078 |
+| K, 2048 MB and block_size capped at 16 | **9.812284** | 3 | 0.064467 |
 | generalized JK | 18.831254 | 3 | 0.140095 |
-| XC能量及势 | 1.000868 | 3 | 0.592599 |
-| spinor正交化 | 0.002415 | 10 | 0.099340 |
-| spinor对角化含前后变换 | 0.128255 | 10 | 0.036922 |
+| XC energy and potential | 1.000868 | 3 | 0.592599 |
+| Spinor orthogonalization | 0.002415 | 10 | 0.099340 |
+| Spinor diagonalization including surrounding transformations | 0.128255 | 10 | 0.036922 |
 | AO DIIS commutator | 0.042497 | 10 | 0.026783 |
-| 密度投影 | 0.007625 | 10 | 0.031710 |
-| 占据加权MO残差 | 0.014921 | 10 | 0.047153 |
-| 完整energy/Fock | **19.751787** | 3 | 0.657524 |
+| Density projection | 0.007625 | 10 | 0.031710 |
+| Occupation-weighted MO residual | 0.014921 | 10 | 0.047153 |
+| Full energy/Fock | **19.751787** | 3 | 0.657524 |
 
-11个实测微核全部完成目标warm数，12项数值一致性检查通过。
-完整energy/Fock相对fixed5返回态：E、Exc、Fock最大差均为0；分项重构Fock最大差3.55e-15Ha。
-真正DIIS历史外推未独立测量，因为返回态不保留ring history；没有捏造代表性历史。
-已测的是其误差commutator。实际历史外推及小矩阵求解仍包含在scan跨度中。
+All 11 microkernels completed their target warm runs and all 12 numerical consistency checks passed.
+Relative to the state returned by fixed5, the full energy/Fock evaluation gave maximum differences of 0 for E, Exc and Fock. The Fock matrix reconstructed from individual contributions differed by at most 3.55e-15 Ha.
+The returned state does not retain the DIIS ring history, so historical extrapolation was not measured separately. No synthetic history was substituted.
+The error commutator was measured. Actual history extrapolation and the small matrix solve remain included in the scan interval.
 
-### 4.2 已确认的调度限制
+### 4.2 Confirmed scheduling limits
 
-[`generalized_jk`](../../../src/gradscf/scf/gks.py) 没把facade预算传入公共packed contractor。
-[`build_jk_from_packed`](../../../src/gradscf/integrals/molecular/jk.py) 因而仍用64MB额外工作区。
-该接口的工作区预算排除了ERI、密度与调用者其他数据，不能盲目把总预算180000MB原样转发。
+[`generalized_jk`](../../../src/gradscf/scf/gks.py) did not pass the facade budget to the shared packed contraction routine.
+[`build_jk_from_packed`](../../../src/gradscf/integrals/molecular/jk.py) therefore retained its default extra workspace of 64 MB.
+This workspace excludes ERIs, density and other caller data. Passing through the full 180000 MB budget would ignore those allocations.
 
-本例s4为48828×48828，共2,384,173,584元素；CPU native streaming目前接收s8，
-s4走portable(1)。元素数超过2^31，J从小buffer的直接einsum切为分块gather；
-该保护分支从304AO触发，但本轮没有303/304相邻点对照，不能量化所谓性能悬崖。
-native s8还受dtype及workspace判定约束；本例四spin complex K的native工作区估计约62.3MB，
-超过默认64MB预算保留20%后的可用量，因此只切换为s8也不保证激活native路径。
+The s4 array here has shape 48828×48828 and contains 2,384,173,584 elements. Native CPU streaming currently accepts s8, while s4 uses portable(1).
+The element count exceeds 2^31, so J switches from direct einsum on small buffers to a tiled gather.
+The guard activates at 304 AOs. No adjacent 303/304 comparison was run to quantify a possible performance discontinuity.
+Native s8 also checks dtype and workspace. The estimated native workspace for complex K with four spin blocks is about 62.3 MB,
+exceeding the space available after reserving 20% of the default 64 MB budget. Switching to s8 alone therefore cannot guarantee native execution.
 
-默认K实际`p=1,q=9`，约10920个tile；2048MB对照实际`p=1,q=312`，约312个tile。
-所以不能把收益称为“16行批量”：16只是上限，实际p没有增大。
-同ERI、同密度、同线程与精度下，K由16.293958降至9.812284s，减少6.481674s、约39.78%，
-仅该微核的时间比为0.602204（1.6606×）。最大差6.66e-16Ha、RMS9.44e-18Ha。
-未改变基组、积分近似、轨道窗口或丢弃spin块。
+The default K schedule used `p=1,q=9`, about 10920 tiles. The 2048 MB control used `p=1,q=312`, about 312 tiles.
+The 16-row setting was only an upper bound. The actual p did not increase to 16.
+With identical ERIs, density, threads and precision, K fell from 16.293958 to 9.812284 s, a reduction of 6.481674 s or about 39.78%.
+The time ratio for this microkernel alone was 0.602204 (1.6606× speedup). The maximum difference was 6.66e-16 Ha and the RMS difference was 9.44e-18 Ha.
+The basis, integral approximation and orbital window were unchanged, and all spin blocks were retained.
 
-## 5. 编译、trace与内存
+## 5. Compilation, trace and memory
 
-| 诊断 | 精确backend_compile_and_load Python调用数 | self / s | cumulative / s |
+| Diagnostic | Exact Python call count for backend_compile_and_load | self / s | cumulative / s |
 |---|---:|---:|---:|
 | GKS fixed5 | 278 | 5.553344 | 5.553547 |
 | UKS RI | 298 | 6.035976 | 6.036219 |
 
-这是该函数调用次数，不是独立executable数，也不包括所有tracing/lowering成本。
-GKS cProfile中`synchronize` self约121.98s，是异步执行等待的落账位置，不能叫同步器算法瓶颈。
-后续warm收缩仍需16s，而独立K编译仅约0.07s，证据支持先优化执行调度。
+The counts refer to function calls. They neither count unique executables nor cover all tracing and lowering costs.
+In the GKS cProfile output, about 121.98 s of self time in `synchronize` reflects waits for asynchronous work. This attribution does not establish a synchronization algorithm bottleneck.
+The warm contraction still took 16 s while separate K compilation took about 0.07 s, supporting a focus on execution scheduling.
 
-Chrome trace有100,516条带module/op/run/device标识的运行期HLO候选；但恰好1,000,000条X事件，
-所有新事件只覆盖到trace约59.09s，SCF scan约59.76s才开始，且没有`solve_scf` annotation或
-`jit_scan` HLO事件。文件可正常解析，疑似事件上限截断，不能认为HLO覆盖了完整161.75s。
-长父span结束时间不等于后续事件被记录。本次**不能给scan内JK/XC/DIIS运行期百分比**。
-原始操作统计仅适用于已覆盖的准备/初始评估；xplane是否保留更多事件未另行解码。
-CPU线程事件inclusive时长不是wall-time分区；父子、线程、module不可直接相加。
+The Chrome trace contained 100,516 candidate runtime HLO records carrying module/op/run/device identifiers. There were exactly 1,000,000 X events.
+New events stopped about 59.09 s into the trace. The SCF scan started at about 59.76 s, and neither a `solve_scf` annotation nor a
+`jit_scan` HLO event appeared. The file parsed successfully, but a likely event limit prevented confirmation of HLO coverage for the entire 161.75 s.
+The end of a long parent span does not establish that later events were captured. **The trace cannot establish JK/XC/DIIS runtime percentages within the scan.**
+Raw operation statistics apply only to the covered preparation and initial evaluation stages. The xplane file was not decoded separately to check for further events.
+Inclusive CPU thread times overlap across parents, children, threads and modules and cannot be summed to recover wall time.
 
-| 对象或指标 | bytes | 含义 |
+| Object or metric | bytes | Interpretation |
 |---|---:|---|
-| GKS s4 ERI | 19,073,388,672 | 单个积分数组逻辑容量 |
-| 常驻AO values | 379,651,584 | 152104×312 float64 |
-| 常驻AO deriv1 | 1,518,606,336 | 4×152104×312 float64，含value分量 |
-| UKS RI factors | 417,411,072 | 536×312×312 float64；不等价于conventional积分 |
-| GKS clean进程峰值RSS | 25,458,413,568 | ru_maxrss，约25.46GB |
-| GKS诊断含全部微核峰值RSS | 28,710,629,376 | 含profiler、缓存与延长inputs生命周期 |
-| UKS RI诊断峰值RSS | 3,481,735,168 | 其自身算法和流式布局 |
-| 默认K compiler temporary | 14,020,104 | buffer accounting，不是RSS |
-| 调度对照K compiler temporary | 485,961,352 | 更快的工作区有内存代价 |
-| XC compiler temporary | 2,658,777,944 | 内核分析值，不是进程独立峰值 |
+| GKS s4 ERI | 19,073,388,672 | Logical size of one integral array |
+| Resident AO values | 379,651,584 | 152104×312 float64 |
+| Resident AO deriv1 | 1,518,606,336 | 4×152104×312 float64, including the value component |
+| UKS RI factors | 417,411,072 | 536×312×312 float64, a different approximation from conventional integrals |
+| GKS clean process peak RSS | 25,458,413,568 | ru_maxrss, about 25.46 GB |
+| GKS diagnostic peak RSS with all microkernels | 28,710,629,376 | Includes profiler, caches and extended input lifetimes |
+| UKS RI diagnostic peak RSS | 3,481,735,168 | Specific to its algorithm and streaming layout |
+| Default K compiler temporary | 14,020,104 | Compiler buffer accounting, distinct from RSS |
+| Alternative K schedule compiler temporary | 485,961,352 | The faster schedule requires more workspace |
+| XC compiler temporary | 2,658,777,944 | Kernel analysis only, no isolated process peak |
 
-UKS resident AO点维度为0代表流式网格，权重仍有152104点，不是省略了DFT网格。
-diagnostic捕获inputs供micro复用，延长ERI生命周期，但不深拷贝或落盘19GB张量。
-每个独立进程有0.2s RSS sampler和ru_maxrss；短峰值可能漏采。没有每微核的独立RSS峰值。
-CPU64在600s触发墙钟保护、峰值约26.34GB，未发生记录中的OOM；无终态、周期或可接受速度比。
-不能凭它断定加核普遍更慢，也不能承诺更多线程会解决当前调度问题。
+The UKS resident AO point dimension of 0 indicates grid streaming. The weights still cover 152104 grid points.
+The diagnostic retained inputs for microkernel reuse, extending ERI lifetime without deep-copying or writing the 19 GB tensor to disk.
+Each independent process used a 0.2 s RSS sampler and ru_maxrss. Sampling may miss short peaks. No isolated per-microkernel RSS peak is available.
+CPU64 hit the wall-time guard at 600 s with a peak of about 26.34 GB and no recorded OOM. It provided no final state, cycle count or valid speed ratio.
+The result cannot establish a general slowdown with more cores or predict that more threads will resolve this scheduling issue.
 
-## 6. 按证据排序的后续优化
+## 6. Follow-up optimizations ranked by evidence
 
-| 优先级 | 最小改动方向 | 本轮证据与验证要求 |
+| Priority | Minimal change | Evidence and validation requirements |
 |---|---|---|
-| 1 | 贯通消费者的总预算、常驻数据预留与packed J/K工作区；测试有界CPU调度 | 同输入K减少39.78%；先做完整收敛SCF与原算子比较，再跑非对称/batch/complex、JVP/VJP和已有几何/NN回归。不能直接把全部总预算当工作区，也不外推端到端倍率 |
-| 2 | 复用现有native s8能力，或让CPU消费者直接有效消费s4；避免大量小gather | 当前s4没有走native streaming，K有10920个tile；最小实验应对齐同一ERI/density并独立计转换成本，保留pair权重、spin-offdiagonal与积分/密度高阶AD。不是新增生产积分器或改为RI |
-| 3 | 结合AO规模、tile和实际物理核拓扑管理native/JAX/BLAS线程 | 8物理核clean已完成，64逻辑CPU对照未在600s内完成；下一步先固定准备数据分离J/K线程收益，区分收敛轨迹、native线程与JAX pool，不做无界调参 |
-| 4 | 再处理重复准备、编译固定成本和属性按需构建 | 冷编译入口约5.55s，dipole约0.38s，优先级低于16.29s热K；同签名动态输入/几何/模型参数更新必须正确失效，不能缓存旧收敛态 |
+| 1 | Connect the consumer budget, resident data reservation and packed J/K workspace. Test bounded CPU scheduling. | K time fell by 39.78% on identical inputs. Compare fully converged SCF against the original operator first, then test asymmetric, batched and complex inputs, JVP/VJP and existing geometry/NN regressions. Reserve space for resident data and measure end-to-end speed separately. |
+| 2 | Reuse native s8 support or consume s4 efficiently on CPU to avoid many small gathers. | Current s4 bypasses native streaming and K has 10920 tiles. Match ERIs and density, time conversion separately and preserve pair weights, spin off-diagonal blocks and higher-order AD for integrals and density. Keep the existing production integrator and conventional approximation. |
+| 3 | Coordinate native, JAX and BLAS threads with AO count, tiling and physical core topology. | The 8-physical-core clean run completed. The 64-logical-CPU control exceeded 600 s. Start with fixed prepared inputs to isolate J/K thread scaling. Distinguish convergence trajectories, native threads and the JAX pool. Bound the tuning sweep. |
+| 4 | Then address repeated preparation, fixed compilation costs and on-demand property construction. | About 5.55 s for cold compilation entry points and 0.38 s for dipole rank below 16.29 s for warm K. Invalidate cached data when dynamic inputs, geometry or model parameters change under the same signature. Never reuse stale converged states. |
 
-目前没有生产优化收益验收；没有在收敛态上复测调度对照或测试其AD。
-未对LDA/GGA/RSH、neural XC、GPU、核梯度或训练步做本轮性能推广。
-没有把本次前向数据用来否定AD或宣称调用libcint便能解决全部问题。
+Production gains remain unverified. The schedule comparison has not been repeated at convergence or checked for AD.
+This round provides no performance conclusions for LDA/GGA/RSH, neural XC, GPU, nuclear gradients or training steps.
+The forward measurements neither discredit AD nor establish that calling libcint alone would resolve all bottlenecks.
 
-## 7. 文件与复跑
+## 7. Files and reproduction
 
-- [run_plan.json](run_plan.json)、[phase_results.json](phase_results.json)：预算及实际状态。
-- [cases/](cases/)：完整几何/基组/XC/阈值配置。
-- [stage_measurements.csv](stage_measurements.csv)、[kernel_measurements.csv](kernel_measurements.csv)：原始逐边界/逐微核汇总。
-- [compile_counts.json](compile_counts.json)、[environment.json](environment.json)：编译调用语义、加载路径、源码及原始文件SHA256。
-- 本地 `raw/`（Git忽略）保留逐条events、samples、pstats及Chrome gzip；155MB xplane保留远端。
-- 权威原始路径：`jy_gpu_2:~/private/homefile/gradscf-scf-solver-20261102/results/stage-profile-115855/`。
-- [commands.txt](commands.txt) 给出独立clean、诊断与纯元数据分析命令。
+- [run_plan.json](run_plan.json) and [phase_results.json](phase_results.json) record budgets and actual status.
+- [cases/](cases/) contains the complete geometries, bases, XC settings and thresholds.
+- [stage_measurements.csv](stage_measurements.csv) and [kernel_measurements.csv](kernel_measurements.csv) summarize the original boundary and microkernel measurements.
+- [compile_counts.json](compile_counts.json) and [environment.json](environment.json) document compilation call semantics, loaded paths and SHA256 hashes of source and raw files.
+- The local Git-ignored `raw/` directory retains individual events, samples, pstats and the gzipped Chrome trace. The 155 MB xplane file remains on the remote host.
+- The authoritative raw data reside at `jy_gpu_2:~/private/homefile/gradscf-scf-solver-20261102/results/stage-profile-115855/`.
+- [commands.txt](commands.txt) lists standalone commands for clean runs, diagnostics and metadata-only analysis.
 
-本次三项诊断/完整SCF成功完成，条件CPU64测试超时；这不替代60体系验收。
+Three diagnostics or full SCF runs completed successfully. The conditional CPU64 test timed out. Acceptance across the 60 systems remains a separate requirement.

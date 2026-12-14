@@ -95,7 +95,7 @@ def _unrestricted_scf_state(source):
     reference = source._put_on_requested_device(source._build_reference(spec, config=config))
     for name, signature in zip(("mo_coeff", "mo_occ"), source._cached_orbital_key):
         value = getattr(reference, name)
-        if value is not getattr(source, name) and _array_signature(value) != signature:
+        if value is not getattr(source, name) and source._orbital_key(value) != signature:
             raise RuntimeError("SCF orbital arrays changed; run SCF again")
     _check_scf_energy(source, reference.mf_energy)
     source.reference = reference

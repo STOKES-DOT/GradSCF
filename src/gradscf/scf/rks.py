@@ -10,6 +10,7 @@ from jax.lax import Precision
 from jaxtyping import Array
 
 from .._memory import DEFAULT_MAX_MEMORY_MB, validate_memory_mb
+from ..integrals.molecular.host_ri import HostRIFactors, as_df_factors
 from gradscf.integrals.basis import CartesianBasis
 from gradscf.integrals import (
     build_j_from_eri_pair_matrix,
@@ -40,6 +41,7 @@ from .core import (
 )
 from ._pytree import pytree_dataclass
 from .rsh import local_xc_spec, validate_rsh_inputs
+from .execution import ExecutionPlan
 from .energy import XCContribution, restricted_energy, restricted_fock
 from .iteration import run_restricted_scf
 from ..solvers.scf import orbital_gradient_norm, orbital_orthogonalizer
@@ -75,6 +77,7 @@ class RKSConfig:
     grid_max_memory: float | None = None
     grid_screen_tol: float = 0.
     max_memory: float = field(default=DEFAULT_MAX_MEMORY_MB, kw_only=True)
+    execution_plan: ExecutionPlan | None = field(default=None, kw_only=True)
     convergence_metric: Literal["energy_and_residual", "energy"] = "energy_and_residual"
 
     def __post_init__(self):
@@ -274,7 +277,7 @@ def _make_jk_builder(
                 tol=cfg.df_tol,
                 max_rank=cfg.df_max_rank,
             )
-        factors = jnp.asarray(df_factors)
+        factors = as_df_factors(df_factors)
         if cfg.only_dfj and with_k:
             exact_exchange = _direct_builder(with_j=False)
 
@@ -644,22 +647,20 @@ def _run_rks_iterations(
         eri, cfg, eri_pair_matrix=eri_pair_matrix, df_factors=df_factors,
         direct_basis=direct_basis, with_k=with_k, nocc=nocc, eri_lr=eri_lr,
     )
-    j_mat, k_mat, _, raw_fock = _fock_components_for_density(
-        density=density, mo_coeff=mo_coeff, mo_occ=mo_occ, mo_energy=mo_energy,
-        jk_builder=jk_builder, ao=ao, ao_deriv1=ao_deriv1, weights=weights,
-        h=h, alpha=alpha, cfg=cfg, xc_kind=xc_kind, grid_ao=grid_ao,
-        occupied_columns=nocc,
-    )
+    def prepare_xc(dm, coeff, energies):
+        energy, potential = _restricted_xc_energy_and_matrix(
+            density=dm, ao=ao, ao_deriv1=ao_deriv1, weights=weights, cfg=cfg,
+            xc_kind=xc_kind, grid_ao=grid_ao, mo_coeff=coeff, mo_occ=mo_occ,
+            occupied_columns=nocc)
+        return XCContribution(energy, potential, alpha)
 
-    def energy_and_fock_builder(density_i, mo_coeff_i, mo_occ_i, mo_energy_i,
-                                density_last, j_last, k_last):
-        return _energy_and_raw_fock_for_density(
-            density=density_i, mo_coeff=mo_coeff_i, mo_occ=mo_occ_i,
-            mo_energy=mo_energy_i, jk_builder=jk_builder,
-            density_last=density_last, j_last=j_last, k_last=k_last,
-            ao=ao, ao_deriv1=ao_deriv1, weights=weights, h=h, enuc=enuc,
-            alpha=alpha, cfg=cfg, xc_kind=xc_kind, grid_ao=grid_ao, occupied_columns=nocc,
-        )
+    def energy_and_fock_builder(dm, coeff, occ, energies, previous, old_j, old_k, xc):
+        j, k = jk_builder(dm, coeff, occ, previous, old_j, old_k)
+        energy = restricted_energy(dm, h, j, k, xc, nuclear_repulsion=enuc)
+        return energy, xc.energy, restricted_fock(h, j, k, xc), j, k
+
+    j_mat, k_mat = jk_builder(density, mo_coeff, mo_occ, None, None, None)
+    raw_fock = restricted_fock(h, j_mat, k_mat, prepare_xc(density, mo_coeff, mo_energy))
 
     return run_restricted_scf(
         h=h, s=s, x=x, energy_and_fock_builder=energy_and_fock_builder,
@@ -669,7 +670,7 @@ def _run_rks_iterations(
         mo_energy=mo_energy, raw_fock=raw_fock, j_mat=j_mat, k_mat=k_mat,
         refresh_on_convergence=(direct_basis is not None and eri is None
                                 and eri_pair_matrix is None),
-        store_iterates=False,
+        store_iterates=False, prepare=prepare_xc,
     )
 
 
@@ -766,7 +767,8 @@ def _run_rks_from_integrals_shared(
         from .inputs.grid import prepare_scf_grid, _scf_operator_reservation
 
         resident = tree_storage_bytes(s, h, eri_arr, eri_pair_arr, eri_lr,
-                                      df_factors, ao, ao_deriv1, density, mo_coeff)
+                                      df_factors, ao, ao_deriv1, density, mo_coeff,
+                                      exclude=(df_factors,) if isinstance(df_factors, HostRIFactors) else ())
         # Built-in forward SCF keeps DIIS/state matrices, not max_cycle copies.
         resident += 32 * s.size * max(8, h.dtype.itemsize)
         operator = _scf_operator_reservation(df_factors, direct_basis,

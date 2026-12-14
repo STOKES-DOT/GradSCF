@@ -18,7 +18,8 @@ class SCFSource(NamedTuple):
     ao_kwargs: dict
 
 
-def prepare_scf_source(source, *, max_memory=None, allow_rohf=False, reserved_bytes=0):
+def prepare_scf_source(source, *, max_memory=None, allow_rohf=False, reserved_bytes=0,
+                       allow_host_ri=False):
     """Read current RHF/UHF orbitals, solved Focks and one AO representation.
 
     No J/K or complete MO ERI is constructed. Native direct providers remain
@@ -37,7 +38,10 @@ def prepare_scf_source(source, *, max_memory=None, allow_rohf=False, reserved_by
     rohf = allow_rohf and isinstance(source, ROKS)
     if (not isinstance(source, (RKS, UKS)) and not rohf) or str(source.xc).strip().lower() != "hf":
         raise NotImplementedError("Post-HF source preparation requires RHF/UHF; ROHF and DFT are not supported")
-    source._check_reference_source()
+    if allow_host_ri and isinstance(source, RKS) and not rohf:
+        source._check_reference_source(allow_host_ri=True)
+    else:
+        source._check_reference_source()
     coeff = jnp.asarray(source.mo_coeff)
     if jnp.iscomplexobj(coeff):
         raise NotImplementedError("Post-HF source preparation requires real orbitals")

@@ -9,7 +9,7 @@ from jax.scipy.linalg import expm, solve_triangular
 from jaxtyping import Array
 
 from gradscf._memory import DEFAULT_MAX_MEMORY_MB, array_device, array_storage_bytes
-from gradscf.ao2mo import transform_eri_block
+from gradscf.ao2mo import transform_eri_block, transform_eri_blocks
 from gradscf.ao2mo.active import core_potential, orbital_selection, transform_active_blocks
 from gradscf.ao2mo.blocks import _eri_block_size
 from gradscf.solvers import EigenSolverConfig, LinearOperator, LinearSolverConfig
@@ -181,7 +181,7 @@ def _super_ci_davidson_config(nrot):
     return EigenSolverConfig(method="davidson", nroots=1, max_subspace=min(nrot, 24))
 
 
-def _lowest_super_ci_vector(coupling, action, diagonal, max_memory, *, reserved_bytes=0):
+def _lowest_super_ci_vector(coupling, action, diagonal, max_memory, *, reserved_bytes=0, dense=False):
     """Lowest reference/singles root in the orthonormalized projected space."""
     n = coupling.size
     # Raise the singles a little to regularize the trial step and keep
@@ -194,7 +194,7 @@ def _lowest_super_ci_vector(coupling, action, diagonal, max_memory, *, reserved_
         return jnp.concatenate((jnp.vdot(coupling, excited)[None],
                                 out + v[0] * coupling))
 
-    if n <= 64:
+    if dense or n <= 64:
         matrix = jax.vmap(matvec, in_axes=1, out_axes=1)(jnp.eye(n + 1, dtype=coupling.dtype))
         return jnp.linalg.eigh((matrix + matrix.T) * 0.5)[1][:, 0]
 
@@ -287,11 +287,83 @@ def _no_core_super_ci_action(hcore, coefficients, rdm1, rdm2, active, integral_o
     return coupling.reshape(-1), action
 
 
+def _ri_super_ci_matrix(overlap, hcore, coefficients, d1, d2, core, active, pairs, options):
+    """Exact singles projection for a small RI problem, or None for the AO action.
+
+    Work in the S-orthonormal core/active/external frame. Derivatives of
+    <bra|(H-E)|ket> need just (pq|ij) and (pi|qj), where i,j are in the
+    first two spaces. This avoids repeating AO products at each Ritz trial.
+    """
+    nc, m = len(core), len(core) + len(active)
+    nmo, nrot = coefficients.shape[1], len(pairs)
+    factors = options.get("df_factors")
+    # Cap the dense orbital space and each FP64 ERI block (1.125 MiB).
+    if not hasattr(factors, "dtype") or nrot > 192 or nmo*m > 384 or nmo == m:
+        return None
+
+    # Bound the MO contractions, RDMs, projection and whitening. The
+    # shared AO2MO planner charges both outputs and its own tiles.
+    dtype = jnp.result_type(hcore, coefficients, d1, d2, factors.dtype)
+    held = array_storage_bytes(overlap, hcore, coefficients, d1, d2)
+    held += dtype.itemsize * (8*(nmo*m)**2 + 8*(nrot+1)**2)
+    outside = tuple(i for i in range(nmo) if i not in core and i not in active)
+    order = core + active + outside
+    try:
+        _, solver, _ = plan_hermitian(
+            nrot + 1, dtype, EigenSolverConfig(method="dense"), options["max_memory"],
+            resident_bytes=held + array_storage_bytes(factors) + 2*coefficients.nbytes,
+            device=array_device(coefficients, factors))
+        frame = coefficients[:, jnp.asarray(order)]
+        ppij, piqj = transform_eri_blocks(
+            (frame, frame[:, :m]), ((0, 0, 1, 1), (0, 1, 0, 1)),
+            reserved_bytes=held + solver, **options)
+    except ValueError:
+        return None
+
+    # Include the closed core. Only the all-active block has a cumulant.
+    density = (2*jnp.eye(m, dtype=d1.dtype)).at[nc:, nc:].set(d1)
+    product = jnp.einsum("ij,kl->ijkl", density, density)
+    pair = (product - .5*product.transpose(0, 3, 2, 1)).at[nc:, nc:, nc:, nc:].set(d2)
+
+    # First derivative on one side and second derivatives on opposite
+    # (bk) or equal (bb) sides, before biorthogonalization.
+    h = frame.T @ hcore @ frame
+    fock = h[:, :m] @ density + jnp.einsum("pjkl,ijkl->pi", ppij[:, :m], pair)
+    bk = (jnp.einsum("pq,ij->pqij", h, density) + jnp.einsum("pqkl,ijkl->pqij", ppij, pair)
+          + jnp.einsum("plqk,ilkj->pqij", piqj, pair))
+    bb = jnp.einsum("pkql,ikjl->pqij", piqj, pair)
+    labels = {p: i for i, p in enumerate(order)}
+    rows, cols = jnp.asarray([(labels[p], labels[i]) for p, i in pairs], dtype=jnp.int32).T
+    p, i, q, j = rows[:, None], cols[:, None], rows[None, :], cols[None, :]
+
+    # A core -> active variation subtracts its transpose on the other
+    # frame. External rows have no such counterpart.
+    index = jnp.minimum(rows, m-1)
+    a, b = index[:, None], index[None, :]
+    coupling = fock[rows, cols] - jnp.where(rows < m, fock[cols, index], 0.)
+    matrix = (bk[p, q, i, j] - jnp.where(p < m, bb[i, q, a, j], 0.)
+              - jnp.where(q < m, bb[p, j, i, b], 0.)
+              + jnp.where((p < m) & (q < m), bk[i, j, a, b], 0.))
+
+    # Mixed derivatives of the inverse cross-overlaps in _transition_energy.
+    # Equal particle indices normalize holes. Equal core holes also require
+    # subtracting the active-space component of the particles.
+    holes = jnp.where((i >= nc) & (j < nc), fock[j, i], fock[i, j])
+    particles = jnp.where(q < m, fock[p, b], jnp.where(p < m, fock[q, a], 0.))
+    matrix -= jnp.where(p == q, holes, 0.) + jnp.where((i == j) & (i < nc), particles, 0.)
+    return coupling, matrix
+
+
 def _super_ci_step(overlap, hcore, coefficients, rdm1, rdm2, core, active, pairs,
                    integral_options, step_limit=0.20):
     packed = integral_options.get("eri_pair_matrix")
     reserved = 0
-    if (not core and pairs and packed is not None and _packed_super_ci_blocks_fit(
+    projected = _ri_super_ci_matrix(
+        overlap, hcore, coefficients, rdm1, rdm2, core, active, pairs, integral_options)
+    if projected is not None:
+        coupling, matrix = projected
+        action = matrix.dot
+    elif (not core and pairs and packed is not None and _packed_super_ci_blocks_fit(
             hcore, coefficients, rdm1, rdm2, len(active), integral_options)):
         coupling, action = _no_core_super_ci_action(
             hcore, coefficients, rdm1, rdm2, active, integral_options,
@@ -305,12 +377,14 @@ def _super_ci_step(overlap, hcore, coefficients, rdm1, rdm2, core, active, pairs
             overlap, hcore, coefficients, rdm1, rdm2, core, active, pairs, integral_options,
         )
     whiten = _metric_action(rdm1, core, active, coefficients.shape[1], whiten=True)
-    one_body = jnp.einsum("pi,pq,qi->i", coefficients, hcore, coefficients)
-    rows, cols = jnp.asarray(pairs, dtype=jnp.int32).T
-    diagonal = jnp.abs(one_body[rows] - one_body[cols])
+    diagonal = None
+    if projected is None and len(pairs) > 64:
+        one_body = jnp.einsum("pi,pq,qi->i", coefficients, hcore, coefficients)
+        rows, cols = jnp.asarray(pairs, dtype=jnp.int32).T
+        diagonal = jnp.abs(one_body[rows] - one_body[cols])
     vector = _lowest_super_ci_vector(
         whiten(coupling), lambda x: whiten(action(whiten(x))), diagonal,
-        integral_options["max_memory"], reserved_bytes=reserved,
+        integral_options["max_memory"], reserved_bytes=reserved, dense=projected is not None,
     )
     sign = jnp.where(vector[0] >= 0, 1., -1.)
     step = whiten(vector[1:]) * sign / jnp.maximum(jnp.abs(vector[0]), 1e-10)

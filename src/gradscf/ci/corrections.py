@@ -8,7 +8,7 @@ from gradscf._memory import (DEFAULT_MAX_MEMORY_MB,array_storage_bytes,
                              resolve_memory_mb,tree_storage_bytes,
                              validate_reserved_bytes,workspace_bytes)
 
-from ..tddft.cisd import restricted_cisd_second_order_correction
+from ..tddft.cisd import _correction_workspace, _spin_blocks, restricted_cisd_second_order_correction
 from ..tddft.types import TDAResult
 from .space import frozen_indices
 from .types import CISDCorrectionResult
@@ -69,12 +69,6 @@ def cis_d_correction(eri, mo_energy, singles, *, nocc, frozen=None, denominator_
     return _evaluate(reference,singles,no,eps,denominator_tol)
 
 
-def _correction_workspace(no,nv,nroots,dtype):
-    spin = 16*(4*no**2*nv**2+no*nv**3+no**3*nv)
-    roots = nroots*80*no**2*nv**2
-    return (3*spin+roots)*jnp.dtype(dtype).itemsize
-
-
 def _evaluate(reference,singles,no,eps,denominator_tol,blocks=None):
     denominator = (eps[None, None, no:, None] + eps[None, None, None, no:]
                    - eps[:no, None, None, None] - eps[None, :no, None, None])
@@ -129,18 +123,7 @@ def cis_d_from_orbitals(coefficients,mo_energy,singles,*,nocc,frozen=None,
     requests=((0,1,0,1),(1,1,1,0),(1,0,1,1),(0,0,1,0))
     spatial=transform_eri_blocks((co,cv),requests,eri=eri,eri_pair_matrix=eri_pair_matrix,
         df_factors=df_factors,direct_basis=direct_basis,max_memory=maximum,reserved_bytes=resident)
-    values=dict(zip(requests,spatial))
-    def chemist(types):
-        tensor=values[types]
-        indices=tuple(jnp.repeat(jnp.arange(n),2) for n in tensor.shape)
-        spin=tuple(jnp.tile(jnp.arange(2),n).reshape(tuple(2*n if i == axis else 1 for i in range(4)))
-                   for axis,n in enumerate(tensor.shape))
-        return tensor[jnp.ix_(*indices)]*((spin[0] == spin[1]) & (spin[2] == spin[3]))
-    def antisym(p,q,r,s):
-        direct=chemist((p,r,q,s)).transpose(0,2,1,3)
-        exchange=chemist((p,s,q,r)).transpose(0,2,3,1)
-        return direct-exchange
-    blocks=(antisym(0,0,1,1),antisym(1,1,1,0),antisym(0,1,0,0),chemist((0,1,0,1)))
+    blocks = _spin_blocks(*spatial)
     active=jnp.asarray(occupied+virtual,dtype=jnp.int32)
     eps=eps[active]
     reference=SimpleNamespace(mo_coeff=jnp.eye(no+nv,dtype=dtype),mo_energy=eps,

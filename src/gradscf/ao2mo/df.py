@@ -4,6 +4,7 @@ from math import prod
 import jax
 import jax.numpy as jnp
 
+from ..integrals.molecular.host_ri import HostRIFactors
 from gradscf._memory import (DEFAULT_MAX_MEMORY_MB, array_device, array_storage_bytes,
                              validate_memory_mb, validate_reserved_bytes, workspace_bytes)
 
@@ -54,14 +55,14 @@ def _df_pairs(requests):
 
 
 def _output(factors, cs, request):
-    leading = (len(factors),) if len(request) == 2 else ()
+    leading = (factors.shape[0],) if len(request) == 2 else ()
     return (leading + tuple(cs[i].shape[1] for i in request),
-            jnp.result_type(factors, *(cs[i] for i in request)))
+            jnp.result_type(factors.dtype, *(cs[i] for i in request)))
 
 
 def _transform_df_blocks(factors, cs, group, rows, cached=None):
     """One tile loop for selected Q panels, ERIs or a mixture of both."""
-    q = len(factors)
+    q = factors.shape[0]
     pairs = _df_pairs(group)
     cached = {} if cached is None else cached
     missing = tuple(p for p in pairs if p not in cached)
@@ -72,7 +73,7 @@ def _transform_df_blocks(factors, cs, group, rows, cached=None):
             return jax.lax.dynamic_slice_in_dim(x, start, count, axis=0)
         panels = {pair: tile(cached[pair]) for pair in reused}
         if missing:
-            block = tile(factors)
+            block = factors.read(start, count) if isinstance(factors, HostRIFactors) else tile(factors)
             if factors.ndim == 2:
                 from gradscf.integrals.molecular.density_fitting import unpack_factors
                 block = unpack_factors(block, cs[0].shape[0])
@@ -107,12 +108,16 @@ def _df_requests(factors, cs, requests, cached, max_memory, reserved_bytes):
     packed = factors.ndim == 2
     if factors.shape[1:] != ((n*(n+1)//2,) if packed else (n, n)):
         raise ValueError("Supply dense or lower-triangular packed AO factors matching the coefficient matrices")
-    if any(jnp.iscomplexobj(a) for a in (factors, *cs)):
+    if any(jnp.issubdtype(a.dtype, jnp.complexfloating) for a in (factors, *cs)):
         raise NotImplementedError("DF transformations require real arrays")
     info = {r: _output(factors, cs, r) for r in requests}
     outputs = sum((2 if len(r) == 2 else 3)*prod(s)*dt.itemsize for r, (s, dt) in info.items())
+    host = isinstance(factors, HostRIFactors)
+    # A host table lives outside the device budget. Its packed transfer
+    # panel, unpacked rows and the full requested Qia output still count.
+    resident = array_storage_bytes(None if host else factors, *cs)
     available = workspace_bytes(max_memory, device=array_device(factors, *cs),
-        resident_bytes=reserved_bytes + array_storage_bytes(factors, *cs) + outputs)
+        resident_bytes=reserved_bytes + resident + outputs)
     active = tuple(r for r in requests if q and prod(info[r][0]))
 
     def plan(group):
@@ -128,6 +133,8 @@ def _df_requests(factors, cs, requests, cached, max_memory, reserved_bytes):
                 scratch += (factors.shape[1] + 2*n*n)*factors.dtype.itemsize
         casts = sum(cs[i].size*item for pair in missing for i in pair if cs[i].dtype.itemsize < item)
         rows = min(64 if packed and missing else q, q, max(0, available - casts)//scratch)
+        if host:
+            rows = min(rows, (q+1)//2)
         return group, rows
 
     plans = [plan(active)] if active else []

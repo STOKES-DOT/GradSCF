@@ -172,3 +172,28 @@ def test_soft_two_level_reference_energy_preserves_the_thermal_zero_mode():
     pi0 = state["polarizability_inu"][grid.nw, 0, 0]
     expected = -pi0 * (pi0 / (1 - pi0)) / (2 * grid.beta)
     np.testing.assert_allclose(state["correlation_energy"], expected, rtol=1e-10, atol=1e-12)
+
+
+def test_static_zero_mode_complex_green_value_and_response():
+    """Exercise the two-orbital, 22-auxiliary GPU contraction and both AD modes."""
+    from gradscf.gw.matsubara import _reference_self_energy, matsubara_grid
+
+    grid = matsubara_grid(nw=40, beta=80.)
+    rng = np.random.default_rng(814)
+    b = rng.normal(size=(22, 2, 2)) * .1
+    g = rng.normal(size=(80, 2, 2)) + 1j * rng.normal(size=(80, 2, 2))
+    static = rng.normal(size=(22, 22)) * .1
+    # A zero dynamical amplitude isolates the complex thermal correction.
+    def evaluate(vertices, green, w0):
+        ref = dict(omega=jnp.ones(1), amplitude=jnp.zeros((22, 1)), static=w0)
+        return _reference_self_energy(vertices, vertices, jnp.array([-.5, .6]), jnp.eye(2),
+                                      jnp.array([1., 0.]), 0., green, ref, grid)
+
+    expected = -np.einsum("Pik,wkl,Qlj,PQ->wij", b, g, b, static)
+    actual, tangent = jax.jit(lambda *x: jax.jvp(evaluate, x, x))(b, g, static)
+    np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=1e-12)
+    # The static product has two vertices, one Green matrix and one W0.
+    np.testing.assert_allclose(tangent, 4*expected, rtol=1e-11, atol=1e-12)
+    loss = lambda s: jnp.vdot(g, evaluate(s*b, s*g, s*static)).real
+    np.testing.assert_allclose(jax.jit(jax.grad(loss))(1.), 4*np.vdot(g, expected).real,
+                               rtol=1e-11, atol=1e-12)

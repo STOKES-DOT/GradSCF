@@ -6,6 +6,7 @@ import jax.numpy as jnp
 
 from gradscf._memory import (DEFAULT_MAX_MEMORY_MB, array_storage_bytes,
                              validate_memory_mb, validate_reserved_bytes)
+from ..integrals.molecular.host_ri import HostRIFactors
 from .blocks import transform_eri_blocks
 from .df import _df_requests
 
@@ -39,7 +40,9 @@ class MOIntegralProvider:
                        df_factors=df_factors, direct_basis=direct_basis)
         if sum(x is not None for x in sources.values()) != 1:
             raise ValueError("Supply exactly one of eri, eri_pair_matrix, df_factors, direct_basis")
-        if direct_basis is None:
+        if isinstance(df_factors, HostRIFactors):
+            self._source = {"df_factors": df_factors}
+        elif direct_basis is None:
             self._source = {k: _snapshot(v) for k, v in sources.items() if v is not None}
         else:
             # Preserve the immutable native preparation. Only a mutable
@@ -77,6 +80,8 @@ class MOIntegralProvider:
         if pending:
             reserved = self._reserved + array_storage_bytes(*found.values())
             factors = self._source.get("df_factors")
+            if isinstance(factors, HostRIFactors) and any(len(k) != 2 for k in pending):
+                raise NotImplementedError("Host RI supports three-index MO panel requests only")
             if factors is not None and (factors.ndim == 2 or any(len(k) == 2 for k in pending)
                                         or any(k[:2] in found or k[2:] in found for k in pending)):
                 values = _df_requests(factors, self._cs, pending, found, self._maximum, reserved)

@@ -1,10 +1,10 @@
-# GradSCF `mc` v1 固定 TDD
+# GradSCF `mc` v1 fixed TDD plan
 
-基线 `a3555de5`（`release/v1.0.0`），开发分支 `feat/mc-casscf`。这是实现前冻结的测试契约。RED 必须指向预期缺失的行为。GREEN 应同时运行本阶段与上游依赖的回归。参考值、容差、测试体系和方法范围发生变化时，应单独说明证据和原因，经确认后再更新本计划。
+The baseline is `a3555de5` (`release/v1.0.0`). Development takes place on `feat/mc-casscf`. This test contract was frozen before implementation. A RED test must fail because the expected behavior is missing. A GREEN run must include regressions for both the current stage and its upstream dependencies. Document the evidence and rationale for any change to reference values, tolerances, test systems, or method scope separately. Update this plan only after confirmation.
 
-## 1. v1 交付与接口
+## 1. v1 deliverables and interfaces
 
-v1 交付分子实轨道、单态、固定总自旋的 `gradscf.mc.CASCI` 和 `gradscf.mc.CASSCF`。CASCI 是固定轨道的基础接口。CASSCF 在给定 AO 基组下共同优化空间 MO 系数 \(C_{\mu p}\) 和活性空间的 CSF 系数 \(c\)。覆盖 RHF 与 ROHF 参考，包含 singlet（包括开壳层单重态）、doublet 和 triplet 的小体系验证。v1 的活动空间由用户指定索引，省略索引时按非活性、活性、外部的连续分区构建。状态平均、自动选空间、多组态自洽的 RAS/GAS、点群及复数轨道在独立阶段扩展。
+Version 1 covers `gradscf.mc.CASCI` and `gradscf.mc.CASSCF` for single-state molecular calculations with real orbitals and fixed total spin. CASCI provides the fixed-orbital interface. For a given AO basis, CASSCF jointly optimizes the spatial MO coefficients \(C_{\mu p}\) and the active-space CSF coefficients \(c\). The scope includes RHF and ROHF references, with small-system tests for singlets (including open-shell singlets), doublets, and triplets. Users specify the active space by index. If they omit the indices, v1 partitions the orbitals into contiguous inactive, active, and external blocks. State averaging, automatic space selection, multiconfigurational self-consistent RAS/GAS treatments, point-group symmetry, and complex orbitals are separate extensions.
 
 ```python
 from gradscf import mc
@@ -14,45 +14,45 @@ obj.run()
 result = obj.result
 ```
 
-- `ncas` 是活性空间轨道数。`nelecas=(nalpha, nbeta)` 指活动电子数，`spin2=2S` 指目标总自旋。输入中 \(2M_S=n_\alpha-n_\beta\)，须满足 \(|2M_S|\le 2S\)、奇偶一致及有限空间的占据约束。
-- 非活性轨道保持双占据，CASSCF 中可以与活性或外部轨道旋转。显式冻结轨道将来作为独立约束。非连续 `core` 和 `active` 的声明顺序保留，重叠、重复和越界索引报错。
-- `run()` 沿 GradSCF facade 习惯返回求解对象。把总能量、活性根、`mo_coeff`、`ci_coeff`、分区、自旋、CI 残差、轨道梯度范数和迭代数存入结果。`make_rdm12()` 提供活动空间自旋求和 1-/2-RDM，`make_rdm1s()` 提供活动空间分自旋 1-RDM，后处理需要全体系 RDM 时由非活性密度与活动 RDM 合成。
-- eager facade 从收敛 RHF/ROHF 读取一次参考快照并校验源。数值核心接收数组和静态空间拓扑，结果拥有自己的轨道、CI 和 RDM。跨几何复用参考时的轨道匹配与选根规则属于显式输入契约。
+- `ncas` counts active orbitals. `nelecas=(nalpha, nbeta)` specifies the active electron counts, and `spin2=2S` specifies the target total spin. With \(2M_S=n_\alpha-n_\beta\), the input must satisfy \(|2M_S|\le 2S\), matching parity, and the occupation constraints of the finite space.
+- Inactive orbitals remain doubly occupied and may rotate into the active or external space in CASSCF. Explicit orbital freezing will be a separate constraint. Preserve the declared order of noncontiguous `core` and `active` indices. Reject overlapping, duplicate, and out-of-range indices.
+- Following the GradSCF facade convention, `run()` returns the solver object. The result stores the total energy, active-space root, `mo_coeff`, `ci_coeff`, partition, spin, CI residual, orbital gradient norm, and iteration count. `make_rdm12()` returns the spin-summed active-space 1- and 2-RDMs, and `make_rdm1s()` returns the spin-resolved active-space 1-RDMs. When postprocessing requires full-system RDMs, combine the inactive density with the active RDMs.
+- The eager facade takes a single snapshot of the converged RHF/ROHF reference and validates its source. The numerical core accepts arrays and static space topology. The result owns its orbitals, CI coefficients, and RDMs. Reusing a reference across geometries requires explicit orbital-matching and root-selection rules in the input contract.
 
-## 2. 参考实现与分层
+## 2. Reference implementations and architecture
 
-| 层 | 主要参考和落点 |
+| Layer | Main references and implementation |
 | --- | --- |
-| CSF 图、σ、RDM | OpenMolcas 后续提交 `fdcaaa2de76e99a956ac3b3620c8703df285dc31`。`proc_inp.F90` 的 `DoSGCI` 分派和 `CI_Lib_Select` 选择直接 SGUGA，`CSFG_Make`、`SG_Init` 准备弧权重、片段和耦合表，`ci_lib_core` 对接 graph σ、对角与密度。参考 [后端选择](https://github.com/Molcas/OpenMolcas/blob/fdcaaa2de76e99a956ac3b3620c8703df285dc31/src/rasscf/proc_inp.F90#L4136-L4222)、[图初始化](https://github.com/Molcas/OpenMolcas/blob/fdcaaa2de76e99a956ac3b3620c8703df285dc31/src/sguga_util/sguga_setup.F90#L30-L83)、[直接 σ 与 RDM](https://github.com/Molcas/OpenMolcas/blob/fdcaaa2de76e99a956ac3b3620c8703df285dc31/src/ci_lib_util/ci_lib_core.F90#L1939-L2033)。 |
-| 轨道主算法 | OpenMolcas `v26.10`（`32a60dfd712fb951e66e775fd4a515b5b65a5ac3`）的 RASSCF 宏迭代、Super-CI 和轨道旋转。该标签在 CSF 坐标求 CI，默认 σ 借助 Lucia 的行列式接口。较新的在线手册标注 `v26.10-1057-gfdcaaa2de`，对应上一行的直接 SGUGA。参考 [v26.10 CI 分派](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/ci_interfaces_util/ci_interfaces.F90#L89-L151)、[宏迭代](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/rasscf/rasscf.F90#L919-L995)、[手册版本](https://molcas.gitlab.io/OpenMolcas/sphinx/users.guide/programs/rasscf.html)。 |
-| Python 组织和数值对照 | PySCF `v2.9.0` 提供 CASCI/CASSCF facade、初始轨道排列、可插拔 CI solver、RDM 接口和独立数值对照。轨道主步按本计划的 OpenMolcas Super-CI 路线设计。参考 [CASCI](https://github.com/pyscf/pyscf/blob/v2.9.0/pyscf/mcscf/casci.py#L564)、[CASSCF facade 与 kernel](https://github.com/pyscf/pyscf/blob/v2.9.0/pyscf/mcscf/mc1step.py#L333)。 |
-| GradSCF 复用 | `src/gradscf/fci/reference.py` 的 `fold_core` 和 `_active_from_orbitals` 已有固定轨道 CAS Hamiltonian；`ao2mo.blocks.transform_eri_blocks` 可批量请求指定 MO 块；`solvers.eigen.solve_hermitian`、`LinearOperator`、`attach_root` 为求谱和响应入口。原 determinant FCI 在小空间作独立对照。 |
+| CSF graph, σ, and RDMs | Use the later OpenMolcas commit `fdcaaa2de76e99a956ac3b3620c8703df285dc31`. The `DoSGCI` dispatch in `proc_inp.F90` and `CI_Lib_Select` select direct SGUGA. `CSFG_Make` and `SG_Init` prepare arc weights, segments, and coupling tables. `ci_lib_core` interfaces with the graph-based σ, diagonal, and density routines. See [backend selection](https://github.com/Molcas/OpenMolcas/blob/fdcaaa2de76e99a956ac3b3620c8703df285dc31/src/rasscf/proc_inp.F90#L4136-L4222), [graph initialization](https://github.com/Molcas/OpenMolcas/blob/fdcaaa2de76e99a956ac3b3620c8703df285dc31/src/sguga_util/sguga_setup.F90#L30-L83), and [direct σ and RDMs](https://github.com/Molcas/OpenMolcas/blob/fdcaaa2de76e99a956ac3b3620c8703df285dc31/src/ci_lib_util/ci_lib_core.F90#L1939-L2033). |
+| Orbital optimization | Follow the RASSCF macroiterations, Super-CI, and orbital rotations in OpenMolcas `v26.10` (`32a60dfd712fb951e66e775fd4a515b5b65a5ac3`). This release solves CI in CSF coordinates and uses Lucia's determinant interface for σ by default. The newer online manual identifies its version as `v26.10-1057-gfdcaaa2de`, corresponding to the direct SGUGA implementation above. See [v26.10 CI dispatch](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/ci_interfaces_util/ci_interfaces.F90#L89-L151), [macroiterations](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/rasscf/rasscf.F90#L919-L995), and [manual version](https://molcas.gitlab.io/OpenMolcas/sphinx/users.guide/programs/rasscf.html). |
+| Python organization and numerical comparisons | PySCF `v2.9.0` provides the model for the CASCI/CASSCF facade, initial orbital ordering, pluggable CI solver, and RDM interfaces, as well as independent numerical references. The main orbital step follows the OpenMolcas Super-CI design in this plan. See [CASCI](https://github.com/pyscf/pyscf/blob/v2.9.0/pyscf/mcscf/casci.py#L564) and [CASSCF facade and kernel](https://github.com/pyscf/pyscf/blob/v2.9.0/pyscf/mcscf/mc1step.py#L333). |
+| Reuse of GradSCF components | `fold_core` and `_active_from_orbitals` in `src/gradscf/fci/reference.py` already provide a fixed-orbital CAS Hamiltonian. `ao2mo.blocks.transform_eri_blocks` accepts batches of selected MO block requests. `solvers.eigen.solve_hermitian`, `LinearOperator`, and `attach_root` are the eigensolver and response entry points. The existing determinant FCI provides an independent check in small spaces. |
 
-### 2.1 总自旋适配 CI
+### 2.1 Spin-adapted CI
 
-1. 活动轨道按顺序耦合自旋。DRT 的节点携带层、累计电子数及中间自旋，弧对应空、双占及两种单占自旋耦合步。有终点约束的路径对应一个 CSF。先计算每节点的可达路径数和弧权重，得到确定顺序的 rank/unrank。大空间只保留图、必要的局部耦合和系数向量。
-2. 以自旋自由生成元
-   \(E_{pq}=\sum_{\sigma}a^\dagger_{p\sigma}a_{q\sigma}\)、
-   \(e_{pq,rs}=E_{pq}E_{rs}-\delta_{qr}E_{ps}\) 表示 Hamiltonian。对照 OpenMolcas 的 split-graph 片段和耦合规则实现局部作用，CI solver 通过 `matvec/matmat` 获得 \(\sigma=H_Ac\) 和对角预条件器。小空间显式矩阵只用于独立验证或明确的 dense 选择。
-3. 1-/2-RDM 与 σ 共用自旋自由生成元及 CI 路径约定。通过迹、缩迹、对称性和能量重建验证索引。能量使用化学家记号及自旋求和、**有序**的二体 RDM，其中 \(\mathrm{Tr}\,D=N\)、\(\sum_{pr}\Gamma_{pp,rr}=N(N-1)\)。
-4. DRT 精确固定 \(S\)。闭壳层 singlet、破键 singlet、奇电子 doublet 和 triplet 使用同一图流程。组合增长仍体现在 CSF 数和每个 Davidson 向量的长度，预算需计入多根、子空间和 RDM 工作区。
+1. Couple the spins of the active orbitals in sequence. Each DRT node stores the level, cumulative electron count, and intermediate spin. The arcs represent empty and doubly occupied orbitals and the two spin-coupling steps for single occupation. Each path satisfying the endpoint constraint defines one CSF. Compute the reachable path counts and arc weights at each node first to establish deterministic ranking and unranking. For large spaces, retain only the graph, necessary local couplings, and coefficient vectors.
+2. Express the Hamiltonian using the spin-free generators
+   \(E_{pq}=\sum_{\sigma}a^\dagger_{p\sigma}a_{q\sigma}\) and
+   \(e_{pq,rs}=E_{pq}E_{rs}-\delta_{qr}E_{ps}\). Implement local actions using the split-graph segments and coupling rules in OpenMolcas as a reference. The CI solver obtains \(\sigma=H_Ac\) and a diagonal preconditioner through `matvec/matmat`. Reserve explicit small-space matrices for independent validation or an explicit dense solver selection.
+3. Use the same spin-free generators and CI path conventions for the 1- and 2-RDMs and σ. Verify indexing through traces, partial traces, symmetries, and energy reconstruction. The energy uses chemists' notation and the spin-summed, **ordered** two-body RDM, with \(\mathrm{Tr}\,D=N\) and \(\sum_{pr}\Gamma_{pp,rr}=N(N-1)\).
+4. The DRT fixes \(S\) exactly. Use the same graph procedure for closed-shell singlets, bond-breaking singlets, odd-electron doublets, and triplets. The number of CSFs and the length of each Davidson vector still grow combinatorially. Include multiple roots, the subspace, and RDM workspace in the memory budget.
 
-### 2.2 AO→MO 和轨道–CI 宏迭代
+### 2.2 AO→MO transformations and orbital–CI macroiterations
 
-非活性密度 \(D_c=2C_cC_c^\mathsf{T}\)，活动单电子矩阵
+The inactive density \(D_c=2C_cC_c^\mathsf{T}\) gives the active one-electron matrix
 \[
 h^A=C_A^\mathsf{T}\bigl(h+J[D_c]-K[D_c]/2\bigr)C_A.
 \]
-由同一 \(D_c\) 计算非活性能量，核排斥作为显式标量，只加一次。首先复用当前固定空间 CAS 折叠路径；把复用范围抽到 `ao2mo` 的中性接口时，原 `fci` 调用也须通过其既有测试。
+Compute the inactive energy from the same \(D_c\). Add nuclear repulsion exactly once as an explicit scalar. Start with the existing fixed-space CAS core-folding path. When moving the shared logic into a method-independent `ao2mo` interface, the original `fci` callers must continue to pass their tests.
 
-- 每次旋转后构造活性 `aaaa` 和轨道梯度/Super-CI 所需的混合块。先按消费式列出索引请求，例如 \(paaa\) 型请求按实际使用的置换复用，再批量调用已有 AO2MO。用同一个 C 和积分快照生成一体与二体数据。预算从活性大小、块输出和消费者状态得出。native-direct 和 DF 路径按选定块计划，密集全 AO/MO 路径作为小规模 oracle。
-- 非冗余轨道角取非活性↔活性、非活性↔外部、活性↔外部。\(C'=C\exp(\kappa)\)、\(\kappa^\mathsf{T}=-\kappa\)。同组旋转是规范自由度，由约化坐标去掉。输入/输出校验 \(C^\mathsf{T}SC=I\)。
-- 前向宏迭代按 OpenMolcas 流程分工：在当前 \(C\) 上准备积分，求精确目标自旋的 CI 根和 RDM，装配轨道梯度与 Super-CI 模型，求旋转试探步并重新评估，再开始下一宏步。Super-CI 参照 `SXHAM → DAVCRE →` 用参考分量归一旋转参数 `→ ROTORB`。小空间保留显式模型 oracle，大空间按算子求低根。参考 [Super-CI 构造与求步](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/rasscf/sxctl.F90#L456-L577)、[指数旋转](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/rasscf/rotorb.F90#L266-L282)。
-- v1 的主步是 Super-CI。能级移动、步限制和可选 `QUNE` 加速遵照独立的前向策略。`QUNE` 参考低秩逆 Hessian 历史、线搜索与能量上升的阻尼。输出逐宏步的能量、CI 残差、轨道梯度和旋转幅度。最终收敛同时检查 CI、轨道驻点和能量变化。OpenMolcas 的数值默认值和迭代次数用于诊断，验收以指定物理误差为准。 [QUNE 参考](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/rasscf/qune.F90#L249-L308) · [收敛检查](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/rasscf/rasscf.F90#L1367-L1393)
+- After each rotation, construct the active `aaaa` block and the mixed blocks required by the orbital gradient and Super-CI. List the index requests for each contraction first, reusing permutations of blocks such as \(paaa\) as needed. Then batch the requests through the existing AO2MO implementation. Generate one- and two-body data from the same C and integral snapshot. Derive the budget from the active-space size, block outputs, and state held by the consuming routines. Use selected blocks for native-direct and DF. The full dense AO/MO transformation serves as a small-system reference.
+- The nonredundant orbital angles connect inactive↔active, inactive↔external, and active↔external spaces. Use \(C'=C\exp(\kappa)\) with \(\kappa^\mathsf{T}=-\kappa\). Rotations within each group are gauge freedoms eliminated by the reduced coordinates. Check \(C^\mathsf{T}SC=I\) on input and output.
+- Follow the OpenMolcas macroiteration sequence. Prepare the integrals at the current \(C\), solve for the CI root of the exact target spin and its RDMs, assemble the orbital gradient and Super-CI model, then compute and reevaluate a trial rotation before the next macroiteration. The Super-CI sequence is `SXHAM → DAVCRE →` normalize the rotation parameters by the reference component `→ ROTORB`. Retain an explicit model for small-space validation and solve for low roots using operator actions in large spaces. See [Super-CI construction and step calculation](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/rasscf/sxctl.F90#L456-L577) and [exponential rotations](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/rasscf/rotorb.F90#L266-L282).
+- Super-CI provides the main step in v1. Level shifts, step limits, and optional `QUNE` acceleration follow a separate forward-solver policy. The `QUNE` reference uses a low-rank inverse Hessian history, a line search, and damping when the energy rises. Report the energy, CI residual, orbital gradient, and rotation magnitude at every macroiteration. Final convergence requires simultaneous checks on CI, orbital stationarity, and energy change. Use OpenMolcas numerical defaults and iteration counts for diagnostics. The specified physical error tolerances determine acceptance. [QUNE reference](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/rasscf/qune.F90#L249-L308) · [Convergence checks](https://github.com/Molcas/OpenMolcas/blob/v26.10/src/rasscf/rasscf.F90#L1367-L1393)
 
-### 2.3 AD 合同
+### 2.3 AD contract
 
-显式物理输入至少包括 \(S,h,g,E_{\rm nn}\)，积分也可由同一密度拟合因子或 native 数据提供。用随动度规的轨道框架表达 \(C^\mathsf{T}SC=I\)，使 \(\delta S\) 和电子积分的变化参与导数。固定 `(N, ncas, spin2, core, active, root)` 的局部分支上，定义
+The explicit physical inputs include at least \(S,h,g,E_{\rm nn}\). The same density-fitting factors or native data may also supply the integrals. Express \(C^\mathsf{T}SC=I\) in an orbital frame that follows the metric so the derivatives include both \(\delta S\) and changes in the electronic integrals. On a local branch with fixed `(N, ncas, spin2, core, active, root)`, define
 \[
 R(z;p)=\left(
  \partial_{\kappa} E(C,c;p),\,
@@ -60,29 +60,29 @@ R(z;p)=\left(
  \tfrac12(c^\mathsf{T}c-1)
 \right),\quad z=(\kappa,c,\mathcal E).
 \]
-\(\mathcal E\) 是活动 Hamiltonian 的本征值，总能量另加非活性能量和核排斥。用图 σ 表示 CI 部分，将轨道梯度对 CI 的依赖和 CI 方程对轨道的依赖一起保留。通过 `jax.linearize` 和转置作用构造耦合的 \(Jv,J^\mathsf{T}v\)，复用 `attach_root` 的隐式 JVP/VJP。前向 Super-CI、试探步、加速和 Davidson 选择属于数值求解；导数由已收敛的物理方程决定。
+Here \(\mathcal E\) is the eigenvalue of the active Hamiltonian. Add the inactive energy and nuclear repulsion to obtain the total energy. Use the graph-based σ for the CI part, retaining both the CI dependence of the orbital gradient and the orbital dependence of the CI equations. Construct the coupled products \(Jv,J^\mathsf{T}v\) with `jax.linearize` and transpose actions. Reuse the implicit JVP/VJP of `attach_root`. The forward solver controls Super-CI, trial steps, acceleration, and Davidson choices. The converged physical equations determine the derivatives.
 
-- **能量导数和状态导数分开验收。** 能量可利用驻点性质。CI、1-/2-RDM 和后续 PT/PDFT 的响应必须含轨道和 CI 的耦合变化。相位用与经验证的参考态重叠为正的局部规范固定，比较物理 RDM 或 AO 量时消去组内轨道规约。
-- **按后端显式约定微分能力。** 在数组接口验收 \(S,h,g,E_{\rm nn}\) 的 JVP/VJP。DF 因子作为活数组验收。原生路径至少验收 MO 系数和固定拓扑的核坐标响应；核基参数梯度在已有可微 AO 数组来源上贯通。原生 selected AO2MO 当前的指数/收缩系数响应是单独的能力闸门，调用不匹配的物理方向时明确报出。所有交付的能量与 RDM 路径要在相应能力内保留响应。
-- 固定空间的孤立、收敛根允许隐式微分。非法电子/空间计数、未收敛、根空间切换和奇异响应均有可检查诊断。第一版按固定单态分支验收。后续态平均进入前先固定根集合、权重和规范，处理等权隔离子空间及近简并问题。
+- **Validate energy and state derivatives separately.** Energy derivatives may exploit stationarity. CI and 1-/2-RDM responses, as well as subsequent PT/PDFT responses, must include coupled orbital and CI changes. Fix the local phase by requiring positive overlap with a validated reference state. Eliminate within-group orbital gauge freedom when comparing physical RDMs or AO quantities.
+- **Specify differentiation support for each backend.** Validate JVPs and VJPs with respect to \(S,h,g,E_{\rm nn}\) at the array interface. Test DF factors as differentiable input arrays. For the native path, validate at least MO coefficient and fixed-topology nuclear coordinate responses. Propagate nuclear and basis parameter gradients through existing differentiable AO array sources. Treat exponent and contraction coefficient response in native selected AO2MO as a separate capability check. Report unsupported perturbation directions explicitly. All delivered energy and RDM paths must preserve the responses within their stated capabilities.
+- Implicit differentiation requires an isolated, converged root in a fixed space. Provide inspectable diagnostics for invalid electron or space counts, nonconvergence, changes of root space, and singular response. Validate the first version on a fixed single-state branch. Before adding state averaging, fix the root set, weights, and gauge, and handle isolated equally weighted subspaces and near-degeneracies.
 
-## 3. 冻结参照
+## 3. Frozen references
 
-### 3.1 本次已运行的独立参照
+### 3.1 Independent calculations performed for this plan
 
-PySCF `2.9.0`，全电子，`cart=False`，`symmetry=False`，电荷为 0，坐标单位 Å。`spin=0` 用 RHF，其余用 ROHF。HF 参数 `conv_tol=1e-13`、`conv_tol_grad=1e-9`、`max_cycle=100`。CASSCF 参数 `conv_tol=1e-12`、`conv_tol_grad=1e-8`、`max_cycle_macro=100`，先从同一 HF 轨道计算固定轨道 CASCI，之后从该 HF 初始框架独立优化，MO 索引从 0 开始。默认活性列为从 `ncore` 起的 `ncas` 列。
+The all-electron calculations used PySCF `2.9.0`, `cart=False`, `symmetry=False`, charge 0, and coordinates in Å. Use RHF for `spin=0` and ROHF otherwise. The HF settings are `conv_tol=1e-13`, `conv_tol_grad=1e-9`, and `max_cycle=100`. The CASSCF settings are `conv_tol=1e-12`, `conv_tol_grad=1e-8`, and `max_cycle_macro=100`. First compute fixed-orbital CASCI from the same HF orbitals, then optimize CASSCF independently from that initial HF frame. MO indices start at 0. The default active columns are the `ncas` columns starting at `ncore`.
 
-| ID | 确切输入 | 非活性 / CAS / \(2S\) | \(E_{\rm CASCI}\) | \(E_{\rm CASSCF}\) |
+| ID | Exact input | Inactive / CAS / \(2S\) | \(E_{\rm CASCI}\) | \(E_{\rm CASSCF}\) |
 |---|---|---|---:|---:|
-| H2-S | H \((0,0,0)\)、H \((0,0,0.74)\)，STO-3G | 0 / (2e,2o) / 0，`nelecas=(1,1)` | −1.137283834488502 | −1.137283834488502 |
-| H2-T | 同 H2-S，ROHF `spin=2` | 0 / (2e,2o) / 2，`nelecas=(2,0)` | −0.530773357001458 | −0.530773357001458 |
-| H2-R | H \((0,0,0)\)、H \((0,0,1.4)\)，6-31G | 0 / (2e,2o) / 0，`nelecas=(1,1)` | −1.051606680216211 | −1.065638305056641 |
-| LiH-C | Li \((0,0,0)\)、H \((0,0,1.6)\)，STO-3G | 1 / (2e,2o) / 0，`nelecas=(1,1)` | −7.862128833372132 | −7.881045251314651 |
-| H3-D | H \((0,0,0)\)、H \((0,0,0.90)\)、H \((0.85,0,0.31)\)，6-31G，ROHF `spin=1` | 0 / (3e,3o) / 1，`nelecas=(2,1)` | −1.510677772022706 | −1.524105411664464 |
+| H2-S | H \((0,0,0)\), H \((0,0,0.74)\), STO-3G | 0 / (2e,2o) / 0, `nelecas=(1,1)` | −1.137283834488502 | −1.137283834488502 |
+| H2-T | Same as H2-S, ROHF `spin=2` | 0 / (2e,2o) / 2, `nelecas=(2,0)` | −0.530773357001458 | −0.530773357001458 |
+| H2-R | H \((0,0,0)\), H \((0,0,1.4)\), 6-31G | 0 / (2e,2o) / 0, `nelecas=(1,1)` | −1.051606680216211 | −1.065638305056641 |
+| LiH-C | Li \((0,0,0)\), H \((0,0,1.6)\), STO-3G | 1 / (2e,2o) / 0, `nelecas=(1,1)` | −7.862128833372132 | −7.881045251314651 |
+| H3-D | H \((0,0,0)\), H \((0,0,0.90)\), H \((0.85,0,0.31)\), 6-31G, ROHF `spin=1` | 0 / (3e,3o) / 1, `nelecas=(2,1)` | −1.510677772022706 | −1.524105411664464 |
 
-能量单位 \(E_h\)，包括核排斥。H2-S、H2-T、H3-D 的 \(\langle S^2\rangle\) 分别为 \(0,2,0.75\)。H2-R 移动第二个 H 的 \(z\)，PySCF 解析 CASSCF 梯度为 \(+0.067936230549270\,E_h/a_0\)。完全重收敛的中心差分，步长 \(2\times10^{-3}\) 和 \(10^{-3}\,a_0\)，分别为 \(+0.067936320232942\) 和 \(+0.067936333740581\,E_h/a_0\)。Å/Bohr 参考换算为 `0.52917721092`。
+Energies are in \(E_h\) and include nuclear repulsion. For H2-S, H2-T, and H3-D, \(\langle S^2\rangle\) is \(0,2,0.75\), respectively. Displacing the second H in H2-R along \(z\) gives a PySCF analytic CASSCF gradient of \(+0.067936230549270\,E_h/a_0\). Fully reconverged central differences at step sizes \(2\times10^{-3}\) and \(10^{-3}\,a_0\) give \(+0.067936320232942\) and \(+0.067936333740581\,E_h/a_0\), respectively. The reference conversion factor in Å/Bohr is `0.52917721092`.
 
-H3-D 的 PySCF 解析梯度固定为
+The fixed PySCF analytic gradient for H3-D is
 \[
 \begin{pmatrix}
 -0.015587542014807&0&-0.028379625416768\\
@@ -91,93 +91,93 @@ H3-D 的 PySCF 解析梯度固定为
 \end{pmatrix}E_h/a_0.
 \]
 
-### 3.2 OpenMolcas 发布版交叉参照
+### 3.2 Cross-check against the OpenMolcas release
 
-官方 [`test/standard/000.input`](https://github.com/Molcas/OpenMolcas/blob/v26.10/test/standard/000.input#L12-L34) 定义 H₂ 在 \(x=\pm0.35\) Å、`h.DZ....` 基组、原始对称性和 CAS(2,2)。同一输入的 [校验行](https://github.com/Molcas/OpenMolcas/blob/v26.10/test/standard/000.input#L70-L72) 给出 \(E_{\rm RASSCF}=-1.141134852262\,E_h\)。将这一输入作为独立交叉复现。对齐 OpenMolcas 导出的收缩基组和初始活性轨道后，比较 GradSCF 的同一 singlet 总能量，容差 \(2\times10^{-7}\,E_h\)。本轮证据是固定发布版的已核对官方记录。实际交叉运行时另保存输入、OpenMolcas 日志及交换的 S/h/ERI；它与 3.1 的 PySCF 对照分别报告。
+The official [`test/standard/000.input`](https://github.com/Molcas/OpenMolcas/blob/v26.10/test/standard/000.input#L12-L34) specifies H₂ at \(x=\pm0.35\) Å with the `h.DZ....` basis, the original symmetry settings, and CAS(2,2). The [reference check](https://github.com/Molcas/OpenMolcas/blob/v26.10/test/standard/000.input#L70-L72) in the same input gives \(E_{\rm RASSCF}=-1.141134852262\,E_h\). Reproduce this case independently. Match the contracted basis exported by OpenMolcas and the initial active orbitals, then compare the GradSCF total energy for the same singlet within \(2\times10^{-7}\,E_h\). The evidence at this stage is the verified official record for the pinned release. For an actual cross-run, save the input, OpenMolcas log, and exchanged S/h/ERI data separately. Report this check independently of the PySCF comparisons in Section 3.1.
 
-### 3.3 现有 GradSCF 基线
+### 3.3 Existing GradSCF baseline
 
-从本工作树 `a3555de5` 运行 `tests/fci/test_response.py`，本机 JAX 0.8.1 的结果是 **5 passed、2 failed**。两个已有 `test_energy_and_density_jvp_vjp` 参数（dense、Davidson）都在 Hermitian eigenpair 响应的 `lax.map` 转置过程中报 `ValAccum` 类型错误。B00 将这一结果记录为实现前闸门。用已经具备的 JAX/JAXLIB 0.10.0 Linux CPU float64 环境复测；若仍复现，按共享 eigenpair 响应缺陷独立解决，再开展依赖它的 CASSCF 状态微分。能量通过与 CI/RDM 响应通过分别验收。
+Running `tests/fci/test_response.py` from this worktree at `a3555de5` with local JAX 0.8.1 gave **5 passed, 2 failed**. Both existing `test_energy_and_density_jvp_vjp` variants (dense and Davidson) raised a `ValAccum` type error when transposing `lax.map` in the Hermitian eigenpair response. B00 records this as a preimplementation check. Retest in the existing JAX/JAXLIB 0.10.0 Linux CPU float64 environment. If the failure persists, resolve it separately as a shared eigenpair response defect before implementing the CASSCF state differentiation that depends on it. Validate energy and CI/RDM response separately.
 
-## 4. 固定验收矩阵
+## 4. Fixed acceptance matrix
 
-误差均为绝对误差，除非条目另列相对量。微分与对照测试用 CPU float64，基态根采用固定确定性输入。实现时先写对应的真实用例，观察 RED，再写满足它的最小实现。
+All errors are absolute unless an entry specifies a relative measure. Use CPU float64 for derivative and reference tests and fixed deterministic inputs for ground-state roots. For each case, write the actual test first, observe RED, then implement the minimum needed to pass.
 
-### G. CSF 图、σ 与 CASCI
+### G. CSF graph, σ, and CASCI
 
-| ID | 固定输入与独立 oracle | GREEN 条件 |
+| ID | Fixed inputs and independent reference | GREEN criteria |
 |---|---|---|
-| G01 | CAS(2,2) 的 singlet/triplet，CAS(3,3) 的 doublet/quartet，CAS(4,4) 的 singlet/triplet/quintet。用 \(d_S=d(M_S=S)-d(M_S=S+1)\) 独立计数。 | 路径数分别为 3/1、8/1、20/15/1。各小空间穷举 rank/unrank 双射。边界包含 \(S=0\)、\(S=N/2\) 和不允许的偶奇/占据组合。 |
-| G02 | 固定实对称合成模型。令 \(p,q=0,\ldots,m-1\)，\(P=0,\ldots,2m-1\)，\(h_{pq}=\delta_{pq}(-1.2+0.43p)+0.11/(1+p+q)\)，\(L_{P,pq}=0.07\cos[1+(P+1)(p+q+2)]+0.03/(1+\lvert p-q\rvert+P)\)，\(g_{pqrs}=\sum_P L_{P,pq}L_{P,rs}\)。取 G01 的 \(m=2,3,4\)。测试侧通过 determinant 空间的 \(S^2\) 和逐级 Clebsch–Gordan 耦合建立独立 oracle，明确排布与相位。 | 在相同自旋坐标中逐列 σ 和对角与 oracle 的最大差 \(\le 2\times10^{-11}\,E_h\)。最低根和小空间完整谱在 \(10^{-10}\,E_h\) 内一致，各自旋块 Hermitian 缺陷 \(\le 2\times10^{-12}\,E_h\)。 |
-| G03 | 用 G02 的收敛态比较图 1-/2-RDM 和测试侧 determinant RDM。 | 元素最大差 \(\le10^{-10}\)，电子数迹、2-RDM 缩迹、能量重建、\(\langle S^2\rangle=S(S+1)\) 各差 \(\le10^{-10}\)。 |
-| G04 | CAS(12,12), singlet，验证 DRT 弧计数 \(d=226512\) 和索引 \(0,\lfloor(d-1)/31\rfloor,\ldots,d-1\) 的均匀 32 个取样点 \(i_k=\lfloor k(d-1)/31\rfloor\)。CAS(8,8) singlet 用 G02 的同一模型检查一个覆盖全部分量的 σ 作用，向量为 \(\sin(1+i)\) 后归一化。 | 大空间图构建和 rank/unrank 报告静态图节点/弧数量。CAS(8,8) action 的 JAX 数组形状与工作区检查确认只依赖图/耦合项、输入输出向量及有界块，行列式全空间和 \(d_\mathrm{CSF}^2\) 矩阵只出现在独立数值 oracle 路径。用显式适用的 `solver="davidson"` 重跑小谱，CI 残差 \(\le10^{-9}\,E_h\)。 |
-| G05 | 3.1 的 H2-S、H2-T、H2-R 与 H3-D 的 CASCI，沿用参考轨道分区。 | 总能量差 \(\le2\times10^{-9}\,E_h\)，\(\langle S^2\rangle\) 差 \(\le10^{-9}\)。singlet 的 H₂ 在拉伸后仍使用同一 \(S=0\) 图。 |
+| G01 | Test the singlet/triplet of CAS(2,2), doublet/quartet of CAS(3,3), and singlet/triplet/quintet of CAS(4,4). Count independently using \(d_S=d(M_S=S)-d(M_S=S+1)\). | Require path counts of 3/1, 8/1, and 20/15/1, respectively. Exhaustively check the rank/unrank bijection in each small space. Include \(S=0\), \(S=N/2\), and forbidden parity or occupation combinations. |
+| G02 | Use a fixed real symmetric synthetic model. Set \(p,q=0,\ldots,m-1\), \(P=0,\ldots,2m-1\), \(h_{pq}=\delta_{pq}(-1.2+0.43p)+0.11/(1+p+q)\), \(L_{P,pq}=0.07\cos[1+(P+1)(p+q+2)]+0.03/(1+\lvert p-q\rvert+P)\), and \(g_{pqrs}=\sum_P L_{P,pq}L_{P,rs}\). Use \(m=2,3,4\) from G01. Construct an independent test reference using \(S^2\) in determinant space and successive Clebsch–Gordan coupling, with explicit ordering and phases. | In the same spin coordinates, the maximum deviation from the reference for each σ column and the diagonal must be \(\le 2\times10^{-11}\,E_h\). The lowest root and complete small-space spectrum must agree within \(10^{-10}\,E_h\), with a Hermiticity defect of \(\le 2\times10^{-12}\,E_h\) in each spin block. |
+| G03 | Compare the graph-based 1- and 2-RDMs of the converged G02 states with the determinant RDMs computed by the tests. | Require a maximum elementwise difference of \(\le10^{-10}\). Errors in the electron count from the trace, the 2-RDM contraction, the reconstructed energy, and \(\langle S^2\rangle=S(S+1)\) must each be \(\le10^{-10}\). |
+| G04 | For the CAS(12,12) singlet, verify the DRT arc count \(d=226512\) and the 32 uniformly sampled indices \(0,\lfloor(d-1)/31\rfloor,\ldots,d-1\) given by \(i_k=\lfloor k(d-1)/31\rfloor\). For the CAS(8,8) singlet, use the same G02 model to check a σ action over all components with the normalized vector formed from \(\sin(1+i)\). | Report the static node and arc counts for large-space graph construction and ranking/unranking. Check JAX array shapes and workspace for the CAS(8,8) action. Only graph and coupling data, input/output vectors, and bounded blocks may be required. Reserve the full determinant space and the \(d_\mathrm{CSF}^2\) matrix for the independent numerical reference. Rerun the small spectra with an explicit `solver="davidson"` where applicable. Require a CI residual of \(\le10^{-9}\,E_h\). |
+| G05 | Run CASCI for H2-S, H2-T, H2-R, and H3-D from Section 3.1 with the reference orbital partitions. | Require a total energy difference of \(\le2\times10^{-9}\,E_h\) and a difference in \(\langle S^2\rangle\) of \(\le10^{-9}\). Use the same \(S=0\) graph for singlet H₂ after stretching. |
 
-### A. AO2MO、非活性折叠与驻点轨道
+### A. AO2MO, inactive core folding, and stationary orbitals
 
-| ID | 固定输入与独立 oracle | GREEN 条件 |
+| ID | Fixed inputs and independent reference | GREEN criteria |
 |---|---|---|
-| A01 | G02 合成积分取 \(m=7\)，`core=(0,3)`，`active=(4,1,5)`，`external=(2,6)`，`enuc=0.27`。以 L 的各列因子建立同一份 ERI/packed/DF。\(S=I+0.03uu^\mathsf{T}\)、\(u_p=1/(1+p)\)。\(C=L_S^{-\mathsf T}\exp K\)，\(L_S=\operatorname{chol}(S)\)，\(K_{pq}=0.09\sin(1+p+q)\) 当 \(p>q\)，斜对称补全。用全 AO→MO 加现有 `fold_core` 作 oracle。 | active 列顺序保持不变；dense、s4、同因子 DF 的 \((h_A,g_{AAAA},E_c)\) 最大差 \(\le2\times10^{-11}\,E_h\)。分清核排斥计数。 |
-| A02 | 3.1 的 LiH-C 基组与坐标，在同一 AO 模型上比较 exact MO 变换与 native selected AO2MO。DF 路径对照自己的重建 ERI。 | exact/s4/direct 的活性积分、非活性能量及混合块 paaa、pqaa（p、q 遍历当前 MO）最大差 \(\le2\times10^{-10}\,E_h\)。对 native production path 的数组形状审计确认保留的是所需块和有界工作阵列。 |
-| A03 | 对 A01 中物理数组和 A02 中的 MO 系数取确定方向 \(v_i=\sin(i+1)/\|v\|\)，依照对称性投影后归一化。标量投影种子取 \(w_i=\cos(i+1)/\|w\|\)。FD 步长 \(2\times10^{-4},10^{-4}\)。 | 数组路径在 \(S,h,g,C,E_{\rm nn}\) 以及 DF 因子上 JVP/VJP 点积误差 \(\le 2\times10^{-9}\)，与独立双边 FD 的标量方向导数差 \(\le2\times10^{-6}\)。native selected 路径核对 MO C 和核坐标的活输入响应，坐标比对使用重建积分。 |
-| C01 | H2-R。以 `3.1` 初始 CASCI 作为宏迭代入口。 | 显式满足 CI 无穷范数残差 \(\le10^{-9}\,E_h\)、非冗余轨道梯度无穷范数 \(\le10^{-7}\,E_h\)、两次最终接受步的总能量差 \(\le10^{-10}\,E_h\)。能量与独立 CASSCF 差 \(\le10^{-8}\,E_h\)，比固定轨道 CASCI 能量至少低 \(0.01\,E_h\)。 |
-| C02 | LiH-C，Li \(1s\) 为非活性双占据轨道并参加非冗余优化。 | 与参考总能量差 \(\le2\times10^{-8}\,E_h\)，驻点指标同 C01。轨道正交误差 \(\|C^\mathsf{T}SC-I\|_\infty\le10^{-10}\)。初始 CASCI 可独立复现，原 `mf.mo_coeff/mo_occ/e_tot/scf_result` 的数值与对象所有权保持一致。 |
-| C03 | H3-D，ROHF doublet 输入。 | 目标 \(\langle S^2\rangle=0.75\)，活动电子数为 (2,1)，总能量差 \(\le2\times10^{-8}\,E_h\)，CI 与轨道收敛标准同 C01。 |
-| C04 | 在 A01 的 CAS(2e,3o)、nelecas=(1,1)、spin2=0 的三个分区上分别乘以固定组内旋转 \(\exp K_b\)，\(K_b\) 为本组上同 A01 构造、系数改为 0.17 的反对称矩阵。重求同一孤立根。另以 LiH-C 的起始轨道和 CASCI 根，在小模型中显式构造参考与单次轨道作用生成的 Super-CI 子空间。 | 三种组内旋转的总能量差 \(\le2\times10^{-9}\,E_h\)，回到 AO 的 1-RDM 最大差 \(\le2\times10^{-8}\)。Super-CI 模型的重叠、Hamiltonian action 和低根按同一规范与小空间显式投影比较，最大差 \(\le2\times10^{-9}\)；受限步旋转后的 \(C^\mathsf{T}SC\) 达标。 |
-| C05 | 用重叠、重复、越界活动索引，错误的 \(2S/2M_S\)，人工简并的 CAS(2,2) singlet（h=g=0）、无效 `max_cycle=0` 以及 LiH-C 的 `max_cycle=1` 配额。 | 输入错误报告具体字段。未收敛、根间隙不充分及不支持的后端导数在相应输出上给出可区分的失败诊断。 |
+| A01 | Use the G02 synthetic integrals with \(m=7\), `core=(0,3)`, `active=(4,1,5)`, `external=(2,6)`, and `enuc=0.27`. Build equivalent ERI, packed, and DF representations from the columns of L. Set \(S=I+0.03uu^\mathsf{T}\) and \(u_p=1/(1+p)\). Use \(C=L_S^{-\mathsf T}\exp K\) with \(L_S=\operatorname{chol}(S)\) and \(K_{pq}=0.09\sin(1+p+q)\) for \(p>q\), completing K by antisymmetry. Use the full AO→MO transformation and existing `fold_core` as the reference. | Preserve the active column order. The maximum difference in \((h_A,g_{AAAA},E_c)\) between dense, s4, and DF with the same factors must be \(\le2\times10^{-11}\,E_h\). Check the nuclear repulsion count explicitly. |
+| A02 | Use the LiH-C basis and coordinates from Section 3.1. Compare the exact MO transformation and native selected AO2MO on the same AO model. Compare DF against the ERIs reconstructed from its own factors. | Across exact/s4/direct, the maximum difference in active integrals, inactive energy, and mixed blocks paaa and pqaa (p and q span the current MOs) must be \(\le2\times10^{-10}\,E_h\). Audit array shapes in the native production path to confirm that it retains only the requested blocks and bounded work arrays. |
+| A03 | For the physical arrays in A01 and MO coefficients in A02, take deterministic directions \(v_i=\sin(i+1)/\|v\|\), project onto the required symmetry, and normalize. Use \(w_i=\cos(i+1)/\|w\|\) as the scalar projection seed. Use FD steps \(2\times10^{-4},10^{-4}\). | For the array path, the JVP/VJP dot-product error for \(S,h,g,C,E_{\rm nn}\) and the DF factors must be \(\le 2\times10^{-9}\). The scalar directional derivative must differ from an independent two-sided FD by \(\le2\times10^{-6}\). For the native selected path, check responses to differentiable MO coefficients C and nuclear coordinates. Rebuild integrals for the coordinate comparison. |
+| C01 | Start the H2-R macroiterations from the initial CASCI calculation in `3.1`. | Explicitly require a CI residual infinity norm of \(\le10^{-9}\,E_h\), a nonredundant orbital gradient infinity norm of \(\le10^{-7}\,E_h\), and a total energy difference of \(\le10^{-10}\,E_h\) between the last two accepted steps. The energy must differ from independent CASSCF by \(\le10^{-8}\,E_h\) and lie at least \(0.01\,E_h\) below fixed-orbital CASCI. |
+| C02 | Treat Li \(1s\) in LiH-C as an inactive doubly occupied orbital and include it in nonredundant optimization. | Require a total energy difference of \(\le2\times10^{-8}\,E_h\) from the reference and the stationarity criteria of C01. The orbital orthogonality error must satisfy \(\|C^\mathsf{T}SC-I\|_\infty\le10^{-10}\). The initial CASCI must be independently reproducible. Preserve the original values and object ownership of `mf.mo_coeff/mo_occ/e_tot/scf_result`. |
+| C03 | Use the H3-D ROHF doublet input. | Target \(\langle S^2\rangle=0.75\) with active electron counts (2,1), a total energy difference of \(\le2\times10^{-8}\,E_h\), and the CI and orbital convergence criteria of C01. |
+| C04 | Apply a fixed internal rotation \(\exp K_b\) separately to each of the three A01 partitions for CAS(2e,3o), nelecas=(1,1), spin2=0. Construct the antisymmetric matrix \(K_b\) within each group as in A01 with the coefficient changed to 0.17. Solve again for the same isolated root. Separately, use the initial LiH-C orbitals and CASCI root to construct explicitly the small Super-CI subspace spanned by the reference and single orbital actions. | For the three internal rotations, require a total energy difference of \(\le2\times10^{-9}\,E_h\) and a maximum difference of \(\le2\times10^{-8}\) in the 1-RDM transformed back to the AO basis. Compare the Super-CI overlap, Hamiltonian action, and low roots against an explicit small-space projection in the same gauge. Require a maximum difference of \(\le2\times10^{-9}\) and check \(C^\mathsf{T}SC\) against the orthogonality criterion after the limited rotation step. |
+| C05 | Test overlapping, duplicate, and out-of-range active indices, inconsistent \(2S/2M_S\), an artificially degenerate CAS(2,2) singlet (h=g=0), invalid `max_cycle=0`, and a `max_cycle=1` limit on LiH-C. | Input errors identify the specific field. Nonconvergence, inadequate root separation, and unsupported backend derivatives must produce distinguishable failure diagnostics on the corresponding outputs. |
 
-### D. 物理响应和跨版本回归
+### D. Physical response and cross-version regression
 
-| ID | 固定输入与独立 oracle | GREEN 条件 |
+| ID | Fixed inputs and independent reference | GREEN criteria |
 |---|---|---|
-| B00 | 基线 `tests/fci/test_response.py`，记录 JAX/JAXLIB、平台、提交和命令。 | 在主验收环境 JAX/JAXLIB 0.10.0 Linux CPU float64 下通过，尤其是已有 dense 与 Davidson 的 eigenpair/RDM JVP/VJP。与 3.3 的本机失败对应，禁止用只测能量的用例代替这一闸门。 |
-| D01 | H2-R 的全程导数。移动第二个 H 的 z 核坐标，用 \(h=2\times10^{-3},10^{-3}\,a_0\) 重新构造积分并重优化。对照 3.1 解析梯度和两档中心差分。 | AD JVP 与 VJP 结果差 \(\le2\times10^{-8}\,E_h/a_0\)，两者各与参考差 \(\le3\times10^{-6}\,E_h/a_0\)。两原子力和对应的平移导数 \(\le2\times10^{-7}\,E_h/a_0\)。 |
-| D02 | H3-D 的允许分支，逐原子 XYZ 响应对照 3.1 中从 ROHF 初猜得到的 CASSCF 解析梯度；沿归一化方向 \(v_{I\alpha}=\sin(1+3I+\alpha)\) 取同 D01 的两档重新优化 FD。 | 逐分量最大误差 \(\le10^{-5}\,E_h/a_0\)。方向导数与 FD 各差 \(\le10^{-5}\,E_h/a_0\)，两档位移所得分支满足同一自旋和收敛条件。 |
-| D03 | H2-R 同一几何方向对 AO 1-RDM 与活动 2-RDM 做状态响应。每个位移作相同参考框架的轨道对齐，再比较活动 RDM 或使用变换后的物理量。以 \(w_i=\cos(i+1)\) 归一化投影。 | VJP/JVP 点积差 \(\le2\times10^{-8}\)，与完全重优化 FD 的标量方向量差 \(\le8\times10^{-6}\)。电子迹的一阶导数 \(\le10^{-8}\)。包含只验证能量将漏掉的 CI 与 MO 松弛回归。 |
-| D04 | 用 H2-R 的显式 `(S,h,g,E_nn)` 与轨道种子运行 eager、`jit`、`jit(value_and_grad)`。对每个输入按 A03 构造对称方向，分别做完全重收敛的两档 FD。种子随度规重正交后求解。每阶段复跑已有 FCI 和对应的 AO2MO 测试。 | eager/JIT 能量差 \(\le10^{-10}\,E_h\)，同一方向的能量导数差 \(\le10^{-8}\)，对每个输入的重收敛 FD 差 \(\le3\times10^{-6}\)（以归一化输入方向计）。重复输入得到一致分支。`vmap` 或 GPU 覆盖只有在相同测试实际通过的平台上列入交付说明。 |
+| B00 | Run the baseline `tests/fci/test_response.py` and record JAX/JAXLIB, platform, commit, and command. | Pass in the primary acceptance environment, JAX/JAXLIB 0.10.0 on Linux CPU with float64, including the existing dense and Davidson eigenpair/RDM JVPs and VJPs. This check addresses the local failures in Section 3.3. Energy-only tests cannot replace it. |
+| D01 | Test end-to-end H2-R derivatives. Displace the z coordinate of the second H, rebuild integrals, and reoptimize at \(h=2\times10^{-3},10^{-3}\,a_0\). Compare with the analytic gradient and both central differences in Section 3.1. | The AD JVP and VJP must differ by \(\le2\times10^{-8}\,E_h/a_0\) and each must differ from the reference by \(\le3\times10^{-6}\,E_h/a_0\). The translational derivative corresponding to the sum of the two atomic forces must be \(\le2\times10^{-7}\,E_h/a_0\). |
+| D02 | On the allowed H3-D branch, compare each atom's XYZ response with the analytic CASSCF gradient from the ROHF guess in Section 3.1. Use both D01 steps for reoptimized FD along the normalized direction defined by \(v_{I\alpha}=\sin(1+3I+\alpha)\). | Require a maximum componentwise error of \(\le10^{-5}\,E_h/a_0\). The directional derivative must differ from each FD by \(\le10^{-5}\,E_h/a_0\). Both displacement sizes must yield branches meeting the same spin and convergence conditions. |
+| D03 | Test the H2-R state response of the AO 1-RDM and active 2-RDM along the same geometric direction. Align orbitals to the same reference frame at each displacement before comparing active RDMs, or use transformed physical quantities. Normalize the projection defined by \(w_i=\cos(i+1)\). | Require a VJP/JVP dot-product difference of \(\le2\times10^{-8}\) and a scalar directional difference of \(\le8\times10^{-6}\) from fully reoptimized FD. The first derivative of the electron count from the trace must be \(\le10^{-8}\). Include CI and MO relaxation regressions that energy-only tests would miss. |
+| D04 | Run eager, `jit`, and `jit(value_and_grad)` with the explicit H2-R inputs `(S,h,g,E_nn)` and orbital seed. For each input, construct symmetric directions as in A03 and run fully reconverged FD at both step sizes. Reorthogonalize the seed with the changing metric before solving. Rerun the existing FCI and relevant AO2MO tests at every stage. | Require an eager/JIT energy difference of \(\le10^{-10}\,E_h\), an energy derivative difference of \(\le10^{-8}\) along the same direction, and a difference of \(\le3\times10^{-6}\) from reconverged FD for each normalized input direction. Repeated inputs must yield the same branch. Claim `vmap` or GPU coverage only on platforms where the same tests actually pass. |
 
-## 5. 动态相关路线和后处理合同
+## 5. Dynamic correlation roadmap and postprocessing contract
 
-后续方法读取同一 CASSCF 结果快照，包含活性定义、总自旋、根、非活性与外空间轨道、已验证的 1-/2-RDM、按需的高阶收缩入口以及明确的导数有效性。CASSCF 首版以第 4 节验收。后处理每次选择一种方法并报告所用的 \(H_0\)、冻结空间、根、能量约定和响应范围。
+Downstream methods read a common CASSCF result snapshot containing the active-space definition, total spin, root, inactive and external orbitals, validated 1- and 2-RDMs, access to higher-order contractions on demand, and explicit derivative validity information. Section 4 defines acceptance for the first CASSCF release. Select one postprocessing method at a time and report its \(H_0\), frozen space, root, energy convention, and response coverage.
 
-### 5.1 多参考 PT 调研
+### 5.1 Survey of multireference perturbation theory
 
-| 方法族 | 物理和实现要点 | 验证迁移顺序 |
+| Method family | Physics and implementation | Validation and extension sequence |
 |---|---|---|
-| **SC-/PC-NEVPT2，NEVPT3** | Dyall \(H_0\) 与外空间激发类定义是核心。强收缩按类聚合，部分收缩保留更多自由度。高阶活性 RDM 或相应直接收缩按需提供。SC、PC 和三阶需要分别锁定工作方程。 | **第一个 MRPT 目标是 SS SC-NEVPT2**。先对 PySCF 和 OpenMolcas 对齐各激发类能量，再验总能和响应。PC-NEVPT2 以 OpenMolcas 为参考，三阶进入新的阶段。 [SC/PC 原文](https://doi.org/10.1063/1.1515317) · [PySCF 参考](https://pyscf.org/user/mrpt.html) · [OpenMolcas NEVPT2](https://molcas.gitlab.io/OpenMolcas/sphinx/tutorials/tut_nevpt2.html) · [SC-NEVPT3](https://pubmed.ncbi.nlm.nih.gov/16468852/) · [PC-NEVPT3 方程及 C₂ 对照](https://annali.unife.it/iuss/article/download/330/283) |
-| **CASPT2 / CASPT3** | 广义 Fock 零阶分区、内部收缩度规、近零分母与 level/imaginary/IPEA shift 独立记录。SS 到 MS 或 XMS 引入有效 Hamiltonian、态权重及旋转。CASPT3 的方程与 CASPT2 幅度复用关系单独验证。 | SS CASPT2 对照 OpenMolcas 同一 shift；再用公开的 RS2→RS3 参考做 CASPT3 对照。固定条件后分别测近 intruder 的诊断与固定分支的 JVP/VJP。 [CASPT2 原文](https://doi.org/10.1063/1.462209) · [OpenMolcas CASPT2](https://molcas.gitlab.io/OpenMolcas/sphinx/users.guide/programs/caspt2.html) · [CASPT3 原文](https://doi.org/10.1080/002689796173967) |
-| **MRMP2 / MRMP3 与通用阶数** | Hirao 型 MRMP2 与三阶的不同分区方案各有定义。对同一已明确的 \(H_0,W,Q\)，才评估用现有 `mp.series` 的“逐阶源项 + 同一零阶 resolvent”模式扩展。 | 优先验证二阶幅度和能量分项。等 DRT、外空间投影、RDM 收缩及根响应闭合，再对已选分区推进高阶。 [Hirao MRMP2](https://doi.org/10.1016/0009-2614%2892%2985354-D) · [三阶分区参考](https://dspace.library.uu.nl/bitstream/handle/1874/727/chapter2.pdf) · [GradSCF 级数引擎](src/gradscf/mp/series.py#L351) |
-| **MRCI / MRCC** | MRCI 从 CAS 参考构造外部组态或内部收缩空间，继续使用 Hamiltonian action 与本征响应。MRCC 需另定参考态、参数化和根响应；独立列方法变体。 | 先固定 CAS 参考快照接口和外空间约定，随后分别对照 OpenMolcas GUGACI 与所选 MRCC 方案。 [OpenMolcas GUGACI](https://molcas.gitlab.io/OpenMolcas/sphinx/users.guide/programs/gugaci.html) |
+| **SC-/PC-NEVPT2, NEVPT3** | The central definitions are the Dyall \(H_0\) and the external excitation classes. Strong contraction aggregates contributions by class. Partial contraction retains more degrees of freedom. Supply higher-order active RDMs or equivalent direct contractions on demand. Freeze the SC, PC, and third-order working equations separately. | **The first MRPT target is SS SC-NEVPT2**. Match each excitation-class energy against PySCF and OpenMolcas before validating the total energy and response. Use OpenMolcas as the PC-NEVPT2 reference and handle third order in a separate stage. [Original SC/PC paper](https://doi.org/10.1063/1.1515317) · [PySCF reference](https://pyscf.org/user/mrpt.html) · [OpenMolcas NEVPT2](https://molcas.gitlab.io/OpenMolcas/sphinx/tutorials/tut_nevpt2.html) · [SC-NEVPT3](https://pubmed.ncbi.nlm.nih.gov/16468852/) · [PC-NEVPT3 equations and C₂ comparison](https://annali.unife.it/iuss/article/download/330/283) |
+| **CASPT2 / CASPT3** | Record the generalized Fock zeroth-order partition, internal contraction metric, near-zero denominators, and level/imaginary/IPEA shifts separately. Extending SS to MS or XMS introduces an effective Hamiltonian, state weights, and rotations. Verify the CASPT3 equations and their reuse of CASPT2 amplitudes separately. | Compare SS CASPT2 with OpenMolcas at the same shift. Then compare CASPT3 with the published RS2→RS3 reference. Once conditions are fixed, test near-intruder diagnostics and fixed-branch JVPs/VJPs separately. [Original CASPT2 paper](https://doi.org/10.1063/1.462209) · [OpenMolcas CASPT2](https://molcas.gitlab.io/OpenMolcas/sphinx/users.guide/programs/caspt2.html) · [Original CASPT3 paper](https://doi.org/10.1080/002689796173967) |
+| **MRMP2 / MRMP3 and arbitrary orders** | Hirao-type MRMP2 and the distinct third-order partitioning schemes have their own definitions. Only after fixing a common \(H_0,W,Q\) should we evaluate extending the existing `mp.series` scheme, which uses an order-specific source term and the same zeroth-order resolvent. | Validate second-order amplitudes and energy components first. Proceed to higher orders for the selected partition once the DRT, external-space projection, RDM contractions, and root response are complete. [Hirao MRMP2](https://doi.org/10.1016/0009-2614%2892%2985354-D) · [Third-order partitioning reference](https://dspace.library.uu.nl/bitstream/handle/1874/727/chapter2.pdf) · [GradSCF series engine](src/gradscf/mp/series.py#L351) |
+| **MRCI / MRCC** | MRCI builds external configurations or an internally contracted space from a CAS reference and reuses Hamiltonian actions and eigenpair response. Specify the MRCC reference state, parametrization, and root response separately for each method variant. | Fix the CAS reference snapshot interface and external-space conventions first. Then compare against OpenMolcas GUGACI and the selected MRCC scheme, respectively. [OpenMolcas GUGACI](https://molcas.gitlab.io/OpenMolcas/sphinx/users.guide/programs/gugaci.html) |
 
-### 5.2 MC-PDFT 的翻译和 AD
+### 5.2 MC-PDFT translation and AD
 
-本地 Wiki 的 `sources/Multiconfiguration Pair-Density Functional Theory.md` 指向 `.wiki/raw/Papers-exported-PDFs-4/J. Chem. Theory Comput.-2014.pdf`。原件 SHA-256 为 `87113cb08cf6a2e82d9d1f0a14714dc549d727b923afa9f198f79fb1d826a27b`。公式取原件第 2–4 页及其 on-top translation。非单重态的原论文数值需同时检查勘误。 [原论文](https://doi.org/10.1021/ct500483t) · [PySCF on-top 实现](https://pyscf.org/_modules/pyscf/mcpdft/otfnal.html) · [ft 原文](https://doi.org/10.1021/acs.jctc.5b00609)
+The local wiki entry `sources/Multiconfiguration Pair-Density Functional Theory.md` points to `.wiki/raw/Papers-exported-PDFs-4/J. Chem. Theory Comput.-2014.pdf`. The original file has SHA-256 `87113cb08cf6a2e82d9d1f0a14714dc549d727b923afa9f198f79fb1d826a27b`. The equations follow pages 2–4 of the original paper and its on-top translation. Check the erratum when using the paper's numerical results for nonsinglets. [Original paper](https://doi.org/10.1021/ct500483t) · [PySCF on-top implementation](https://pyscf.org/_modules/pyscf/mcpdft/otfnal.html) · [Original ft paper](https://doi.org/10.1021/acs.jctc.5b00609)
 
-纯 MC-PDFT 用全体系 \(D\) 计算
+Pure MC-PDFT uses the full-system \(D\) to compute
 \[
 E_{\rm MC\text{-}PDFT}=E_{\rm nn}+\mathrm{Tr}(hD)
 +\tfrac12\mathrm{Tr}(J[D]D)+E_{\rm ot}[\rho,\Pi],
 \]
-其中 \(\Pi\) 是**无序** on-top pair density。有序自旋求和 \(\Gamma\) 收缩到同一格点时乘 \(1/2\)。可用活动 cumulant 加全体系 \(\rho_\alpha\rho_\beta\) 重建。单行列式闭壳层极限 \(\Pi=\rho^2/4\)，单电子极限 \(\Pi=0\)。现有 GradSCF XC 点核返回每单位体积能量时，格点贡献按 \(w_g e_g\) 累加。
+where \(\Pi\) is the **unordered** on-top pair density. Multiply the contraction of the ordered spin-summed \(\Gamma\) at coincident grid points by \(1/2\). The active cumulant plus the full-system \(\rho_\alpha\rho_\beta\) can reconstruct this density. The single-determinant closed-shell limit is \(\Pi=\rho^2/4\), and the one-electron limit is \(\Pi=0\). When the existing GradSCF pointwise XC kernel returns energy per unit volume, accumulate grid contributions as \(w_g e_g\).
 
-- \(R=4\Pi/\rho^2\)，\(\tilde\rho_\pm=\rho(1\pm\zeta)/2\)。
-- **t-GGA** 用 \(\zeta=\sqrt{1-R}\) 于 \(R<1\)，其余为零。传入 GGA 的梯度特征定义为 \((1\pm\zeta)\nabla\rho/2\)。空间梯度中省去的 \(\nabla\zeta\) 项，与参数 AD 对 \(\zeta(R)\) 的导数是两件事。
-- **ft-GGA** 在 \(R<0.9\) 用平方根，在 \(0.9\le R<1.15\) 用 \(Ax^5+Bx^4+Cx^3\)，\(x=R-1.15\)，其余为零。采用固定实现系数 \(A=-475.60656009\)、\(B=-379.47331922\)、\(C=-85.38149682\)。梯度特征额外加 \(\pm\rho\zeta'(R)\nabla R/2\)，\(\nabla R=4\nabla\Pi/\rho^2-2R\nabla\rho/\rho\)。接点检查值、一阶和二阶导数。
-- 后续首测 `tPBE` 与 `ftPBE`。冻结同一个 grid、AO 和 CAS RDM，对照 PySCF 的 \(\rho,\Pi,R,\tilde\rho,\tilde g,E_{\rm ot}\) 和纯 MC-PDFT 总能。固定参考低密度护栏 \(\rho<10^{-15}\) 的分支，低密度取 R=1，\(\Pi=0\) 的格点取 R=0，受保护区域的空间导数为零。校验物理零密度极限。t 的 \(R=1\) 用函数值和单侧约定检查，AD 数值对照选离开接点的输入。ft 在接点做连续性和双边 FD。后处理的几何导数同时验证 AO/网格、CI 和轨道响应。
+- \(R=4\Pi/\rho^2\), \(\tilde\rho_\pm=\rho(1\pm\zeta)/2\).
+- **t-GGA** uses \(\zeta=\sqrt{1-R}\) for \(R<1\) and zero elsewhere. Define the gradient features passed to the GGA as \((1\pm\zeta)\nabla\rho/2\). Omitting the \(\nabla\zeta\) term in the spatial gradient leaves the parameter derivative of \(\zeta(R)\) in the AD calculation.
+- **ft-GGA** uses the square root for \(R<0.9\). For \(0.9\le R<1.15\), use the polynomial \(Ax^5+Bx^4+Cx^3\) with \(x=R-1.15\). Set the result to zero elsewhere. Use the fixed coefficients \(A=-475.60656009\), \(B=-379.47331922\), and \(C=-85.38149682\). Add \(\pm\rho\zeta'(R)\nabla R/2\) to the gradient features, where \(\nabla R=4\nabla\Pi/\rho^2-2R\nabla\rho/\rho\). Check the value and first and second derivatives at each join.
+- Test `tPBE` and `ftPBE` first. Fix the same grid, AOs, and CAS RDMs and compare \(\rho,\Pi,R,\tilde\rho,\tilde g,E_{\rm ot}\) and the pure MC-PDFT total energy against PySCF. Follow the reference low-density branch for \(\rho<10^{-15}\). Set R=1 at low density and R=0 at points with \(\Pi=0\). Spatial derivatives vanish in the protected region. Check the physical zero-density limit. For t, check the value and one-sided convention at \(R=1\) and select inputs away from the join for numerical AD comparisons. For ft, check continuity and two-sided FD at the joins. Validate AO/grid, CI, and orbital responses together for postprocessing geometry derivatives.
 
-## 6. RED → GREEN 顺序
+## 6. RED → GREEN sequence
 
-1. **基线与测试约定。** 先记录 B00；落下 G01–G04 的测试和显式 oracle。首个 GREEN 是固定总自旋的 CSF 图、矩阵自由 σ 和 RDM。
-2. **接活性 Hamiltonian。** A01–A03 与 G05 先 RED，再复用 `ao2mo` 和已有 core folding 接通 CASCI。dtype、AO 来源、冻结索引及预算分别验收。
-3. **轨道宏迭代。** C04 的小模型与不变量先通过，再接通 C01–C03 的 Super-CI 宏迭代和 C05 诊断。此阶段对比能量、驻点和轨道框架，OpenMolcas 交叉证据单独记录。
-4. **耦合响应。** 写 D01–D04 后，以同一物理 `R(z;p)` 挂接隐式响应。最终 GREEN 包含能量与状态/CAS RDM 检查。每次改变收敛器、内存路径或编译边界，都复跑对应的数值与响应测试。
-5. **后处理。** CASSCF 验收后，先按 5.1 和 5.2 的方法顺序建立各自的数值基线和 AD 验收，再启用具体接口。
+1. **Establish the baseline and test conventions.** Record B00 first and implement the G01–G04 tests and explicit references. The first GREEN requires a fixed-total-spin CSF graph, matrix-free σ, and RDMs.
+2. **Connect the active Hamiltonian.** Observe RED for A01–A03 and G05, then connect CASCI using `ao2mo` and the existing core folding. Validate dtype, AO source, frozen indices, and budget separately.
+3. **Implement orbital macroiterations.** Pass the C04 small-model and invariance tests first, then connect the C01–C03 Super-CI macroiterations and C05 diagnostics. Compare energies, stationarity, and orbital frames at this stage. Record the OpenMolcas cross-check separately.
+4. **Implement coupled response.** Write D01–D04, then attach the implicit response to the same physical `R(z;p)`. Final GREEN includes energy and state/CAS RDM checks. Rerun the relevant numerical and response tests whenever the convergence algorithm, memory path, or compilation boundary changes.
+5. **Add postprocessing.** After CASSCF passes acceptance, follow the method sequence in Sections 5.1 and 5.2 to establish separate numerical baselines and AD acceptance tests before enabling each interface.
 
-计划中的测试文件按 `tests/mc/test_csf.py`、`test_casci.py`、`test_ao2mo.py`、`test_casscf.py`、`test_response.py` 落地。回归命令固定为：
+The planned tests are `tests/mc/test_csf.py`, `test_casci.py`, `test_ao2mo.py`, `test_casscf.py`, and `test_response.py`. Use the following fixed regression command.
 
 ```bash
 JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 OMP_NUM_THREADS=1 \
   PYTHONPATH=src python -m pytest -q tests/mc tests/fci/test_response.py tests/ao2mo
 ```
 
-native 阶段按仓库现有命令先构建 `PYTHONPATH=src python -m gradscf.integrals._native.build`，再运行选中的 native 案例。随结果记录源码提交、JAX/JAXLIB、设备、dtype、活性空间、求解器、阈值和测试退出状态。
+For the native stage, first build with the repository command `PYTHONPATH=src python -m gradscf.integrals._native.build` and then run the selected native cases. Record the source commit, JAX/JAXLIB, device, dtype, active space, solver, thresholds, and test exit status with the results.

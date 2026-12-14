@@ -87,7 +87,7 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
     retaining native direct K. RSH K includes its complete SR/LR coefficients.
     No individual spin block is symmetrized or replaced by a collinear density.
     """
-    from gradscf.integrals.molecular.jk import build_jk_from_packed, exchange_matrix
+    from gradscf.integrals.molecular.jk import _density_exchange, build_jk_from_packed, exchange_matrix
     from gradscf.integrals.backends.native.jk import _selected_jk
 
     density = jnp.asarray(density)
@@ -99,7 +99,12 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
     source = None if eri is None else jnp.asarray(eri)
     factors = None if df_factors is None else jnp.asarray(df_factors)
     controls = dict(screening_threshold=direct_scf_tol, workers=direct_scf_workers)
-    if factors is not None:
+    if factors is not None and factors.ndim == 2:
+        from gradscf.integrals.molecular.jk import build_j_from_df, build_jk_from_df
+        if factors.shape[1] != n*(n+1)//2 or jnp.iscomplexobj(factors):
+            raise ValueError("Generalized packed RI requires real triangular AO factors")
+        coulomb = build_j_from_df(factors, total.T)
+    elif factors is not None:
         if factors.ndim != 3 or factors.shape[1:] != (n, n) or jnp.iscomplexobj(factors):
             raise ValueError("Generalized RI requires real factors of shape (naux, nao, nao).")
         auxiliary_density = jnp.einsum("Qpq,qp->Q", factors, total, precision=Precision.HIGHEST)
@@ -134,8 +139,9 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
         _, exchange = _selected_jk(direct_basis, blocks, with_j=False, with_k=True, **controls)
     elif factors is not None:
         def exchange_block(block):
-            projected = jnp.matmul(factors, block, precision=Precision.HIGHEST)
-            return jnp.einsum("Qps,Qqs->pq", projected, factors, precision=Precision.HIGHEST)
+            if factors.ndim == 2:
+                return build_jk_from_df(factors, block, symmetrize=False)[1]
+            return _density_exchange(factors, block)
         exchange = jax.lax.map(jax.checkpoint(exchange_block), blocks.reshape(4, n, n)).reshape(2, 2, n, n)
     elif source.ndim in (1, 2):
         _, exchange = build_jk_from_packed(source, blocks, with_j=False)
@@ -250,7 +256,7 @@ def generalized_energy_and_fock(
     compute_potential: bool = True, df_factors: Array | None = None,
     direct_basis: Any | None = None, grid_ao: Any | None = None,
     eri_lr: Array | None = None, dispersion_energy: Array | float | None = None,
-    jk_matrices: tuple[Array, Array] | None = None,
+    jk_matrices: tuple[Array, Array] | None = None, _prepared_xc=None,
 ) -> tuple[Array, Array, Array | None]:
     """Return energy/XC/Fock; energy-only requests return None for the Fock."""
 
@@ -272,9 +278,11 @@ def generalized_energy_and_fock(
             eri_lr=eri_lr, range_separated_coefficients=coefficients)
     else:
         j, k = jk_matrices
-    exc, vxc = _generalized_xc(density, jnp.asarray(ao), jnp.asarray(ao_deriv1),
-                             jnp.asarray(grid_weights), config, kind,
-                             compute_potential=compute_potential, grid_ao=grid_ao)
+    if _prepared_xc is None:
+        _prepared_xc = _generalized_xc(density, jnp.asarray(ao), jnp.asarray(ao_deriv1),
+            jnp.asarray(grid_weights), config, kind,
+            compute_potential=compute_potential, grid_ao=grid_ao)
+    exc, vxc = _prepared_xc
     potential = j - alpha * k
     energy = (jnp.einsum("pq,qp->", density, h + .5 * potential,
                         precision=Precision.HIGHEST).real + exc + nuclear_repulsion
@@ -299,7 +307,7 @@ def run_gks_from_integrals(
     """
 
     cfg = GKSConfig() if config is None else config
-    _validate_mode(cfg)
+    kind = _validate_mode(cfg)
     s, h = map(jnp.asarray, (overlap, hcore))
     eri = None if eri is None else jnp.asarray(eri)
     df_factors = None if df_factors is None else jnp.asarray(df_factors)
@@ -346,7 +354,7 @@ def run_gks_from_integrals(
     x = _spin_diagonal(orbital_orthogonalizer(s, cfg.orthogonalization_eps))
     s2 = _spin_diagonal(s)
     occ = jnp.zeros((2*n,), dtype=real_dtype).at[:nelectron].set(1.)
-    if grid_ao is not None and _validate_mode(cfg) in {"LDA", "GGA"}:
+    if grid_ao is not None and kind in {"LDA", "GGA"}:
         from gradscf._memory import tree_storage_bytes
         from .inputs.grid import prepare_scf_grid, _scf_operator_reservation
 
@@ -379,7 +387,10 @@ def run_gks_from_integrals(
         from ..integrals.backends.native.jk import _prepare_direct_basis
         direct_basis = _prepare_direct_basis(direct_basis)
 
-    def evaluate(dm, coeff, energies, previous):
+    def prepare_xc(dm, coeff, energies):
+        return _generalized_xc(dm, ao, deriv, weights, cfg, kind, grid_ao=grid_ao)
+
+    def evaluate(dm, coeff, energies, previous, prepared_xc=None):
         matrices = None
         if incremental:
             delta = dm if previous is None else dm-previous.density
@@ -392,6 +403,7 @@ def run_gks_from_integrals(
             ao=ao, ao_deriv1=deriv, grid_weights=weights, config=cfg,
             df_factors=df_factors, direct_basis=direct_basis, grid_ao=grid_ao,
             eri_lr=eri_lr, dispersion_energy=dispersion_energy, jk_matrices=matrices,
+            _prepared_xc=prepared_xc,
         )
         return energy, fock, (exc, () if matrices is None else matrices, jnp.asarray(previous is None or not incremental))
 
@@ -401,6 +413,7 @@ def run_gks_from_integrals(
     e0, f0, aux0 = evaluate(dm0, c0, eps0, None)
     result = solve_scf(SCFState(dm0, c0, eps0, e0, f0, aux0),
         evaluate=evaluate, diagonalize=diagonalize, density_from_coeff=density_from,
+        prepare=prepare_xc if incremental else None,
         diis_error=lambda f, state: x.conj().T @ (
             f @ state.density @ s2 - s2 @ state.density @ f) @ x,
         orbital_gradient=lambda state: orbital_gradient_norm(state.fock, state.mo_coeff, occ),
@@ -448,7 +461,8 @@ class GKS(_BaseKS):
         return GKSConfig(xc_spec=self.xc, collinear=self.collinear, max_cycle=self.max_cycle,
                          conv_tol=self.conv_tol, conv_tol_density=self.conv_tol_density,
                          conv_tol_grad=self.conv_tol_grad, damping=self.damp, level_shift=self.level_shift,
-                         max_memory=self.max_memory, jk_backend=self.jk_backend,
+                         max_memory=self.execution_plan.compute_memory, execution_plan=self.execution_plan,
+                         jk_backend=self.jk_backend,
                          auxbasis=self.auxbasis, only_dfj=self.only_dfj, df_tol=self.df_tol,
                          df_max_rank=self.df_max_rank, direct_scf_tol=self.direct_scf_tol,
                          direct_scf_workers=self.direct_scf_workers,
@@ -460,7 +474,7 @@ class GKS(_BaseKS):
         _validate_mode(cfg)
         self._configure_jax_cache()
         self._reset_scf_result()
-        with self._preparation_inputs(self._spec()) as (spec, mol, init_guess):
+        with self._preparation_inputs(self._spec(), cfg) as (spec, mol, init_guess):
             supplied = dm0 if dm0 is not None else (None if isinstance(init_guess, str) else init_guess)
             inputs = build_uks_integral_inputs(
                 atom=spec, basis=mol.basis, config=cfg,

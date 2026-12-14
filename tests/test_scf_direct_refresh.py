@@ -55,3 +55,38 @@ def test_full_backend_is_unchanged_and_matching_direct_build_converges():
 
 def test_native_provider_in_full_facade_can_request_the_same_refresh():
     assert not bool(jax.jit(lambda: run("fock", backend="full", fallback=True))()[0])
+
+
+def test_same_density_refresh_reuses_live_terms_and_preserves_response():
+    from gradscf.solvers.scf import SCFConfig, SCFState, solve_scf
+
+    calls = []
+
+    def solve(theta):
+        dm = jnp.diag(jnp.array([2., 0.]))
+        coeff = jnp.eye(2)
+        eps = jnp.array([-1., 1.])
+        h = jnp.diag(eps)
+
+        def prepare(d, c, e):
+            jax.debug.callback(lambda: calls.append(1), ordered=True)
+            return theta**2 * d[0, 0]
+
+        def evaluate(d, c, e, previous, term):
+            # A fresh J/K check is required even though the grid term is shared.
+            return term, h, ()
+
+        initial = SCFState(dm, coeff, eps, jnp.asarray(0.), h)
+        result = solve_scf(initial, prepare=prepare, evaluate=evaluate,
+            diagonalize=jnp.linalg.eigh, density_from_coeff=lambda _: dm,
+            diis_error=lambda f, state: jnp.zeros_like(f),
+            orbital_gradient=lambda state: jnp.asarray(0.),
+            config=SCFConfig(max_cycle=4, refresh_on_convergence=True))
+        return result.state.energy, (result.cycles, result.fresh_evaluations)
+
+    (energy, (cycles, fresh)), slope = jax.jit(jax.value_and_grad(solve, has_aux=True))(.7)
+    jax.effects_barrier()
+    assert int(cycles) == len(calls) == 2
+    assert int(fresh) == 1
+    assert float(energy) == pytest.approx(.98)
+    assert float(slope) == pytest.approx(2.8)

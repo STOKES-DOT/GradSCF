@@ -8,7 +8,8 @@ from jax.lax import Precision
 from jaxtyping import Array
 
 from gradscf.integrals.molecular.eri import _metadata_arrays
-from gradscf.ao2mo.blocks import _mo_pair_products
+from gradscf.ao2mo.blocks import _mo_pair_products, transform_eri_blocks
+from gradscf._memory import array_storage_bytes, resolve_memory_mb, tree_storage_bytes
 from ._utils import _restricted_channel
 from .types import TDDFTResult, TDAResult
 
@@ -264,6 +265,60 @@ def _general_antisymmetrized_block(
     )
 
 
+def _correction_workspace(no, nv, nroots, dtype, *, unrestricted=False):
+    """Root-dependent moments, denominators and selected spin intermediates."""
+    if not unrestricted:
+        no, nv = 2*no, 2*nv
+    spin = 4*no**2*nv**2 + no*nv**3 + no**3*nv
+    roots = nroots*5*no**2*nv**2
+    return (3*spin + roots)*jnp.dtype(dtype).itemsize
+
+
+def _spin_blocks(ovov, vvvo, vovv, oovo, spins=None):
+    """Expand each spatial block once, or mask existing unrestricted spin columns."""
+    def expand(block, indices):
+        if spins is None:
+            labels = [_spin_orbital_labels(jnp.arange(n)) for n in block.shape]
+            return _chemist_block(block, *[x for pair in labels for x in pair])
+        p, q, r, s = (spins[i] for i in indices)
+        return block * ((p[:, None, None, None] == q[None, :, None, None]) &
+                        (r[None, None, :, None] == s[None, None, None, :]))
+
+    ovov = expand(ovov, (0, 1, 0, 1))
+    vvvo = expand(vvvo, (1, 1, 1, 0))
+    vovv = vvvo.transpose(2, 3, 0, 1) if vovv is None else expand(vovv, (1, 0, 1, 1))
+    oovo = expand(oovo, (0, 0, 1, 0))
+
+    def antisym(direct, exchange):
+        return direct.transpose(0, 2, 1, 3) - exchange.transpose(0, 2, 3, 1)
+
+    return antisym(ovov, ovov), antisym(vvvo, vovv), antisym(oovo, oovo), ovov
+
+
+def _packed_cisd_blocks(molecule, result, co, cv, *, spins=None):
+    factors = getattr(molecule, "df_factors", None)
+    if factors is None or jnp.ndim(factors) != 2 or not jnp.size(factors):
+        return None
+    # Preserve the original priority of explicit MO and AO integrals.
+    if spins is None and getattr(molecule, "mo_eri", None) is not None:
+        return None
+    for name in ("rep_tensor", "eri_pair_matrix"):
+        value = getattr(molecule, name, None)
+        if value is not None and jnp.size(value):
+            return None
+    roots = result.excitation_energies
+    dtype = jnp.result_type(co, cv, factors, roots, molecule.mo_energy,
+                            *(x for x in jax.tree.leaves(result) if hasattr(x, "dtype")))
+    held = array_storage_bytes(molecule.mo_coeff, molecule.mo_energy) + tree_storage_bytes(result)
+    held += _correction_workspace(co.shape[1], cv.shape[1], len(roots), dtype,
+                                 unrestricted=spins is not None)
+    # Pair interchange gives VOVV from VVVO for a fitted Coulomb operator.
+    ovov, vvvo, oovo = transform_eri_blocks(
+        (co, cv), ((0, 1, 0, 1), (1, 1, 1, 0), (0, 0, 1, 0)),
+        df_factors=factors, max_memory=resolve_memory_mb(None, molecule), reserved_bytes=held)
+    return _spin_blocks(ovov, vvvo, None, oovo, spins)
+
+
 def _result_singles_amplitudes(result: TDAResult | TDDFTResult) -> Array:
     if isinstance(result, TDDFTResult):
         return jnp.asarray(result.x_amplitudes + result.y_amplitudes)
@@ -389,6 +444,8 @@ def restricted_cisd_second_order_correction(
     if nocc <= 0 or nvir <= 0:
         raise ValueError("CIS(D) correction requires at least one occupied and one virtual orbital.")
 
+    if _blocks is None:
+        _blocks = _packed_cisd_blocks(molecule, result, mo_coeff[:, :nocc], mo_coeff[:, nocc:])
     if _blocks is None:
         mo_eri = _restricted_mo_eri_tensor(molecule, mo_coeff)
         occ_spatial, occ_spin = _spin_orbital_labels(jnp.arange(nocc, dtype=jnp.int32))
@@ -537,17 +594,15 @@ def unrestricted_cisd_second_order_correction(
     if nocc < 2 or nvir < 2:
         return jnp.zeros_like(omegas)
 
-    ij_ab = _general_antisymmetrized_block(
-        molecule,
-        occ_coeff,
-        occ_spin,
-        occ_coeff,
-        occ_spin,
-        vir_coeff,
-        vir_spin,
-        vir_coeff,
-        vir_spin,
-    )
+    blocks = _packed_cisd_blocks(molecule, result, occ_coeff, vir_coeff, spins=(occ_spin, vir_spin))
+    if blocks is None:
+        occ, vir = (occ_coeff, occ_spin), (vir_coeff, vir_spin)
+        ij_ab = _general_antisymmetrized_block(molecule, *occ, *occ, *vir, *vir)
+        ab_cj = _general_antisymmetrized_block(molecule, *vir, *vir, *vir, *occ)
+        ka_ij = _general_antisymmetrized_block(molecule, *occ, *vir, *occ, *occ)
+        jc_kb = _general_chemist_block(molecule, *occ, *vir, *occ, *vir)
+    else:
+        ij_ab, ab_cj, ka_ij, jc_kb = blocks
     denom_mp2 = (
         vir_eps[None, None, :, None]
         + vir_eps[None, None, None, :]
@@ -555,39 +610,6 @@ def unrestricted_cisd_second_order_correction(
         - occ_eps[None, :, None, None]
     )
     mp2_amplitudes = -ij_ab / denom_mp2
-    ab_cj = _general_antisymmetrized_block(
-        molecule,
-        vir_coeff,
-        vir_spin,
-        vir_coeff,
-        vir_spin,
-        vir_coeff,
-        vir_spin,
-        occ_coeff,
-        occ_spin,
-    )
-    ka_ij = _general_antisymmetrized_block(
-        molecule,
-        occ_coeff,
-        occ_spin,
-        vir_coeff,
-        vir_spin,
-        occ_coeff,
-        occ_spin,
-        occ_coeff,
-        occ_spin,
-    )
-    jc_kb = _general_chemist_block(
-        molecule,
-        occ_coeff,
-        occ_spin,
-        vir_coeff,
-        vir_spin,
-        occ_coeff,
-        occ_spin,
-        vir_coeff,
-        vir_spin,
-    )
     jk_bc = ij_ab
     spin_amplitudes = _unrestricted_result_singles_amplitudes(
         result,

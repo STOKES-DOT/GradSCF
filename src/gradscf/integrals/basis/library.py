@@ -13,7 +13,6 @@ def prepare_basis(atom, basis, *, unit="Angstrom", charge=0, spin=0, cart=True):
     import jax.numpy as jnp
     import numpy as np
     from gradscf.data.molecule import MoleculeSpec, parse_molecule_spec
-    from gradscf.integrals.basis import BasisTopology, BasisParameters
 
     spec = atom if isinstance(atom, MoleculeSpec) else parse_molecule_spec(
         atom, unit=unit, charge=charge, spin=spin)
@@ -27,25 +26,41 @@ def prepare_basis(atom, basis, *, unit="Angstrom", charge=0, spin=0, cart=True):
             or np.any(charges > np.iinfo(np.int32).max)
             or np.any(charges != np.trunc(charges))):
         raise ValueError(charge_error)
-    ls, nprim, nctr, exponents, coefficients, centers = [], [], [], [], [], []
-    for i, symbol in enumerate(spec.symbols):
-        value = basis[symbol] if isinstance(basis, dict) else basis
-        blocks = load_basis_from_snapshot(value, symbol) if isinstance(value, str) else value
+
+    def parse(blocks, *, named=False):
         for block in blocks:
             l, rows = int(block[0]), block[1:]
             if not rows or not isinstance(rows[0], (list, tuple)):
                 raise ValueError("Expected nonrelativistic [l, [exponent, coefficients...], ...] shells.")
-            data = jnp.asarray(rows)
+            # Snapshot rows are host literals. Split them before device placement
+            # to avoid two compiled slices for every distinct shell shape.
+            data = np.asarray(rows) if named else jnp.asarray(rows)
             if data.ndim != 2 or data.shape[1] < 2:
                 raise ValueError("Each primitive requires an exponent and contraction coefficients.")
+            yield l, jnp.asarray(data[:, 0]), jnp.asarray(data[:, 1:])
+
+    # Named shells share immutable leaves only within this binding. Each
+    # occurrence still has a separate slot in the differentiable PyTree.
+    templates = {}
+    ls, nprim, nctr, exponents, coefficients, owners = [], [], [], [], [], []
+    for i, symbol in enumerate(spec.symbols):
+        value = basis[symbol] if isinstance(basis, dict) else basis
+        if isinstance(value, str):
+            if symbol not in templates:
+                templates[symbol] = tuple(parse(load_basis_from_snapshot(value, symbol), named=True))
+            shells = templates[symbol]
+        else:
+            shells = parse(value)
+        for l, alpha, c in shells:
             ls.append(l)
-            nprim.append(data.shape[0])
-            nctr.append(data.shape[1]-1)
-            exponents.append(data[:, 0])
-            coefficients.append(data[:, 1:])
-            centers.append(jnp.asarray(spec.coords_bohr[i]))
+            nprim.append(alpha.shape[0])
+            nctr.append(c.shape[1])
+            exponents.append(alpha)
+            coefficients.append(c)
+            owners.append(i)
     topology = BasisTopology(tuple(ls), tuple(nprim), tuple(nctr),
                               tuple(int(z) for z in charges), bool(cart))
+    xyz = jnp.asarray(spec.coords_bohr)
     parameters = BasisParameters(tuple(exponents), tuple(coefficients),
-                                  jnp.stack(centers), jnp.asarray(spec.coords_bohr))
+                                 xyz[np.asarray(owners, dtype=np.int32)], xyz)
     return topology, parameters

@@ -14,7 +14,10 @@ cudaError_t LaunchSchwarz(cudaStream_t stream, const int32_t* ao, const double* 
 
 // Density pullbacks use the same physical mask as the joint J/K primal.
 // The input contains nb J weights followed by nb K weights.
-enum class JKMode : int32_t { Forward, GeometryPull, DensityPull };
+enum class JKMode : int32_t {
+  Forward, GeometryPull, DensityPull,
+  CoefficientPush, CoefficientPull, ExponentPush, ExponentPull
+};
 
 // No vector requests values. A direction or stack of cotangents selects a
 // JVP or VJP. An additional fixed tangent selects a second derivative.

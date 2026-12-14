@@ -23,6 +23,14 @@ def clear_space_cache():
 
 
 def test_casscf_reuses_topology_across_distinct_geometries(monkeypatch):
+    from gradscf.mc import orbitals
+
+    calls = []
+    solve = orbitals.solve_casscf
+    def count(*args, **kwargs):
+        calls.append(1)
+        return solve(*args, **kwargs)
+    monkeypatch.setattr(orbitals, "solve_casscf", count)
     def solved_hf(distance, coefficients, enuc):
         mf = scf.RHF(gto.M(atom=f"H 0 0 0; H 0 0 {distance}", basis="sto-3g"))
         monkeypatch.setattr(mf, "_check_reference_source", lambda: None)
@@ -37,6 +45,10 @@ def test_casscf_reuses_topology_across_distinct_geometries(monkeypatch):
     rotated = np.array([[.8, -.6], [.6, .8]])
     second = facade.CASSCF(solved_hf(1., rotated, .4), 2, (1, 1), spin2=np.int64(0), solver="dense").run()
 
+    assert len(calls) == 1
+    third = facade.CASSCF(solved_hf(.74, np.eye(2), .5), 2, (1, 1), spin2=0,
+                           solver="dense", conv_tol=jnp.asarray(1.e-9)).run()
+    np.testing.assert_allclose(third.e_tot, first.e_tot, atol=1.e-12, rtol=0.)
     assert first.result.space is second.result.space
     assert first.result is not second.result
     np.testing.assert_allclose(first.e_tot, -1.5, atol=1e-12, rtol=0.)

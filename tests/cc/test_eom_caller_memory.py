@@ -38,3 +38,30 @@ def test_eom_facade_forwards_held_source_and_lambda_arrays(prepared, monkeypatch
     monkeypatch.setattr(module, 'run_eom_from_integrals' if prepared else 'run_eom', checked)
     with pytest.raises(Captured):
         method.kernel()
+
+
+def test_prepared_davidson_reuses_trace_but_not_numerical_state(monkeypatch):
+    """A second geometry must keep live integrals and reuse the Davidson graph."""
+    from gradscf import scf, gto
+    from gradscf.cc.eom import api, operators
+
+    api._prepared_davidson.clear_cache()
+    calls = []
+    original = operators._run_operator
+
+    def count(*args, **kw):
+        calls.append(1)
+        return original(*args, **kw)
+
+    monkeypatch.setattr(operators, "_run_operator", count)
+    energies = []
+    for distance in (1.50, 1.61):
+        mol = gto.M(atom=f"Li 0 0 0; H 0 0 {distance}", basis="sto-3g")
+        hf = scf.RHF(mol).density_fit("weigend").run()
+        cc_ref = cc.CCSD(hf, frozen=1).run()
+        assert cc_ref.converged
+        sol = cc.EOMEE(cc_ref, solver="davidson", max_space=21, conv_tol=1.e-8).run()
+        assert sol.converged.all()
+        energies.append(float(sol.e[0]))
+    assert abs(energies[1] - energies[0]) > 1.e-6
+    assert len(calls) == 1

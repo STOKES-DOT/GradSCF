@@ -154,6 +154,7 @@ def _native_double(monkeypatch):
         k = jnp.einsum('prqs,...rs->...pq', kernel, density)
         return j if with_j else jnp.zeros_like(density), k if with_k else jnp.zeros_like(density)
     class Native:
+        _prepared = parameters = None
         def get_jk(self, density, **kwargs): return selected(self, density, **kwargs)
     monkeypatch.setattr(jk, 'NativeDirectBasis', Native)
     monkeypatch.setattr(jk, '_selected_jk', selected)

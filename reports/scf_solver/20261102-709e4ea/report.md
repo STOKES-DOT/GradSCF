@@ -1,167 +1,167 @@
-# 共享 SCF/DIIS 求解器：实现与验证报告
+# Shared SCF/DIIS solver implementation and validation report
 
-更新：2026-11-04。工作分支：`perf/bse-tddft-grid3-20261101`；起点：`709e4ea`。实现位于隔离 worktree；未合并、未推送，原 release worktree 及用户改动保留。
+Updated 2026-11-04. Work branch `perf/bse-tddft-grid3-20261101` started at `709e4ea`. The implementation remained in an isolated worktree with no merge or push. The original release worktree and user edits were preserved.
 
-**共享求解器、所列 CPU/AD 回归和严格菲案例已完成；60 体系正式矩阵正在运行。** 中性菲有同节点单次前后计时；阳离子旧路径未收敛，不能给出其有效速度比。尚无整体内存下降或 GPU 数值验收结论。原子初猜性能消融未执行，不是运行中。
+**The shared solver, listed CPU/AD regressions and strict phenanthrene cases were complete. The formal 60-system matrix was still running.** Neutral phenanthrene had a single before/after timing on the same node. The legacy cation calculation failed to converge, precluding a valid speed ratio. Overall memory savings and GPU numerical correctness remained unverified. The atomic initial guess performance ablation had yet to start.
 
-## 1. 方法与实现
+## 1. Methods and implementation
 
-### 1.1 版本、环境与证据边界
+### 1.1 Versions, environment and scope of evidence
 
-生产候选冻结归档为 `/tmp/gradscf-scf-candidate-precision-20261102.tar.gz`，SHA256：
+The frozen production candidate archive `/tmp/gradscf-scf-candidate-precision-20261102.tar.gz` had the following SHA256 digest.
 
 ```text
 91fdbb6eefaac9048fda3132f504a4d85da9ab3e9d555b4f9f00c0a14b986516
 ```
 
-原远程目录为 `jy_gpu_2:~/private/homefile/gradscf-scf-solver-20261102/candidate-precision/`。2026-11-04 正式矩阵发现既有 GHF/GKS 校验问题后，创建 `candidate-roundoff-20261104/`；逐文件核验其 `src/**/*.py` 仅 `scf/gks.py` 与原冻结目录不同。两份源码保留。新目录只更改 eager Hermiticity 校验，详见2.5。独立 harness 位于 `harness/frozen-20261104/`，科学 worker 仍为原冻结 `runner-140f5dd1e3d1.py`；哈希在 `source-roundoff-20261104.json`。
+The original remote directory was `jy_gpu_2:~/private/homefile/gradscf-scf-solver-20261102/candidate-precision/`. The formal matrix exposed a pre-existing GHF/GKS validation issue on 2026-11-04, prompting creation of `candidate-roundoff-20261104/`. A file-by-file comparison of `src/**/*.py` against the frozen directory found only one change, in `scf/gks.py`. Both source trees were retained. The new directory changed only the eager Hermiticity check, as described in Section 2.5. The independent harness in `harness/frozen-20261104/` still used the original frozen worker `runner-140f5dd1e3d1.py`. See `source-roundoff-20261104.json` for hashes.
 
-Linux 原生库 SHA256 为 `ce51d885d4b65e753b5f56863470f1f1bb9c41d4b0762e47df5128e0d0b8feb8`。本次未修改 native C 源码。已记录的环境为 Python 3.11、JAX 0.10.0、NumPy 2.4.4、PySCF 2.13.0。所有量化测试在 Slurm 中执行，CPU affinity 明确限制；严格前后对照使用同一节点 n006 的 64 个逻辑 CPU。节点 CPU 型号未在本地交接记录中给出，不作推断。
+The Linux native library had SHA256 `ce51d885d4b65e753b5f56863470f1f1bb9c41d4b0762e47df5128e0d0b8feb8`. Native C sources remained unchanged. The recorded environment used Python 3.11, JAX 0.10.0, NumPy 2.4.4 and PySCF 2.13.0. All quantitative tests ran under Slurm with explicit CPU affinity. The strict before/after comparisons used 64 logical CPUs on the same node, n006. The local handoff record did not identify the CPU model.
 
-资源上限为同时至多一个 allocation、1 GPU、64 个逻辑 CPU、256 GiB。所列通过证据来自 CPU；分配到 GPU 资源不代表完成 GPU 计算。
+Resource limits allowed at most one concurrent allocation with 1 GPU, 64 logical CPUs and 256 GiB. The passing results reported here came from CPU runs. GPU allocation alone does not establish successful GPU execution.
 
-### 1.2 数值层与物理层分工
+### 1.2 Responsibilities of the numerical and physical layers
 
-| 文件/模块 | 最终职责 |
+| File or module | Responsibility |
 | --- | --- |
-| `src/gradscf/solvers/scf/types.py` | `SCFState`、`SCFConfig`、`SCFResult` 及指标/历史契约 |
-| `src/gradscf/solvers/scf/iterate.py` | 单一有界 `lax.scan`，统一 DIIS 状态、damping、收敛冻结、最佳迭代与可选历史 |
-| `src/gradscf/solvers/scf/metrics.py` | 占据加权 MO 残差及共同收敛策略 |
-| `src/gradscf/solvers/scf/orthogonalization.py` | 有截止保护的实空间轨道正交化因子 |
-| `src/gradscf/solvers/nonlinear/diis.py` | 既有规范 DIIS 环形历史与归一化 Gram 求解，继续复用 |
-| `src/gradscf/scf/iteration.py` | restricted/unrestricted 密度、占据、level shift、历史选择与 J/K 缓存的薄适配 |
-| `src/gradscf/scf/{rks,uks,gks}.py` | 保留各自 Fock/XC/积分物理构造，调用共同迭代器；RHF/UHF/GHF 经对应家族复用 |
-| `src/gradscf/scf/differentiable.py` | 既有固定密度、显式扫描和隐式微分工作流调用共同适配器 |
-| `src/gradscf/scf/init_guess.py` | 可选、受限的原生原子 UHF 密度叠加初猜 |
-| `tools/scf_coefficient_gradients.py` | 已迁移至共同 restricted 适配器，保留逐步轨迹契约 |
+| `src/gradscf/solvers/scf/types.py` | Defines `SCFState`, `SCFConfig`, `SCFResult` and the metrics and history contracts. |
+| `src/gradscf/solvers/scf/iterate.py` | Uses one bounded `lax.scan` for DIIS state, damping, freezing converged states, best-iterate selection and optional history. |
+| `src/gradscf/solvers/scf/metrics.py` | Defines the occupation-weighted MO residual and shared convergence policy. |
+| `src/gradscf/solvers/scf/orthogonalization.py` | Constructs a cutoff-protected orthogonalization factor for real spatial orbitals. |
+| `src/gradscf/solvers/nonlinear/diis.py` | Reuses the existing canonical DIIS ring buffer and normalized Gram solve. |
+| `src/gradscf/scf/iteration.py` | Adapts restricted and unrestricted densities, occupations, level shifts, history selection and J/K caching. |
+| `src/gradscf/scf/{rks,uks,gks}.py` | Preserves each method's Fock, XC and integral construction and calls the shared iterator. RHF/UHF/GHF reuse the corresponding family implementations. |
+| `src/gradscf/scf/differentiable.py` | Routes the existing fixed-density, explicit-scan and implicit differentiation workflows through the shared adapter. |
+| `src/gradscf/scf/init_guess.py` | Provides an optional initial guess from superposed native atomic UHF densities within a limited domain. |
+| `tools/scf_coefficient_gradients.py` | Uses the shared restricted adapter and preserves the per-step trajectory contract. |
 
-数值层不导入电子结构模块。Fock/能量回调继续拥有积分、XC、交换及其辅助数据；ROHF/ROKS 保留原有共同轨道物理算法，仅迁移邻接工具的导入。
+The numerical layer imports no electronic structure modules. Fock and energy callbacks retain control of integrals, XC, exchange and their auxiliary data. ROHF/ROKS retain their common-orbital algorithms. Only imports in adjacent utilities changed for these methods.
 
-### 1.3 残差、收敛和精度处理
+### 1.3 Residuals, convergence and precision
 
-给定 MO 系数 \(C\)、原始 Fock \(F\) 与占据 \(n_i\)，共同残差为
+For MO coefficients \(C\), the unmodified Fock matrix \(F\) and occupations \(n_i\), the shared residual is
 
 \[
  F^{\rm MO}=C^\dagger FC,\qquad
  g=\frac{1}{\sqrt2}\left\|F^{\rm MO}_{ij}(n_j-n_i)\right\|_F.
 \]
 
-leading spin 维度共同进入范数。整数 restricted 占据下为 \(2\|F_{vo}\|\)；unrestricted 为两个自旋占据-虚轨道块的联合范数；广义单占据为 spinor 规范。非相等分数占据之间的旋转响应被保留，复数使用共轭转置。DIIS 仍由 AO 度量交换子构造误差，复杂误差以实部、虚部拼接形成实度量；收敛认证始终评估候选密度处的原始 Fock。
+The norm includes all leading spin dimensions. It reduces to \(2\|F_{vo}\|\) for integer restricted occupations and to the combined norm of the occupied–virtual blocks of both spins for unrestricted occupations. Generalized single occupations follow the spinor convention. The residual retains rotations between orbitals with unequal fractional occupations and uses the conjugate transpose for complex arrays. DIIS still constructs errors from the AO metric commutator. Concatenating the real and imaginary parts of complex errors yields a real metric. The convergence check always uses the unmodified Fock matrix at the candidate density.
 
-默认同时要求绝对能量差、AO 密度 RMS 和轨道梯度低于指定阈值，并要求 D、C、MO 能量、总能量、Fock 和指标有限。至少有一个先前周期后才允许收敛。`conv_tol=0` 保留固定周期执行；严格残差模式中的零密度阈值也保留训练的固定周期契约。能量单指标模式保留显式选择，并不跳过有限性检查。
+By default, the absolute energy change, AO density RMS and orbital gradient must all fall below their respective thresholds. D, C, MO energies, total energy, Fock matrix and metrics must all be finite. Convergence requires at least one previous cycle. `conv_tol=0` preserves fixed-cycle execution. A zero density threshold in strict residual mode also preserves fixed-cycle training. The optional energy-only mode retains all finiteness checks.
 
-直接 J/K 的增量累积若初步通过收敛门槛，会用同一密度重新构建 fresh J/K/Fock 后再认证；fresh 检查失败则继续原扫描。原有 R/U/G 家族的 DIIS 启动周期、damping 与 level shift 顺序保留。非有限历史的选择规则已统一：返回态与周期/RMS 元数据对应，全无效历史暴露失败态。
+When incremental direct J/K passes the preliminary convergence check, the solver rebuilds J/K and the Fock matrix from the same density and checks convergence again. A failed check resumes the scan. The R/U/G families retain their original DIIS start cycles and the order of damping and level shifts. A shared rule handles nonfinite history entries, ensuring the returned state matches its cycle and RMS metadata and surfacing failure when the entire history is invalid.
 
-实空间内建 R/U 前向使用新的轨道因子：当 \(S-\epsilon I\) 正定时，\(S=LL^T\)、\(X=L^{-T}\)，从而 \(X^TSX=I\)。不满足截止条件时沿用原有截断对称逆平方根；默认 \(\epsilon=10^{-10}\)。全局 `inverse_sqrt` 与既有 DifferentiableSCF 对称轨道框架保留。此变换在非截断正定区域与广义本征问题等价；截止边界附近仍有分段算法选择，不能由已通过的小型导数测试推断任意跨边界平滑性。
+Built-in real spatial R/U forward calculations use a new orbital factor. When \(S-\epsilon I\) is positive definite, \(S=LL^T\) and \(X=L^{-T}\), so \(X^TSX=I\). Otherwise, the original truncated symmetric inverse square root applies. The default is \(\epsilon=10^{-10}\). The global `inverse_sqrt` and the symmetric orbital frame in DifferentiableSCF remain unchanged. Away from truncation, the positive-definite transformation is equivalent to the generalized eigenproblem. The algorithm switches branches near the cutoff. Small derivative tests cannot establish smoothness across arbitrary crossings.
 
-能量差保留精确能量回调的相减语义；共同 API 提供可选 `energy_change` 回调，但生产中没有把不透明或神经 XC 能量静默替换为二次近似。
+Energy changes still use differences between exact energy callback results. The shared API supports an optional `energy_change` callback. Production code retains the original opaque and neural XC energies without introducing a quadratic approximation.
 
-### 1.4 AD、内存及可选初猜
+### 1.4 AD, memory and the optional initial guess
 
-物理数组、模型参数和辅助 PyTree 保持 JAX 动态依赖。共同扫描没有新增 `stop_gradient`；固定密度、显式反向扫描、既有隐式反向路径均保留。验收涵盖所列 JVP/VJP/HVP、混合几何/force-loss 导数及 NNAO 参数/度量响应，不能扩展解释为所有方法、积分后端、几何和模型的完整微分支持。
+Physical arrays, model parameters and auxiliary PyTrees remain dynamic JAX dependencies. The shared scan introduces no new `stop_gradient`. Fixed-density calculations, explicit reverse scans and the existing implicit reverse path remain available. Validation covers the listed JVP/VJP/HVP, mixed geometry and force-loss derivatives, and NNAO parameter and metric responses. Other combinations of methods, integral backends, geometries and models require separate verification.
 
-常规前向仅保留标量历史；需要训练迭代选择或轨迹分析时才显式保留 D/C/ε 历史。DIIS 历史、当前/最佳态及 J/K 辅助数据仍占内存；显式反向模式也可能保留扫描中间量。因此本报告没有“AD 内存与迭代次数无关”的结论。严格大体系的整体 RSS 主要由准备阶段决定，尚无整体内存降低证据。
+Routine forward calculations retain only scalar histories. Training iterate selection and trajectory analysis can explicitly request D/C/ε histories. DIIS history, current and best states and auxiliary J/K data still require memory. Explicit reverse mode may also retain scan intermediates. These results cannot establish that AD memory is independent of iteration count. Preparation dominated total RSS in the strict large-system tests, with no evidence of an overall memory reduction.
 
-`init_guess='atom'` 使用原生孤立原子 UHF 密度块叠加，并按分子电荷/自旋缩放；它是非球平均 UHF 叠加，不能称为 PySCF 球平均 SAD。LRU 上限 128，缓存项是不可变 NumPy 常量，key 包含原始基组壳层和 native SHA256；冷缓存在外层几何 JIT 内具体求值，避免缓存 tracer。预算检查计入分子 resident storage。支持范围是 H–Ar 和 STO-3G、3-21G、6-31G*、cc-pVDZ、def2-SVP、def2-TZVP 六类已验证的命名全电子基组；ECP、ghost/修改核电荷、原始或可训练基组等明确拒绝。默认 hcore 初猜及已有模型基组路径保留；性能收益属于独立待完成消融。
+`init_guess='atom'` superposes native isolated-atom UHF density blocks and scales them to the molecular charge and spin. This UHF superposition lacks the spherical averaging of PySCF SAD. The LRU cache holds up to 128 immutable NumPy constants keyed by the original basis shells and native SHA256. On a cold cache, concrete evaluation within the outer geometry JIT prevents caching tracers. The budget check includes resident molecular storage. Support covers H–Ar and six validated named all-electron basis families, STO-3G, 3-21G, 6-31G*, cc-pVDZ, def2-SVP and def2-TZVP. The implementation explicitly rejects ECPs, ghost or modified nuclear charges, raw or trainable bases and other unsupported inputs. The default hcore guess and existing model basis paths remain available. A separate ablation is still needed to measure the performance impact.
 
-### 1.5 正式比较协议与执行控制
+### 1.5 Formal comparison protocol and execution controls
 
-冻结的 [plan-v2](plan-v2/run_plan.json) 包含 60 个物理体系，每种主基组 12 个：STO-3G、6-31G*、def2-SVP、cc-pVDZ、def2-TZVP；不是 60×5 的完整笛卡尔积。原子数 5–150，覆盖 H–Ar 中 15 种非惰性元素。SVWN、PBE、PBE0、CAM-B3LYP 四类各分配 15 个主体系，均使用 Cartesian AO、CPU float64、DFT grid level 3。
+The frozen [plan-v2](plan-v2/run_plan.json) includes 60 physical systems, with 12 assigned to each primary basis set across STO-3G, 6-31G*, def2-SVP, cc-pVDZ and def2-TZVP. It does not cover the full 60×5 Cartesian product. Systems range from 5 to 150 atoms and span 15 non-noble-gas elements from H–Ar. SVWN, PBE, PBE0 and CAM-B3LYP each have 15 primary systems. All use Cartesian AOs, CPU float64 and DFT grid level 3.
 
-五个理想配位阳离子-水输入提供 Li/Be/Na/Mg/Al 覆盖；最大体系为 RAP 144 原子加两个远离水分子的 150 原子容量输入。它们是明确构造的 benchmark，不能称为实验或优化几何。其他输入的 PubChem/RCSB CCD 来源和文件哈希见 [fixture manifest](../../../benchmarks/probes/scf_solver/fixture_manifest.json) 与 [catalog](../../../benchmarks/probes/scf_solver/FIXTURE_CATALOG.md)。
+Five idealized hydrated cations cover Li/Be/Na/Mg/Al. The largest capacity test contains 150 atoms, combining the 144-atom RAP structure with two distant water molecules. These inputs use constructed benchmark geometries without experimental or optimization provenance. See the [fixture manifest](../../../benchmarks/probes/scf_solver/fixture_manifest.json) and [catalog](../../../benchmarks/probes/scf_solver/FIXTURE_CATALOG.md) for PubChem/RCSB CCD sources and file hashes of the other inputs.
 
-注册规模为 858 个唯一 worker（每引擎 429），其中 720 个具有 primary scope；684 个配置要求单次运行，174 个要求 cold+3 次新对象重复，`repeats` 求和为 1380 次计划调用额度。去重后代表性跨基组/XC 控制与主案例可共享配置。NA、unsupported 或资源前置检查终止的 worker 不会实际执行全部调用额度。按配置可预先辨认 20 个 RHF/RKS 开壳层 NA worker 和 17 个 GradSCF GKS-RSH unsupported worker；这些是预期分类入口，不是已执行结果。
+The plan registers 858 unique workers (429 per engine), including 720 in the primary scope. Of these configurations, 684 request a single run and 174 request a cold run plus 3 repeats with new objects. Summing `repeats` gives a planned allowance of 1380 calls. Deduplication allows representative cross-basis and cross-XC controls to share configurations with primary cases. Workers classified as NA or unsupported or stopped by resource prechecks may use less than their allowance. Configuration inspection identifies 20 open-shell RHF/RKS workers expected to be NA and 17 GradSCF GKS-RSH workers expected to be unsupported. These are expected classifications only.
 
-普通矩阵的三个门槛为 \(|\Delta E|<10^{-10}\) Ha、密度 RMS \(<10^{-8}\)、\(g<10^{-7}\)；PySCF 使用同一三项回调，包括其最终额外周期。能量配对门槛为 \(10^{-7}\) Ha。小 R/U（≤128 AO）采用 conventional packed；较大 R/U 采用明确 weigend 辅助 RI；RSH R/U 的注册策略为 direct；GHF/GKS 保持支持的 packed 路径及资源上限。RI 比较核对物理近似、AO 维数与 Naux，不能将 RI 和无辅助近似混为一组。
+The standard matrix requires \(|\Delta E|<10^{-10}\) Ha, density RMS \(<10^{-8}\) and \(g<10^{-7}\). The PySCF callback checks the same three conditions, including its final extra cycle. The paired energy threshold is \(10^{-7}\) Ha. Small R/U cases (≤128 AOs) use conventional packed integrals, larger R/U cases use RI with an explicit weigend auxiliary basis, and RSH R/U cases are registered for direct evaluation. GHF/GKS retain the supported packed path and resource limits. RI comparisons check the physical approximation, AO dimension and Naux separately from calculations without auxiliary fitting.
 
-PySCF 可能同时保留普通 s8 ERI 并直接构建长程交换；runner 记录 `packed_plus_range_direct` 等实际策略及 retained ERI 字节数。两侧物理任务一致、维数/Naux 符合要求且能量通过，但实际策略不同时，汇总标为 `matched_task_different_strategy`。这种比值只比较端到端 facade 工作流，不是 SCF 核或同算法性能隔离结果。
+PySCF may retain ordinary s8 ERIs and build long-range exchange directly. The runner records the actual strategy, such as `packed_plus_range_direct`, and the bytes of retained ERIs. Pairs with matched physical tasks, compatible dimensions/Naux and passing energies but different implementation strategies receive the label `matched_task_different_strategy`. These ratios compare end-to-end facade workflows. They cannot isolate SCF kernels or compare identical algorithms.
 
-`scf_facade_seconds` 包含新建分子/方法对象、积分与网格准备、SCF/JIT 和同步；imports、预先确定基组维数、最终诊断及状态文件 I/O 在区间之外。guard 的 whole-worker wall/RSS 覆盖这些额外工作。warm 样本是在相同进程、相同几何中新建对象，允许程序复用，不能称为独立冷启动。只有双方均要求一次运行时才给出 whole-process 比值；四次重复 worker 的总进程时间不当作一次 SCF 成本。
+`scf_facade_seconds` includes construction of new molecular and method objects, integral and grid preparation, SCF/JIT and synchronization. Imports, preliminary basis sizing, final diagnostics and state file I/O fall outside this interval. The whole-worker wall time and RSS guard cover those additional tasks. Warm samples use new objects at the same geometry in the same process, allowing program reuse. Only pairs in which both workers request a single run qualify for whole-process ratios. The total process time of a four-run worker spans multiple SCF calculations.
 
-每 worker 的 `max_memory=180000` decimal MB，RSS guard 为 200 GiB；小案例 CPU8、大案例 CPU64，单 facade 上限分别 1800 s/6000 s，whole-worker 上限为 `repeats × 单次上限 + 120 s`。超时作用域明确记录。controller 串行使用已有 allocation，不额外提交资源；不足剩余时间的案例进入 deferred。恢复时从不可变 guard/worker 记录重建 `.run.json`；无 process 记录的旧日志保留为 uncertain，人工核实后才能重试。接纳必须同时满足 guard 成功、终态 ok、完整重复数、每次科学通过，后续失败不能被之前的成功重复掩盖。
+Each worker uses `max_memory=180000` decimal MB and a 200 GiB RSS guard. Small and large cases use CPU8 and CPU64, respectively, with per-facade limits of 1800 s and 6000 s. The whole-worker limit is `repeats × per-run limit + 120 s`. The records identify which timeout applied. The controller runs configurations sequentially in the existing allocation and defers cases with insufficient time remaining. It requests no extra resources. On resumption, immutable guard and worker records reconstruct `.run.json`. Legacy logs without process records remain uncertain pending manual verification before any retry. Acceptance requires a successful guard, terminal status ok, all requested repeats and a scientific pass on every repeat. Earlier successes cannot mask later failures.
 
-## 2. 已获得结果
+## 2. Results obtained
 
-### 2.1 冻结生产候选的必要 CPU 回归
+### 2.1 Required CPU regressions for the frozen production candidate
 
-| 最终测试组 | 报告通过数 | 耗时 / s | 覆盖范围 |
+| Final test group | Reported passes | Time / s | Coverage |
 | --- | ---: | ---: | --- |
-| core / complex / AD / representation / adjacent RO | 99 | 84.36 | 共同数值层、六方法、精度和相邻算法边界 |
-| optional atomic guess | 20 | 25.74 | 公开入口、缓存/预算、命名基组边界、冷几何 JIT/FD |
-| neural / force | 11 | 143.76 | 神经/自定义 XC、受支持 force 与混合导数 |
-| NNAO | 8 | 64.26 | 参数、RI 度量、HVP 等受支持 fixtures |
-| small MACE | 1 | 20.25 | 双几何更新和 checkpoint fixture |
+| core / complex / AD / representation / adjacent RO | 99 | 84.36 | Shared numerical layer, six methods, precision and boundaries with related algorithms |
+| optional atomic guess | 20 | 25.74 | Public entry points, caching and budgets, named basis restrictions and cold geometry JIT/FD |
+| neural / force | 11 | 143.76 | Neural and custom XC, supported forces and mixed derivatives |
+| NNAO | 8 | 64.26 | Supported parameter, RI metric and HVP fixtures |
+| small MACE | 1 | 20.25 | Two-geometry update and checkpoint fixture |
 
-另有12项 neural guards/streamed mixed-AD 回归通过47.78s；原 harness 元数据7项通过0.10s。以上不与早期83项 baseline、120项初版 candidate 或其他探索性组累加，也不宣称完整套件通过。2026-11-04 小补丁的 GHF/GKS23项通过16.53s（含既有测试，不能作全新23项累加）；更正记录/汇总元数据8项通过0.11s。
+Another 12 neural guard and streamed mixed-AD regressions passed in 47.78 s. The original harness metadata group passed 7 tests in 0.10 s. These counts exclude the earlier 83 baseline tests, 120 first-candidate tests and exploratory groups. They cover only subsets of the suite. For the 2026-11-04 patch, 23 GHF/GKS tests passed in 16.53 s, including previously counted tests. Counting all 23 as new passes would duplicate earlier results. The corrected record and summary metadata group passed 8 tests in 0.11 s.
 
-较早的组合 neural 进程发生编译阶段 ABRT；对应必要案例后来在新进程分组通过。这证明所列分组可通过，不证明全局编译问题已修复。额外 legacy DifferentiableSCF 探索先有 42 项通过，随后一个把合法 `explicit` 当作非法值的旧测试失败；该测试在 baseline 同样失败，改为检查 `unknown` 后通过，未回退生产 API。
+An earlier combined neural process aborted with ABRT during compilation. The required cases later passed in separate groups in fresh processes. That result confirms the listed groups can run successfully, leaving the broader compilation issue unresolved. An exploratory legacy DifferentiableSCF run passed 42 tests before an old test incorrectly rejected the valid `explicit` setting. The same test failed on the baseline. Checking `unknown` instead resolved the failure while preserving the production API.
 
-GPU-only array 组在 CUDA/NUMA 初始化时停止，记录含 `hwloc_set_cpubind Invalid argument`，尚未进入可接受的 GPU 数值验证；没有 GPU PASS 或 GPU 性能结论。
+The GPU-only array group stopped during CUDA/NUMA initialization with `hwloc_set_cpubind Invalid argument` in the log. It never reached a valid GPU numerical check. No GPU pass or performance conclusion is available.
 
-### 2.2 同节点严格阳离子前后对照
+### 2.2 Strict same-node before/after comparison for the cation
 
-体系：固定归档几何的 phenanthrene radical cation，24 原子，Cartesian def2-TZVP，564 AO，UKS/PBE/grid3，weigend RI，CPU64，同一 n006 节点，hcore 初猜，最多 200 周期。保持原始更严格门槛：能量差 \(10^{-12}\) Ha、密度 RMS \(10^{-11}\)、轨道梯度 \(10^{-10}\)。
+The archived phenanthrene radical cation geometry had 24 atoms and 564 Cartesian def2-TZVP AOs. Both runs used UKS/PBE/grid3, weigend RI, CPU64 on n006, an hcore guess and at most 200 cycles. The original stricter thresholds were retained, with an energy change of \(10^{-12}\) Ha, density RMS of \(10^{-11}\) and orbital gradient of \(10^{-10}\).
 
-| 实现 | 周期数 | facade 时间 / s | 最终物理 MO 证书 | 原实现收敛标志 | 比较接纳 |
+| Implementation | Cycles | Facade time / s | Final physical MO residual | Solver convergence flag | Accepted for comparison |
 | --- | ---: | ---: | ---: | --- | --- |
-| clean legacy baseline | 200 | 1299.5693 | 约 \(3.45\times10^{-11}\) | false：旧 AO 残差门槛拒绝 | 否 |
-| frozen precision candidate | 69 | 468.2799 | \(2.130111161582478\times10^{-11}\) | true | 通过本案例收敛门槛 |
+| clean legacy baseline | 200 | 1299.5693 | about \(3.45\times10^{-11}\) | false (legacy AO residual threshold failed) | No |
+| frozen precision candidate | 69 | 468.2799 | \(2.130111161582478\times10^{-11}\) | true | Passed the convergence criteria for this case |
 
-候选总能量为 −538.755078177922 Ha。baseline 在其自身门槛下未通过，即使事后物理 MO 证书已小，也不能把这两个时间组成有效速度比；本报告不计算或报告该比值。legacy API 兼容仅存在于显式 `solver_api='legacy'` 的 benchmark 证书路径，没有生产积分后端 fallback。
+The candidate total energy was −538.755078177922 Ha. The baseline failed its own convergence criteria despite a small physical MO residual evaluated post hoc. This precludes a valid speed ratio, so none was calculated or reported. The benchmark residual checks provide legacy API compatibility only when `solver_api='legacy'` is explicit. Production integrals have no fallback backend.
 
-两侧整体 RSS 均约 9.7 GB，候选记录约 9.696 GB，主要由准备阶段决定。此案例支持消除旧残差认证/精度瓶颈并减少到达正式收敛的周期；不能据此宣称整体内存下降，也不能推广到其他体系、泛函、基组或后端。
+Both runs used about 9.7 GB of total RSS, with about 9.696 GB recorded for the candidate. Preparation dominated memory use. This case supports resolving the legacy residual and precision bottleneck and reaching certified convergence in fewer cycles. It provides no evidence for lower overall memory use or for generalization to other systems, functionals, basis sets or backends.
 
-中性 phenanthrene 的同节点、同原门槛对照已回收：
+Neutral phenanthrene was also measured on the same node with the same original thresholds.
 
-| 实现 | 周期数 | facade 时间 / s | 最终 MO 梯度 | 科学通过 |
+| Implementation | Cycles | Facade time / s | Final MO gradient | Scientific checks passed |
 | --- | ---: | ---: | ---: | --- |
-| clean legacy baseline | 82 | 493.779866 | 3.627251784058428e-11 | 是 |
-| frozen precision candidate | 51 | 256.654833 | 7.313091486604222e-11 | 是 |
+| clean legacy baseline | 82 | 493.779866 | 3.627251784058428e-11 | Yes |
+| frozen precision candidate | 51 | 256.654833 | 7.313091486604222e-11 | Yes |
 
-能量差3.61e-11Ha。这是两个独立新进程的单次观察，没有三次 warm 样本，不作正式统计速度比。原 atom 消融脚本随旧分配停止，两个消融尚未执行。
+The energy difference was 3.61e-11 Ha. Each of two independent fresh processes contributed a single observation. Without three warm samples, the report gives no formal statistical speed ratio. The original atom ablation script stopped with the previous allocation. Neither ablation had run.
 
-### 2.3 六个 harness smoke
+### 2.3 Six harness smoke tests
 
-Methane/STO-3G/PBE/grid3、CPU8、hcore 的 RKS/UKS/GKS × GradSCF/PySCF 六个 worker 均科学通过，成对能量差约 \(10^{-13}\) Ha。该 smoke 验证三种 KS 布局、双引擎调度和记录路径；它不替代多基组、多泛函、大体系或四次重复控制验收。
+All six RKS/UKS/GKS × GradSCF/PySCF workers passed the scientific checks for methane/STO-3G/PBE/grid3 with CPU8 and an hcore guess. Paired energy differences were about \(10^{-13}\) Ha. This smoke test verified three KS layouts, scheduling across both engines and the recording path. Multiple bases and functionals, large systems and the four-run controls still require separate validation.
 
-### 2.4 正式矩阵状态
+### 2.4 Formal matrix status
 
-**60 系统 / 858 worker 的正式 plan-v2 正在 allocation115757 上运行；1380次注册调用额度不是完成数。** 2026-11-04T14:52:37+08快照为206个唯一配置已尝试，188个科学通过、8个 unsupported、10个 PySCF 配置未通过最终共同门槛；覆盖18个体系的至少一个配置，并非18个体系全部完成。有效能量配对85组，最大能量差3.4618e-11Ha。当前主矩阵尝试范围为5–8原子，不能代替计划中的大体系验收；24原子菲的严格对照见2.2。实时可重建汇总在远端 `results/summary-20261104/`，静态快照以保存时间为准。本报告尚无全矩阵收敛率、分层速度或容量曲线。`ngrid` 不可得时为 null，不是没有网格。
+**The 60-system, 858-worker formal plan-v2 was running under allocation 115757. The allowance of 1380 registered calls describes the plan only.** At 2026-11-04T14:52:37+08, 206 unique configurations had been attempted. Of these, 188 passed scientific checks, 8 were unsupported and 10 PySCF configurations failed the final shared criteria. At least one configuration had run for each of 18 systems, without establishing complete coverage of all 18 systems. Among 85 valid energy pairs, the maximum energy difference was 3.4618e-11 Ha. The main matrix had reached systems with 5–8 atoms. Large-system validation remained outstanding. See Section 2.2 for the strict 24-atom phenanthrene comparison. Live summaries could be rebuilt in the remote `results/summary-20261104/` directory. Static snapshots reflect their capture times. No full-matrix convergence rate, stratified timings or capacity curves were available. A null `ngrid` means the grid count was unavailable.
 
-原分配114687日志显示于2026-11-02T14:04:11取消；114720也已不在队列，旧正式矩阵未启动。恢复分配115757从2026-11-04开始，NV5090×1、64逻辑CPU、256GiB、48h，科学计算只在Slurm step内进行。配置串行测试；已有完成输出不覆盖，未完成配置继续。
+The original log recorded cancellation of allocation 114687 at 2026-11-02T14:04:11. Allocation 114720 had also left the queue. The earlier formal matrix never started. The recovery allocation 115757 began on 2026-11-04 with NV5090×1, 64 logical CPUs, 256 GiB and 48 h. Scientific computations ran exclusively in Slurm steps. The controller tested configurations sequentially, preserving complete outputs and resuming unfinished configurations.
 
-### 2.5 正式矩阵暴露的问题及局部修复
+### 2.5 Issues exposed by the formal matrix and targeted fixes
 
-氯甲烷/def2-TZVP（96AO）的原生 hcore 全部有限，最大元素146.905123Ha，最大反 Hermitian 差1.100786e-13Ha。既有 GHF/GKS 输入 gate 使用固定 `100*eps=2.220446e-14`，在进入共同 solver 前拒绝该积分。该 gate 与709e4ea相同，属前既存问题。
+For chloromethane/def2-TZVP (96 AOs), the native hcore matrix was entirely finite, with a maximum element of 146.905123 Ha and maximum Hermiticity deviation of 1.100786e-13 Ha. The existing GHF/GKS input check used a fixed `100*eps=2.220446e-14` and rejected this integral before the shared solver ran. The same check existed at 709e4ea.
 
-修复为 `100*eps*max(1,max(abs(A)))`，不修改输入数组、不对称化、不改变物理积分或 AD 边界。两个接受舍入的测试先 RED，其余5项拒绝无效输入测试通过；修复后连同既有复杂 spinor/GHF/GKS 回归共23项通过。五个受影响的初始配置均单独复测并收敛：氯甲烷GHF、氟甲烷GHF/PBE0-GKS、甲酸GHF/SVWN-GKS。原日志保留在 `final-matrix/`，更正尝试在 `roundoff-retries-20261104/`；`--overlay` 汇总显式标明被替代记录和源码。
+The new threshold is `100*eps*max(1,max(abs(A)))`. It leaves the input array untouched, performs no symmetrization and preserves the physical integrals and AD boundary. Before the fix, both tests for accepting roundoff failed and the other 5 tests for rejecting invalid inputs passed. Afterward, 23 tests passed, including existing complex spinor/GHF/GKS regressions. All five affected initial configurations converged on separate reruns, covering chloromethane GHF, fluoromethane GHF/PBE0-GKS and formic acid GHF/SVWN-GKS. The original logs remain in `final-matrix/` and corrected attempts in `roundoff-retries-20261104/`. The `--overlay` summary explicitly identifies the superseded records and source versions.
 
-10个 PySCF 未接纳配置运行了约14–17步，其最终额外周期的梯度略高于登记的1e-7门槛（约1.04e-7至2.26e-7）。这是本benchmark的严格最终状态验收失败，不能表述为PySCF在200步内无法收敛或一般性的程序缺陷；不据此计算速度比。
+The 10 excluded PySCF configurations ran for about 14–17 steps. Their final extra-cycle gradients slightly exceeded the registered 1e-7 threshold, ranging from about 1.04e-7 to 2.26e-7. These results failed the benchmark's strict final-state checks. They establish neither a failure to converge within 200 steps nor a general PySCF defect. No speed ratios were computed for them.
 
-另有 NFS 跨节点可见性延迟：guard 已写完 `.process.json` 并退出，login端即时派生记录有时暂时读不到文件，显示 `interrupted_or_running`。原记录可读后重新派生即可恢复，不重跑科学计算、不把 exit0 当科学通过。`refresh_results.py` 与每300s的元数据 watcher 实施恢复。
+Cross-node NFS visibility also lagged. After the guard wrote `.process.json` and exited, a login-node metadata refresh could temporarily miss the file and report `interrupted_or_running`. Once the raw record became readable, regenerating the metadata restored the status without rerunning scientific calculations or treating exit0 as a scientific pass. `refresh_results.py` and the metadata watcher running every 300 s handled this recovery.
 
-最初43个配置部分与小诊断重叠，保守全部列入 `timing-exclusions-20261104.json`，仍保留科学结果，但不计算速度比。后续 clean 运行无并行诊断。物理匹配、过程完整、科学通过与计时是否可用是独立字段。
+Some of the first 43 configurations overlapped with small diagnostic runs. A conservative exclusion listed all of them in `timing-exclusions-20261104.json`. Their scientific results remain available, with no time ratios. Subsequent clean runs had no concurrent diagnostics. Physical matching, process completeness, scientific acceptance and timing eligibility are separate fields.
 
-## 3. 支持范围与待完成门槛
+## 3. Supported scope and remaining criteria
 
-当前保留 RKS/UKS 的既有神经/自定义 XC 训练与 fixed_density/explicit/implicit 功能。共享数值层不新增 spinor GKS 神经/自定义 XC 训练，也不新增 GKS 的 DF/direct/RSH/MGGA 或 RI geometry tracing。收敛认证不是稳定性分析或唯一基态证明。
+RKS/UKS retain their existing neural/custom XC training and fixed_density/explicit/implicit capabilities. The shared numerical layer adds no neural or custom XC training for spinor GKS, no GKS support for DF/direct/RSH/MGGA and no RI geometry tracing. Convergence checks do not establish stability or uniqueness of the ground state.
 
-尚需完成正式矩阵，按方法、基组、XC、近似与实际策略汇总，完成资源清理。原子初猜性能消融未运行，不以单元测试替代性能数据。NA、unsupported、resource_limited、timeout、error、nonconverged、deferred、uncertain 均保留，不进入科学通过或速度比较。本报告不是全工程验收完成声明。
+Outstanding tasks include finishing the formal matrix, summarizing results by method, basis, XC, approximation and actual strategy, and releasing resources. The atomic initial guess performance ablation remained unrun. Unit tests alone provide no performance data. Records with NA, unsupported, resource_limited, timeout, error, nonconverged, deferred or uncertain status remain available and are excluded from scientific passes and time comparisons. Overall project acceptance remained incomplete.
 
-## 4. 证据来源与复核入口
+## 4. Evidence and verification resources
 
-| 内容 | 证据入口 |
+| Content | Evidence |
 | --- | --- |
-| 实现授权、边界、分组及原始严格门槛 | [SCF_SOLVER_PLAN.md](../../response_grid3/20261101-2043d7d/SCF_SOLVER_PLAN.md) |
-| 归档/native hash、环境、远程目录和运行流程 | [handoff.md](handoff.md)；其中 baseline/smoke 的 queued/running 描述早于本草稿回收状态 |
-| 冻结生产分组和当前状态 | [state.json](state.json)、[validation_summary.json](validation_summary.json) |
-| 原子数、来源、元素、基组与几何限制 | [fixture_manifest.json](../../../benchmarks/probes/scf_solver/fixture_manifest.json)、[systems.json](../../../benchmarks/probes/scf_solver/systems.json) |
-| 注册配置与额度 | [plan-v2/run_plan.json](plan-v2/run_plan.json) 及同目录 `configs/`；plan-v1 已 superseded，未执行 |
-| 严格前后对照输入 | [before-after-configs/](before-after-configs/)；原始结果位于远程 campaign 的 `results/before-after/` |
-| 六个 smoke 输入与结果 | [smoke-configs/](smoke-configs/)；原始结果位于远程 campaign 的 `results/smoke/` |
-| runner/controller/summary 及元数据回归 | [scf_solver harness](../../../benchmarks/probes/scf_solver/)、[test_scf_campaign_records.py](../../../tests/test_scf_campaign_records.py) |
-| 同节点四个严格 SCF 观察 | [before_after.json](before_after.json) |
-| 本地/远端源码一致性及环境 | [source-roundoff-20261104.json](source-roundoff-20261104.json)、[environment.json](environment.json) |
-| 进行中的矩阵快照 | [counts.json](closing-summary-20261104/counts.json)、[summary.csv](closing-summary-20261104/summary.csv)；不是最终验收 |
+| Implementation authorization, scope, groups and original strict thresholds | [SCF_SOLVER_PLAN.md](../../response_grid3/20261101-2043d7d/SCF_SOLVER_PLAN.md) |
+| Archive and native hashes, environment, remote directories and execution procedure | [handoff.md](handoff.md) records queued/running baseline and smoke statuses that predate the results in this draft. |
+| Frozen production groups and status | [state.json](state.json), [validation_summary.json](validation_summary.json) |
+| Atom counts, sources, elements, bases and geometry limitations | [fixture_manifest.json](../../../benchmarks/probes/scf_solver/fixture_manifest.json), [systems.json](../../../benchmarks/probes/scf_solver/systems.json) |
+| Registered configurations and allowances | [plan-v2/run_plan.json](plan-v2/run_plan.json) and the adjacent `configs/` directory. The superseded plan-v1 never ran. |
+| Strict before/after inputs | [before-after-configs/](before-after-configs/). Raw results reside in the remote campaign's `results/before-after/`. |
+| Six smoke test inputs and results | [smoke-configs/](smoke-configs/). Raw results reside in the remote campaign's `results/smoke/`. |
+| Runner, controller, summary and metadata regressions | [scf_solver harness](../../../benchmarks/probes/scf_solver/), [test_scf_campaign_records.py](../../../tests/test_scf_campaign_records.py) |
+| Four strict SCF observations on the same node | [before_after.json](before_after.json) |
+| Local and remote source agreement and environment | [source-roundoff-20261104.json](source-roundoff-20261104.json), [environment.json](environment.json) |
+| Snapshot of the ongoing matrix | [counts.json](closing-summary-20261104/counts.json), [summary.csv](closing-summary-20261104/summary.csv). Final acceptance was pending. |
 
-原始日志、JUnit、guard 和逐次测量已同步至本地 `raw/`（Git忽略），远端仍是权威原始来源。结构化验收摘要保留JUnit哈希。跨 allocation 恢复时，以 worker `runtime.json` 的实际job/host和原始guard确定谱系，不用重建派生记录时的新lease名代替原执行allocation。上述静态快照随采集时间而定；实时结果由远端watcher更新。
+Raw logs, JUnit, guard records and individual measurements were synchronized to the local Git-ignored `raw/` directory. The remote data remain authoritative. Structured acceptance summaries retain JUnit hashes. When resuming across allocations, determine provenance from the actual job and host in the worker's `runtime.json` and the original guard. The new lease name used to rebuild derived records cannot identify the original execution allocation. Static snapshots reflect capture times, while the remote watcher updates live results.

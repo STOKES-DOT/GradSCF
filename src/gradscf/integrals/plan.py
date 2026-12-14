@@ -84,19 +84,45 @@ class IntegralPlan:
         )
         return overlap, kinetic, nuclear, dipole
 
+    def projected_direct(self, parameters, *, integral_device="auto"):
+        """Direct J/K with explicit contraction-coefficient response.
+
+        For fixed exponents, differentiate both density and output projections
+        in JAX. Primitive integrals follow integral_device and never form a
+        four-index tensor. Use zero screening for parity with contracted J/K.
+        Storage and cost now scale with the primitive AO count. The regular
+        get_jk path does not pay for this opt-in basis response.
+        """
+        from .basis.contraction import _single_primitive_shells, contraction_matrix
+        from .backends.native.jk import NativeDirectBasis, ProjectedNativeDirectBasis
+
+        transform = contraction_matrix(self.topology, parameters)
+        primitive, raw = _single_primitive_shells(self.topology, parameters)
+        direct = NativeDirectBasis(make_plan(primitive), raw, integral_device=integral_device)
+        return ProjectedNativeDirectBasis(direct, transform)
+
     def get_jk(self, parameters, density, *, screening_threshold=0., workers=1,
                with_j=True, with_k=True, omega=0., private_output_bytes=None, screen_density=None,
-               _inputs=None):
+               integral_device="auto", _inputs=None):
         """Native shell-direct J/K with density and coordinate response.
 
         Density, first basis-parameter and first/second coordinate responses
         are supported. Positive-cutoff AD follows the selected quartet mask
-        away from threshold changes. Mixed basis/coordinate products are
-        supported; pure/cross basis Hessians and third derivatives are not.
+        away from threshold changes. Mixed basis/coordinate products require
+        CPU kernels. Pure/cross basis Hessians and third derivatives are
+        unsupported. CUDA primitive basis response needs a plugin exporting
+        GradSCFLibintXJKBasisCUDA.
         A static positive omega selects erf(omega*r12)/r12 in inverse Bohr;
         omega=0 retains ordinary Coulomb, including its exact density response.
+        Set integral_device="cpu" to keep shell contractions on the host in
+        a GPU solve, or "gpu" to require native CUDA support for each product.
         """
         omega = _validate_omega(omega)
+        if omega and integral_device == "gpu":
+            from .backends.native.autodiff.libintx_jk import cuda_range_available
+            if not cuda_range_available():
+                raise NotImplementedError("GPU direct J/K with positive omega requires the "
+                                          "range-aware CUDA extension. Rebuild and restart Python.")
         from .backends.native.jk import direct_jk
         if _inputs is None:
             env, coefficients, exponents = self._direct_inputs(parameters)
@@ -116,11 +142,23 @@ class IntegralPlan:
                          cutoff=screening_threshold,workers=workers,
                          with_j=with_j,with_k=with_k,coordinates=coordinates,
                          coefficients=coefficients, exponents=exponents,
-                         private_output_bytes=private_output_bytes, screen_density=screen_density)
+                         private_output_bytes=private_output_bytes, screen_density=screen_density,
+                         integral_device=integral_device)
 
     def evaluate(self, operator, parameters, *, origin=None, ecps=None, aosym='s1', omega=0.0,zeta=None,
-                 shell_slice=None):
+                 shell_slice=None, integral_device="auto"):
         """Bind current values and evaluate an operator.
+
+        For standalone Rinv, `integral_device` selects the host libcint
+        engine ("cpu"), the CUDA-resident s–g recurrence ("gpu"), or the
+        corresponding native route at execution ("auto"). Use static
+        zeta in Bohr**-2, None or +inf for a point, zero for a zero matrix.
+
+        For scalar ECP, "auto" retains the CPU libcint value contract.
+        Explicit "gpu" enables a differentiable s–g CUDA evaluation with
+        static potentials. Local radial powers 2, 4 and 6 and all semilocal
+        Gaussian projector terms are supported. A failed nested radial
+        quadrature check produces nonfinite values.
 
         Reference one-electron calls skip ERI layouts. Reference eager ERI
         calls still rebuild their layouts when binding the current parameters.
@@ -136,6 +174,8 @@ class IntegralPlan:
         quartets. On CUDA, bounded windows/products use the CPU shell engine.
         """
         omega = _validate_omega(omega)
+        if operator not in ("rinv", "ecp") and integral_device != "auto":
+            raise ValueError("Explicit integral_device in evaluate applies only to rinv and ecp.")
         if shell_slice is not None:
             if operator != "eri":
                 raise ValueError("shell_slice applies only to ERI.")
@@ -160,7 +200,7 @@ class IntegralPlan:
         if operator == "ecp":
             if origin is not None: raise ValueError("origin is not used for ECP integrals.")
             from .basis.ecp import evaluate_ecp
-            return evaluate_ecp(self, parameters, ecps)
+            return evaluate_ecp(self, parameters, ecps, integral_device=integral_device)
         if ecps is not None: raise ValueError("ecps is only used for the ecp operator.")
         caps = backend_capabilities(self.backend)
         if not caps.supports(operator):
@@ -174,18 +214,15 @@ class IntegralPlan:
                 raise ValueError("Integral origin must have shape (3,).")
         if operator == "dipole" and origin is None:
             origin = self._dipole_origin(parameters)
-        if operator=='rinv' and origin is None:
-            raise ValueError('rinv requires an explicit origin.')
+        if operator == "rinv":
+            if origin is None:
+                raise ValueError("rinv requires an explicit origin.")
+            from .libcint import _rinv
+            return _rinv(self, parameters, origin, zeta, integral_device)
         coords = jnp.concatenate([parameters.nuclear_coords, parameters.centers], axis=0)
         origin = jnp.zeros(3, dtype=jnp.float64) if origin is None else origin
         if operator != "eri":
             operands = self._direct_inputs(parameters)
-            if operator=='rinv':
-                from .libcint import static_zeta
-                width,zero=static_zeta(zeta)
-                if zero:return jnp.zeros((self.topology.nao,)*2,dtype=jnp.float64)
-                env, coefficients, exponents = operands
-                operands = env.at[7].set(width), coefficients, exponents
             return self._evaluate_one_electron(operator, operands, coords, origin)
         fixed = replace(parameters, centers=jnp.zeros_like(parameters.centers),
                         nuclear_coords=jnp.zeros_like(parameters.nuclear_coords))

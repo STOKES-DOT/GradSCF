@@ -131,8 +131,10 @@ def _active_inputs(hcore, coefficients, core, active, ecore, max_memory,
     representation = {key: value for key, value in sources.items() if value is not None}
     if len(representation) != 1:
         raise ValueError("Supply exactly one of eri, eri_pair_matrix, df_factors, direct_basis")
-    if core and "df_factors" in representation and np.ndim(representation["df_factors"]) != 3:
-        raise ValueError("Closed-core folding requires df_factors of shape (naux, nao, nao)")
+    if core and "df_factors" in representation:
+        n = coefficients.shape[0]
+        if np.shape(representation["df_factors"])[1:] not in ((n, n), (n*(n+1)//2,)):
+            raise ValueError("Closed-core folding requires dense or packed AO factors matching nao")
     return hcore, coefficients, constant, core, active, max_memory, reserved_bytes, representation
 
 

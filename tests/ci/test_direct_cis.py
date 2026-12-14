@@ -159,3 +159,54 @@ def test_direct_cis_preserves_energy_and_amplitude_response(water_direct_hf):
     finite_difference = (actual(step)-actual(-step))/(2*step)
     np.testing.assert_allclose(jax.grad(actual)(0.), finite_difference,
                                atol=2e-8, rtol=2e-6)
+
+
+@pytest.mark.parametrize("storage", ["device", "packed"])
+def test_cis_d_keeps_fitted_reference(monkeypatch, storage):
+    """Both CIS and (D) must use the fitted Hamiltonian, keeping only selected MO blocks."""
+    from gradscf import ci, gto, scf
+    import gradscf.ci.api as api
+    import gradscf.ci.corrections as corrections
+
+    mol = gto.M(atom="Li 0 0 0; H 0 0 1.6", basis="sto-3g", cart=False)
+    mf = scf.RHF(mol, integral_storage=storage, conv_tol=1.e-12,
+                 conv_tol_grad=1.e-9).density_fit("weigend").run()
+    assert mf.converged
+    inputs = mf._scf_inputs
+    c, factors = np.asarray(mf.mo_coeff), np.asarray(inputs.df_factors)
+    n = c.shape[0]
+    assert factors.ndim == (2 if storage == "packed" else 3)
+    # Only this independent NumPy oracle expands the full AO and MO ERIs.
+    if storage == "packed":
+        i, j = np.tril_indices(n)
+        dense = np.empty((len(factors), n, n))
+        dense[:, i, j] = dense[:, j, i] = factors
+        factors = dense
+    ao = np.einsum("Qpq,Qrs->pqrs", factors, factors)
+    eri = np.einsum("pqrs,pi,qj,rk,sl->ijkl", ao, c, c, c, c, optimize=True)
+    ref = ci.CIReference(c.T @ np.asarray(inputs.hcore) @ c, eri, 2,
+                         inputs.nuclear_repulsion, mf.mo_energy)
+    expected = ci.CIS_D(ref, solver="dense").run()
+    assert np.all(expected.converged)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("RI CIS(D) materialized a complete ERI reference")
+
+    transform = corrections.transform_eri_blocks
+    calls = []
+
+    def selected(coefficients, requests, **kwargs):
+        assert kwargs["df_factors"].shape == inputs.df_factors.shape
+        assert kwargs["eri"] is None and kwargs["eri_pair_matrix"] is None
+        assert all(panel.shape[1] < n for panel in coefficients)
+        calls.append(tuple(requests))
+        return transform(coefficients, requests, **kwargs)
+
+    monkeypatch.setattr(api, "reference_from_source", forbidden)
+    monkeypatch.setattr(api, "cis_d_correction", forbidden)
+    monkeypatch.setattr(type(inputs), "response_eri_pair_matrix", forbidden)
+    monkeypatch.setattr(corrections, "transform_eri_blocks", selected)
+    actual = ci.CIS_D(mf, solver="dense").run()
+    assert calls and np.all(actual.converged)
+    np.testing.assert_allclose(actual.e_cis, expected.e_cis, rtol=0., atol=2.e-10)
+    np.testing.assert_allclose(actual.correction, expected.correction, rtol=0., atol=2.e-10)

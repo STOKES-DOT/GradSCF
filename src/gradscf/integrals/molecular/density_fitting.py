@@ -6,6 +6,7 @@ RI factors may also be cached at fixed exponents and projected in JAX.
 """
 
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 from numbers import Integral
 import jax
@@ -17,7 +18,12 @@ from gradscf.integrals.plan import make_plan
 
 def _ri_device(destination, plan=None):
     """Choose a preparation device without initializing CUDA on a CPU call."""
-    if getattr(destination, "platform", None) == "gpu":
+    policy = getattr(plan, "integral_device", "auto")
+    if policy == "gpu":
+        if getattr(destination, "platform", None) != "gpu":
+            raise RuntimeError("Strict GPU RI requires a GPU destination.")
+        return destination
+    if policy == "auto" and getattr(destination, "platform", None) == "gpu":
         from ..backends.native.density_fitting import cuda_ri_available, supports_cuda_ri
         if plan is not None:
             top = plan.combined.topology
@@ -31,6 +37,64 @@ def _ri_device(destination, plan=None):
 def _check_lindep(lindep):
     if not np.isfinite(lindep) or lindep <= 0:
         raise ValueError("lindep must be finite and positive.")
+
+
+def _shell_widths(top):
+    return tuple(nc * ((l+1)*(l+2)//2 if top.cart else 2*l+1)
+                 for l, nc in zip(top.angular_momenta, top.contraction_counts))
+
+
+_RI_PANEL_BYTES = 64 << 20
+
+
+def _whitening_width(naux, columns, itemsize):
+    """Balance the RHS columns to avoid an almost empty final solve."""
+    limit = max(1, _RI_PANEL_BYTES // (naux * itemsize))
+    panels = max(1, (columns + limit - 1) // limit)
+    return (columns + panels - 1) // panels
+
+
+def ri_whitening_workspace_bytes(naux, columns, *, itemsize=8):
+    """Estimate live CUDA whitening arrays, including input and result.
+
+    Reserve four metric arrays and allow four panel-sized buffers for
+    the triangular solve, its layout conversions and compiler tuning.
+    A single-panel solve already includes its input and output.
+    """
+    width = _whitening_width(naux, columns, itemsize)
+    full = 2 * columns if width < columns else 0
+    return itemsize * naux * (4*naux + full + 4*width)
+
+
+def _whiten_panels(lower, rhs, *, width):
+    @partial(jax.checkpoint, prevent_cse=False)
+    def step(i, out):
+        # Clamp the last panel on both read and write. Overlapping columns
+        # are overwritten, so the transpose also counts them exactly once.
+        start = jnp.minimum(i*width, rhs.shape[1]-width)
+        block = jax.lax.dynamic_slice_in_dim(rhs, start, width, axis=1)
+        # X.T @ L.T = B.T keeps the RHS in its native row-major layout.
+        # A left solve can hoist a copy of the full table outside this loop.
+        solved = jax.lax.linalg.triangular_solve(
+            lower, block.T, left_side=False, lower=True, transpose_a=True).T
+        return jax.lax.dynamic_update_slice_in_dim(out, solved, start, axis=1)
+
+    panels = (rhs.shape[1] + width - 1) // width
+    return jax.lax.fori_loop(0, panels, step, jnp.zeros_like(rhs))
+
+
+@jax.jit
+def _whiten_solve(lower, rhs):
+    from jax.scipy.linalg import solve_triangular
+
+    dtype = jnp.result_type(lower, rhs)
+    lower, rhs = lower.astype(dtype), rhs.astype(dtype)
+    width = _whitening_width(*rhs.shape, rhs.dtype.itemsize)
+    if width == rhs.shape[1]:
+        return solve_triangular(lower, rhs, lower=True)
+    return jax.lax.platform_dependent(
+        lower, rhs, cuda=partial(_whiten_panels, width=width),
+        default=partial(solve_triangular, lower=True))
 
 
 @dataclass(frozen=True)
@@ -72,13 +136,11 @@ class AuxiliaryMetricFactor:
 
     def whiten_differentiable(self, three):
         """Whiten orbital-parameter-dependent 3c data with a fixed metric."""
-        from jax.scipy.linalg import solve_triangular
-
         three = jnp.asarray(three)
         if three.ndim != 2 or three.shape[0] != self.matrix.shape[1]:
             raise ValueError("Three-center shape differs from the auxiliary metric.")
         matrix = jax.device_put(self.matrix, getattr(three, "device", None))
-        factors = (solve_triangular(matrix, three, lower=True)
+        factors = (_whiten_solve(matrix, three)
                    if self.method == "cholesky" else matrix @ three)
         finite = jnp.all(jnp.isfinite(three)) & jnp.all(jnp.isfinite(factors))
         if isinstance(finite, jax.core.Tracer):
@@ -93,6 +155,17 @@ class AuxiliaryPlan:
     orbital: BasisTopology
     auxiliary: BasisTopology
     combined: object
+    integral_device: str = "auto"
+
+    def __post_init__(self):
+        from ..backends.native.autodiff.common import validate_integral_device
+
+        if validate_integral_device(self.integral_device) == "gpu":
+            from ..backends.native.density_fitting import supports_cuda_ri
+
+            top = self.combined.topology
+            if not supports_cuda_ri(top.angular_momenta, top.contraction_counts):
+                raise NotImplementedError("GPU RI requires s–g shells and at most 65535 Cartesian AOs.")
 
     def _pack(self, parameters, auxiliary_parameters):
         p, a = parameters, auxiliary_parameters
@@ -122,10 +195,14 @@ class AuxiliaryPlan:
             active_shells=split,separate_exponents=True)
         return evaluate_differentiable("three_center", atm, bas, env, coefficients,
             coords, jnp.zeros(3, dtype=jnp.float64), self.combined.topology.nao,
-            cart=self.orbital.cart, split=split,exponents=exponents)
+            cart=self.orbital.cart, split=split, exponents=exponents,
+            integral_device=self.integral_device)
 
     def _signature(self, parameters, auxiliary_parameters):
         """Exclude orbital coefficients/exponents and repeated shell centers."""
+        if self.integral_device == "gpu":
+            raise NotImplementedError("GPU RI does not support host metric caching or truncation. "
+                                      "Use geometry_factors with a full-rank auxiliary basis.")
         a = auxiliary_parameters
         fixed = (*a.exponents, *a.coefficients, a.centers, a.nuclear_coords,
                  parameters.centers, parameters.nuclear_coords)
@@ -162,7 +239,8 @@ class AuxiliaryPlan:
 
         atm, bas, env = self._pack(parameters, auxiliary_parameters)
         n, m = self.orbital.nao, self.auxiliary.nao
-        kwargs = dict(cart=self.orbital.cart, split=len(self.orbital.angular_momenta))
+        kwargs = dict(cart=self.orbital.cart, split=len(self.orbital.angular_momenta),
+                      integral_device=self.integral_device)
         metric = evaluate(atm, bas, env, (m, m), layout=2, **kwargs)
         three = evaluate(atm, bas, env, (m, n * (n + 1) // 2), layout=3, **kwargs)
         return metric, three
@@ -187,12 +265,10 @@ class AuxiliaryPlan:
 
         return project(*self._pack(parameters, auxiliary_parameters), self._projector(left),
                        naux=self.auxiliary.nao, cart=self.orbital.cart, ad_cache_bytes=ad_cache_bytes,
-                       split=len(self.orbital.angular_momenta))
+                       split=len(self.orbital.angular_momenta), integral_device=self.integral_device)
 
     def _auxiliary_shell_widths(self):
-        return tuple(nc * ((l+1)*(l+2)//2 if self.orbital.cart else 2*l+1)
-                     for l, nc in zip(self.auxiliary.angular_momenta,
-                                      self.auxiliary.contraction_counts))
+        return _shell_widths(self.auxiliary)
 
     def evaluate_geometry(self, parameters, auxiliary_parameters):
         """Return the Coulomb metric and packed 3c values with geometry AD.
@@ -213,7 +289,8 @@ class AuxiliaryPlan:
             replace(a, centers=jnp.zeros_like(a.centers)))
         coords = jnp.concatenate((p.nuclear_coords, p.centers, a.centers))
         return evaluate_ri_geometry(atm, bas, env, coords, self.orbital.nao, self.auxiliary.nao,
-                                    len(self.orbital.angular_momenta), self.orbital.cart, left=left)
+                                    len(self.orbital.angular_momenta), self.orbital.cart, left=left,
+                                    integral_device=self.integral_device)
 
     def geometry_factors(self, parameters, auxiliary_parameters, *, lindep=1e-12):
         """Whiten with live metric and 3c derivatives through second order.
@@ -245,14 +322,12 @@ class AuxiliaryPlan:
 
     @staticmethod
     def _whiten_geometry(metric, three, lindep):
-        from jax.scipy.linalg import solve_triangular
-
         lower = jnp.linalg.cholesky(metric)
         valid = jnp.all(jnp.isfinite(lower)) & jnp.all(jnp.diag(lower)**2 > lindep)
         if not isinstance(valid, jax.core.Tracer) and not bool(valid):
             raise ValueError("RI geometry AD requires a full-rank auxiliary Coulomb metric.")
         flat = three.reshape(three.shape[0], -1)
-        return solve_triangular(jnp.where(valid, lower, jnp.nan), flat, lower=True).reshape(three.shape)
+        return _whiten_solve(jnp.where(valid, lower, jnp.nan), flat).reshape(three.shape)
 
     def three_center_blocks(self, parameters, auxiliary_parameters, *, max_rows, left=None):
         """Yield unwhitened packed AO-pair blocks in auxiliary shell order.
@@ -286,10 +361,11 @@ class AuxiliaryPlan:
             block_basis = np.concatenate((bas[:split], bas[split+first:split+last]), axis=0)
             rows = int(offsets[last]-offsets[first])
             if left is None:
-                yield evaluate(atm, block_basis, env, (rows, npair), layout=3, cart=cart, split=split)
+                yield evaluate(atm, block_basis, env, (rows, npair), layout=3, cart=cart, split=split,
+                               integral_device=self.integral_device)
             else:
                 yield project(atm, block_basis, env, left, naux=rows, cart=cart, split=split,
-                              ad_cache_bytes=0)
+                              ad_cache_bytes=0, integral_device=self.integral_device)
             first = last
 
     def metric_factor(self, parameters, auxiliary_parameters, *, lindep=1e-12):
@@ -315,7 +391,8 @@ class AuxiliaryPlan:
 
         m = self.auxiliary.nao
         metric = evaluate(*tables, (m, m), layout=2,
-                          cart=self.orbital.cart, split=len(self.orbital.angular_momenta))
+                          cart=self.orbital.cart, split=len(self.orbital.angular_momenta),
+                          integral_device=self.integral_device)
         return self._factor_metric(metric, signature, lindep)
 
     @staticmethod
@@ -337,34 +414,64 @@ class AuxiliaryPlan:
             method = "eigh"
         return AuxiliaryMetricFactor(signature, lindep, method, matrix)
 
+    def _fixed_factors(self, parameters, auxiliary_parameters, lindep):
+        signature = self._signature(parameters, auxiliary_parameters)
+        metric, three = self.evaluate(parameters, auxiliary_parameters)
+        factor = self._factor_metric(metric, signature, lindep)
+        if three.device.platform == "cpu":
+            return factor.whiten(three)
+        return factor.whiten_differentiable(three)
+
+    def host_factors(self, parameters, auxiliary_parameters, *, lindep=1e-12, max_rows=None):
+        """Whiten fixed CPU integrals into a row-major table, optionally in panels."""
+        from .host_ri import _whiten_blocks
+
+        _check_lindep(lindep)
+        values = parameters, auxiliary_parameters
+        if any(isinstance(v, jax.core.Tracer) for v in jax.tree_util.tree_leaves(values)):
+            raise NotImplementedError("Host RI storage requires fixed geometry and basis parameters.")
+        cpu = jax.devices("cpu")[0]
+        with jax.default_device(cpu):
+            rows = self.auxiliary.nao if max_rows is None else max_rows
+            metric, blocks = self.metric_and_blocks(*jax.device_put(values, cpu),
+                                                    max_rows=rows, lindep=lindep)
+            n = self.orbital.nao
+            return _whiten_blocks(metric, blocks, n*(n+1)//2)
+
     def factors(self, parameters, auxiliary_parameters, *, lindep=1e-12, metric_factor=None):
         """Whiten packed three-center integrals by the auxiliary Coulomb metric.
 
-        The small metric is factored on the host. CUDA three-center arrays
-        remain on device for the triangular solve or eigenspace projection. If
+        Strict GPU plans require full rank and use the live metric. Other plans
+        factor the small metric on the host. With integral_device="cpu"
+        a fixed fit is prepared entirely on CPU and only the packed result
+        moves to the orbital centers' device. Under "auto" CUDA three-center
+        arrays stay on device for the triangular solve or eigenspace projection. If
         the auxiliary metric is numerically dependent, discard eigenmodes
         below ``lindep``. This rank choice is not a basis/geometry AD rule.
         Orbital coefficient AD requires a precomputed ``metric_factor``; its
         whitening is then performed in JAX. Auxiliary parameters and geometry
         must remain fixed, concrete values for cache signature validation.
         """
+        if metric_factor is None and self.integral_device == "gpu":
+            return self.geometry_factors(parameters, auxiliary_parameters, lindep=lindep)
+        if metric_factor is None and self.integral_device == "cpu":
+            packed = self.host_factors(parameters, auxiliary_parameters, lindep=lindep)
+            centers = parameters.centers
+            return jax.device_put(packed, centers.device if isinstance(centers, jax.Array) else None)
         _check_lindep(lindep)
-        signature = self._signature(parameters, auxiliary_parameters)
         if metric_factor is None:
-            metric, three = self.evaluate(parameters, auxiliary_parameters)
-            metric_factor = self._factor_metric(metric, signature, lindep)
-            if three.device.platform == "cpu":
-                return jnp.asarray(metric_factor.whiten(three))
-        else:
-            if (not isinstance(metric_factor, AuxiliaryMetricFactor)
-                    or metric_factor.signature != signature or metric_factor.lindep != lindep
-                    or metric_factor.matrix.shape[1] != self.auxiliary.nao):
-                raise ValueError("Cached auxiliary metric signature, geometry or lindep differs.")
-            three = self._three_center(parameters, auxiliary_parameters)
+            return jnp.asarray(self._fixed_factors(parameters, auxiliary_parameters, lindep))
+        signature = self._signature(parameters, auxiliary_parameters)
+        if (not isinstance(metric_factor, AuxiliaryMetricFactor)
+                or metric_factor.signature != signature or metric_factor.lindep != lindep
+                or metric_factor.matrix.shape[1] != self.auxiliary.nao):
+            raise ValueError("Cached auxiliary metric signature, geometry or lindep differs.")
+        three = self._three_center(parameters, auxiliary_parameters)
         return metric_factor.whiten_differentiable(three)
 
 
-def make_auxiliary_plan(orbital, auxiliary):
+def make_auxiliary_plan(orbital, auxiliary, *, integral_device="auto"):
+    """Bind 2c/3c generation to automatic, CPU-only or strict GPU execution."""
     if orbital.cart != auxiliary.cart:
         raise ValueError("Orbital and auxiliary angular representations must match.")
     top = BasisTopology(
@@ -374,9 +481,10 @@ def make_auxiliary_plan(orbital, auxiliary):
         orbital.nuclear_charges,
         orbital.cart,
     )
-    return AuxiliaryPlan(orbital, auxiliary, make_plan(top))
+    return AuxiliaryPlan(orbital, auxiliary, make_plan(top), integral_device)
 
 
+@partial(jax.jit, static_argnames=("nao",))
 def unpack_factors(packed, nao):
     """Unpack only a three-index tensor, never a four-index ERI."""
     packed = jnp.asarray(packed)

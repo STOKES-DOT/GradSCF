@@ -36,6 +36,7 @@ from jax.lax import Precision
 from jaxtyping import Array
 
 from ...integrals.periodic.fft import get_jk
+from ...solvers import LinearSolverConfig
 from ..evgw import _evgw_loop
 from ..freq import scaled_legendre_grid
 from ..g0w0 import _qp_loop, _requested_orbitals
@@ -60,6 +61,54 @@ def _validate_gw_reference(mf):
         raise NotImplementedError(
             "Periodic GW currently requires Ewald exchange for HF/hybrid references."
         )
+
+
+def _use_transition_axis(ngrid, rank):
+    # Keep the dense reference when the transition space is larger or
+    # exceeds the existing direct solver's real representation bound.
+    return 0 < rank < ngrid and 2*rank <= LinearSolverConfig().max_dense
+
+
+def _gamma_screening(channels, targets, freqs, q0):
+    """Screen all Gamma spin targets with one exact OV Gram matrix.
+
+    Each channel carries its retarded spin weight. Scaling the two spin
+    vertices by 1/sqrt(2) recovers the unrestricted weights on both axes
+    while retaining the existing restricted transition-space solver.
+    """
+    from .ksigma import _transition_axis
+
+    frequencies = jnp.concatenate((jnp.zeros(1), freqs))
+    rank = sum(ov.shape[1]*ov.shape[2] for _, ov, _ in channels)
+    ngrid = targets[0].shape[0]
+    if not _use_transition_axis(ngrid, rank):
+        if q0 is not None:
+            energy, b_ov, _ = channels[0]
+            w, head, wings = screened_w_imag_axis_head_wing(
+                targets[0], b_ov, energy, *q0, frequencies)
+            return None, targets, (w,), head, wings
+        def response_fn(omega):
+            return sum(rho_response_iw(omega, e, ov, spin_factor=2*spin, conjugate=True)
+                       for e, ov, spin in channels)
+        w = tuple(screened_w_imag_axis(b, response_fn, frequencies, conjugate=True) for b in targets)
+        return None, targets, w, None, None
+
+    factors, differences = [], []
+    for e, ov, spin in channels:
+        nocc = ov.shape[1]
+        factors.append(ov.reshape(ngrid, -1) * np.sqrt(spin/2))
+        differences.append((e[:nocc, None] - e[None, nocc:]).reshape(-1))
+    vertices = jnp.concatenate(factors, axis=1)
+    gaps = jnp.concatenate(differences)
+    gram = vertices.conj().T @ vertices
+    pairs = tuple((vertices.conj().T @ b.reshape(ngrid, -1)).reshape(rank, *b.shape[1:])
+                  for b in targets)
+    diagonal = jnp.diagonal(pairs[0], axis1=1, axis2=2)
+    values, head, wings, _ = _transition_axis(
+        gram, gaps, jnp.stack(pairs, axis=1), diagonal, frequencies, 1, None, q0)
+    # The shared solve marks invalid solutions nonfinite, including under AD.
+    transition = dict(gram=gram, differences=gaps)
+    return transition, pairs, tuple(values[:, i] for i in range(len(pairs))), head, wings
 
 
 def g0w0_cd_gamma(
@@ -153,29 +202,24 @@ def g0w0_cd_gamma(
         # independent-particle response denominators use updated G/W poles.
         qij, q_abs = transition_moments_gamma(inputs, mo_energy, mo_coeff, nocc)
         volume = float(jnp.asarray(inputs.weights[0])) * b.shape[0]
-        wmn, del00, delP0 = screened_w_imag_axis_head_wing(
-            b, b_ov, poles, qij, q_abs, volume, freqs
-        )
-        static, head0, wing0 = screened_w_imag_axis_head_wing(
-            b, b_ov, poles, qij, q_abs, volume, jnp.zeros(1)
-        )
-        del_w_static = head0[0]+wing0[0]
-        delP0 = delP0.T  # (nw, nmo) -> (nmo, nw)
         q0 = {"qij": qij, "q_abs": q_abs, "volume": volume, "nkpts": 1}
     else:
-        def response_fn(omega):
-            return rho_response_iw(omega, poles, b_ov, spin_factor=4.0, conjugate=True)
-
-        wmn = screened_w_imag_axis(b, response_fn, freqs, conjugate=True)
-        static = screened_w_imag_axis(b, response_fn, jnp.zeros(1), conjugate=True)
-        del00 = delP0 = q0 = None
-        del_w_static = None
+        q0 = None
+    channels = ((poles, b_ov, 2.0),)
+    transition, (vertices,), (w,), head, wings = _gamma_screening(
+        channels, (b,), freqs, (qij, q_abs, volume) if fc else None)
+    if fc:
+        del00, delP0 = head[1:], wings[1:].T
+        del_w_static = head[0]+wings[0]
+    else:
+        del00 = delP0 = del_w_static = None
 
     qp_energy, sigma_qp, converged_mask, converged, residual, weight, diagnostics = _qp_loop(
         mo_energy=poles,
-        b_mn=b,
-        channels=((poles, b_ov, 2.0),),
-        wmn=wmn,
+        b_mn=vertices,
+        channels=channels if transition is None else (),
+        transition=transition,
+        wmn=w[1:],
         freqs=freqs,
         wts=wts,
         ef=ef,
@@ -191,7 +235,7 @@ def g0w0_cd_gamma(
         delP0=delP0,
         q0=q0,
         e_mf=mo_energy,
-        wmn_static=static[0],
+        wmn_static=w[0],
         del_w_static=del_w_static,
         return_diagnostics=True,
     )

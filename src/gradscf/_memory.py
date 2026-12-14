@@ -31,7 +31,8 @@ def validate_memory_mb(value, *, name="max_memory") -> float:
 def resolve_memory_mb(max_memory, source=None) -> float:
     """Resolve an eager caller's override or inherited decimal-MB budget."""
     if max_memory is None:
-        max_memory = getattr(source, "max_memory", DEFAULT_MAX_MEMORY_MB)
+        plan = getattr(source, "execution_plan", None)
+        max_memory = getattr(plan, "compute_memory", getattr(source, "max_memory", DEFAULT_MAX_MEMORY_MB))
     return validate_memory_mb(max_memory)
 
 
@@ -118,6 +119,22 @@ def effective_memory_mb(max_memory, device=None) -> float:
             raise ValueError("No memory is available for the requested calculation.")
         requested = min(requested, available / 1_000_000)
     return requested
+
+
+def compiled_memory_mb(max_memory, device):
+    """Recheck capacity on every eager call before reusing a static plan.
+
+    Keep the original limit if it fits. Otherwise round available memory
+    down to six significant binary bits to avoid recompiling for small
+    allocator fluctuations. workspace_bytes still applies the reserve once.
+    """
+    from math import frexp, ldexp
+
+    cap = effective_memory_mb(max_memory, device)
+    if cap >= max_memory:
+        return cap
+    fraction, exponent = frexp(cap)
+    return ldexp(int(fraction * 64), exponent - 6)
 
 
 def _requested_workspace_bytes(max_memory):

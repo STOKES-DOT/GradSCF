@@ -10,7 +10,7 @@ energies, operators and residuals; shared numerical solvers provide forward
 solutions and the corresponding response rules.
 
 [Tutorials: English](https://stokes-dot.github.io/GradSCF_Tutorials/en/) ·
-[教程：简体中文](https://stokes-dot.github.io/GradSCF_Tutorials/zh_CN/) ·
+[Simplified Chinese tutorials](https://stokes-dot.github.io/GradSCF_Tutorials/zh_CN/) ·
 [Methods](#supported-methods) · [Differentiation](#differentiation) ·
 [Learning](#learning-with-gradscf) · [Installation](#installation) · [Citation](#citation)
 
@@ -219,7 +219,7 @@ are maintained there rather than repeated in this README.
 
 | Resource | Purpose |
 | --- | --- |
-| [English tutorials](https://stokes-dot.github.io/GradSCF_Tutorials/en/) / [中文教程](https://stokes-dot.github.io/GradSCF_Tutorials/zh_CN/) | Foundations, method usage, properties, development and machine learning |
+| [English tutorials](https://stokes-dot.github.io/GradSCF_Tutorials/en/) / [Simplified Chinese tutorials](https://stokes-dot.github.io/GradSCF_Tutorials/zh_CN/) | Foundations, method usage, properties, development and machine learning |
 | [Public API](API.md) | Calculation objects and array interfaces |
 | [Examples](examples/README.md) | Runnable scripts grouped by method and task |
 | [Migration guide](MIGRATION.md) / [import table](API_MIGRATION.csv) | Changes to public imports and interfaces |
@@ -238,7 +238,8 @@ pip install gradscf
 pip install 'gradscf[model]'
 ```
 
-The base package includes the native CPU integral backend. On glibc Linux
+The base package builds the native CPU integral backend without detecting
+a GPU or invoking a CUDA compiler. Prebuilt wheels need no compiler. On glibc Linux
 x86-64 with CPython 3.10–3.12 it also installs `jax-xc` and its bundled Libxc
 for traditional DFT. The current upstream Libxc wheel requires glibc 2.34 or
 newer. Other architectures and Python versions need a compatible `jax-xc`
@@ -268,6 +269,48 @@ builds need an LP64 BLAS development library, such as `libblas-dev` or
 pip install .
 pip install '.[model]'
 ```
+
+### NVIDIA GPU installation on Linux
+
+The CPU distribution and the optional `gradscf-cuda` kernel package have
+separate wheels. The GPU package adds CUDA AO and Becke grids, direct J/K,
+RI and ERI slabs. An existing JAX CUDA installation alone does not add
+those kernels. Both packages must come from the same GradSCF release.
+
+For this checkout, install both projects together. Choose **one** of these
+commands. The CUDA extra selects the JAX runtime. The local `./cuda`
+project supplies the matching native plugin before it is available on PyPI.
+
+```sh
+python -m pip install '.[cuda12]' ./cuda
+python -m pip install '.[cuda12,model]' ./cuda
+python -m pip install '.[cuda13]' ./cuda
+```
+
+For a wheelhouse containing both matching distributions, use
+`python -m pip install --find-links /path/to/wheels 'gradscf[cuda12]'`.
+Use a clean environment when switching JAX CUDA major versions.
+On machines that already have a suitable GPU-enabled JAX, the hybrid
+CPU-integral/GPU-SCF configuration can use just the base GradSCF package.
+
+| JAX extra | Linux driver family | Hardware and toolkit |
+|---|---|---|
+| `cuda12` | 525 or newer | Use this for V100 or mixed-generation clusters. Prefer CUDA Toolkit 12.8 or 12.9 for native RTX 5090 code. |
+| `cuda13` | 580 or newer | Requires SM 7.5 or newer and a Python version supported by JAX 0.8.1+. V100 is excluded. |
+
+These are JAX driver floors. Actual support depends on the GPU, compiled
+targets and linked components. See [JAX installation](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu)
+and [NVIDIA minor version compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html).
+The CUDA version in `nvidia-smi` describes driver capability. Use
+`nvcc --version` to check the compiler chosen for source builds.
+
+Building the plugin locally requires CMake 3.20+, a compatible host compiler
+and NVIDIA Toolkit 12.1 or later. The default build uses multiple GPU
+architectures supported by that compiler. For a smaller local build set
+`GRADSCF_CUDA_ARCHITECTURES='80;90'` or a single numeric SM. See the
+[CUDA installation guide](cuda/README.md) for compiler selection and a
+strict-device smoke test. Use `JAX_PLATFORMS=cpu` to force CPU execution
+and bypass plugin loading.
 
 Source installs compile the bundled integral library into a platform wheel.
 Editable installs (`pip install -e .`) build the library for the editable

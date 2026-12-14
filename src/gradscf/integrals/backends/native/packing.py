@@ -4,36 +4,64 @@ Nuclear atoms and floating basis-center atoms have independent storage.
 """
 from dataclasses import replace
 from functools import partial
+from math import gamma
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from ...basis.types import check_parameter_shapes
-from ...basis.normalization import normalized_shell_coefficients
+from ...basis.normalization import _normalized_radial, normalized_shell_coefficients
 
 
-@partial(jax.jit, static_argnums=0)
-def _normalized_data(topology, parameters, origin):
-    """Batch equal shell shapes, then restore the static libcint shell order."""
+def _templates(topology, parameters):
+    """Pass shared immutable shell leaves only once across the JIT boundary.
+
+    Only identical objects are shared. AD supplies distinct tracers for
+    independent parameters, even when their initial values are identical.
+    """
+    slots = {}
+    labels, exponents, coefficients, order = [], [], [], []
+    for l, a, c in zip(topology.angular_momenta, parameters.exponents, parameters.coefficients):
+        key = l, id(a), id(c)
+        if key not in slots:
+            slots[key] = len(labels)
+            labels.append(l)
+            exponents.append(a)
+            coefficients.append(c)
+        order.append(slots[key])
+    return (tuple(labels), tuple(order)), tuple(exponents), tuple(coefficients)
+
+
+def _shell_data(layout, exponents, coefficients):
+    """Batch by radial shape, including distinct angular momenta, then expand."""
+    labels, order = layout
     groups = {}
-    for i, key in enumerate(zip(topology.angular_momenta, topology.primitive_counts,
-                                topology.contraction_counts)):
-        groups.setdefault(key, []).append(i)
+    for i, c in enumerate(coefficients):
+        groups.setdefault(c.shape, []).append(i)
     chunks = []
-    offsets = [None] * len(parameters.exponents)
+    offsets = [None] * len(labels)
     start = 0
-    for (l, nprim, nctr), indices in groups.items():
-        alpha = jnp.stack([parameters.exponents[i] for i in indices])
-        raw = jnp.stack([parameters.coefficients[i] for i in indices])
-        normalized = jax.vmap(normalized_shell_coefficients, in_axes=(None, 0, 0))(l, alpha, raw)
+    for (nprim, nctr), indices in groups.items():
+        alpha = jnp.stack([exponents[i] for i in indices])
+        raw = jnp.stack([coefficients[i] for i in indices])
+        powers = [labels[i]+1.5 for i in indices]
+        dtype = jnp.result_type(alpha, 1.)
+        normalized = jax.vmap(_normalized_radial)(
+            alpha, raw, jnp.asarray(powers, dtype),
+            jnp.asarray([gamma(n) for n in powers], dtype))
         chunks.append(jnp.concatenate((alpha[:, None, :], normalized.swapaxes(1, 2)), axis=1).ravel())
         width = nprim*(1+nctr)
         for i in indices:
             offsets[i] = np.arange(start, start+width, dtype=np.int32)
             start += width
-    shells = jnp.concatenate(chunks)[np.concatenate(offsets)]
-    return _environment(parameters, (shells,), origin)
+    return jnp.concatenate(chunks)[np.concatenate([offsets[i] for i in order])]
+
+
+@partial(jax.jit, static_argnums=0)
+def _normalized_data(layout, exponents, coefficients, coords, centers, origin):
+    packed = _shell_data(layout, exponents, coefficients)
+    return _environment(coords, centers, (packed,), origin)
 
 
 def pack(plan, parameters, *, origin=None):
@@ -43,10 +71,11 @@ def pack(plan, parameters, *, origin=None):
     permits floating centers without spuriously moving nuclear potentials.
     """
     check_parameter_shapes(plan.topology, parameters)
-    return plan.atm, plan.bas, _normalized_data(plan.topology, parameters, origin)
+    return plan.atm, plan.bas, _normalized_data(
+        *_templates(plan.topology, parameters), parameters.nuclear_coords, parameters.centers, origin)
 
 
-def _environment(parameters, shells, origin):
+def _environment(coords, centers, shells, origin):
     # build_tables lays out header, all coordinates, then consecutive
     # (exponents, contraction-major coefficients) pairs without padding.
     if not jax.config.x64_enabled:
@@ -57,14 +86,44 @@ def _environment(parameters, shells, origin):
         if origin.shape != (3,):
             raise ValueError("Integral origin must have shape (3,).")
         env = env.at[1:4].set(origin)
-    return jnp.concatenate((env, parameters.nuclear_coords.ravel(), parameters.centers.ravel(),
+    return jnp.concatenate((env, coords.ravel(), centers.ravel(),
                             *shells), dtype=jnp.float64)
 
 
 def pack_environment(plan, parameters, coefficients, *, origin=None):
     check_parameter_shapes(plan.topology, parameters)
     shells = (v for a, c in zip(parameters.exponents, coefficients) for v in (a, c.T.ravel()))
-    return plan.atm, plan.bas, _environment(parameters, shells, origin)
+    return plan.atm, plan.bas, _environment(parameters.nuclear_coords, parameters.centers, shells, origin)
+
+
+@partial(jax.jit, static_argnums=(0, 5))
+def _separated_data(layout, exponents, coefficients, coords, centers, with_one):
+    """Normalize once for independent direct AD operands and optional device S/T/V."""
+    packed = _shell_data(layout, exponents, coefficients)
+    offset = 0
+    alpha, coeff = [], []
+    for slot in layout[1]:
+        n, k = coefficients[slot].shape
+        alpha.extend(range(offset, offset+n))
+        coeff.extend(range(offset+n, offset+n*(k+1)))
+        offset += n*(k+1)
+    # Live data in ENV would introduce spurious basis tangents. In particular
+    # gather exponents from their own leaves, independently of coefficients.
+    static = np.zeros(offset, dtype=np.float64)
+    static[alpha] = 1.
+    if with_one:
+        one = _environment(coords, centers, (packed,), None)
+        coords, centers = jnp.zeros_like(coords), jnp.zeros_like(centers)
+    env = _environment(coords, centers, (jnp.asarray(static),), None)
+    inputs = env, packed[np.asarray(coeff, np.int32)], jnp.concatenate([exponents[i] for i in layout[1]])
+    return (inputs, one) if with_one else inputs
+
+
+def direct_and_one_electron(plan, parameters):
+    """Return the direct operands and the fully populated one-electron ENV."""
+    check_parameter_shapes(plan.topology, parameters)
+    return _separated_data(*_templates(plan.topology, parameters),
+                           parameters.nuclear_coords, parameters.centers, True)
 
 
 def coefficient_data(plan, parameters, *, active_shells=None, separate_exponents=False):
@@ -79,6 +138,9 @@ def coefficient_data(plan, parameters, *, active_shells=None, separate_exponents
     count = len(plan.bas) if active_shells is None else int(active_shells)
     if not 0 < count <= len(plan.bas):
         raise ValueError("Invalid active coefficient shell count.")
+    if separate_exponents and count == len(plan.bas):
+        return plan.atm, plan.bas, *_separated_data(
+            *_templates(plan.topology, parameters), parameters.nuclear_coords, parameters.centers, False)
     normalized = tuple(normalized_shell_coefficients(l, a, c)
                        for l, a, c in zip(plan.topology.angular_momenta,
                                          parameters.exponents, parameters.coefficients))

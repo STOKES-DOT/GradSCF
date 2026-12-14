@@ -197,7 +197,7 @@ def _reject_basis(primals, tangents):
     raise NotImplementedError("Native geometry AD does not yet support basis exponent/coefficient derivatives")
 
 
-def _early_transform(plan, batch, keys, cs, atm, bas, env, coords, cart):
+def _early_transform(plan, batch, keys, cs, atm, bas, env, coords, cart, integral_device):
     """Share each batch of rank-one densities across the requested blocks."""
     (i, j), actions, triangular, count = plan
     ni, nj = cs[i].shape[1], cs[j].shape[1]
@@ -213,7 +213,7 @@ def _early_transform(plan, batch, keys, cs, atm, bas, env, coords, cart):
     def project(index):
         densities = cs[i].T[rows[index], :, None] * cs[j].T[cols[index], None, :]
         jk = direct_jk(atm, bas, _fixed_env(env), densities, coordinates=coords, cart=cart,
-                       with_j=(False in modes), with_k=(True in modes))
+                       with_j=(False in modes), with_k=(True in modes), integral_device=integral_device)
         result = []
         for key, (exchange, order) in zip(keys, actions):
             left, right = (cs[key[leg]] for leg in order[2:])
@@ -300,7 +300,9 @@ def transform_eri_blocks(coefficients, requests, basis, *, max_memory, reserved_
     sizes = tuple(c.shape[1] for c in coefficients)
     keys = tuple(dict.fromkeys(r for r in canonical if all(sizes[i] for i in r)))
     device = array_device(*original, coords)
-    early = _early_plan(top, sizes, keys)
+    # Hybrid keeps shell evaluation on CPU even when MO columns live on GPU.
+    allow_cuda = basis.integral_device != "cpu"
+    early = _early_plan(top, sizes, keys) if allow_cuda else None
     if early and _early_cuda(device):
         available = _remaining_bytes(basis, coefficients, arrays, env, coords, max_memory, canonical, reserved_bytes)
         batch = _early_batch(basis, sizes, early[-1], available)
@@ -308,7 +310,7 @@ def transform_eri_blocks(coefficients, requests, basis, *, max_memory, reserved_
         batch = 0
     # A slab may lift the small coefficient spaces once instead of
     # transforming every spherical window. Direct J/K handles its own lift.
-    if not batch and not top.cart and 1 < max(top.angular_momenta) <= 4:
+    if allow_cuda and not batch and not top.cart and 1 < max(top.angular_momenta) <= 4:
         from gradscf.integrals._native import register_integrals
         from gradscf.integrals.backends.native.autodiff.libintx_slab import supports_slab
 
@@ -337,7 +339,8 @@ def transform_eri_blocks(coefficients, requests, basis, *, max_memory, reserved_
                              for c, dtype in zip(coefficients, dtypes))
     coefficients = tuple(jnp.asarray(c, dtype=jnp.float64) for c in coefficients)
     if batch:
-        return restore(_early_transform(early, batch, keys, coefficients, atm, bas, env, coords, top.cart))
+        return restore(_early_transform(early, batch, keys, coefficients, atm, bas, env, coords,
+                                        top.cart, basis.integral_device))
     if lift:
         from gradscf.integrals.basis.representation import cartesian_to_spherical
         t = cartesian_to_spherical(top)
@@ -359,7 +362,7 @@ def transform_eri_blocks(coefficients, requests, basis, *, max_memory, reserved_
                                   r_start, r_stop, 0, nshell), dtype=jnp.int32)
             block = evaluate_eri_slab(atm, bas, env, coords, bounds,
                                       (nao, nq, nr, nao),
-                                      cart=top.cart or lift)
+                                      cart=top.cart or lift, integral_device=basis.integral_device)
             first = {i: jnp.einsum('pqrs,pP->Pqrs', block, cs[i], precision='highest')
                      for i in first_keys}
             second = {(i, k): jnp.einsum('Pqrs,sS->PqrS', first[i], cs[k],

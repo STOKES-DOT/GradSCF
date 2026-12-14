@@ -36,11 +36,14 @@ def _pack_error(error):
 
 def solve_scf(initial_state, *, evaluate, diagonalize, density_from_coeff,
               diis_error, orbital_gradient, config=None, shift_fock=None,
-              initial_last_fock=None, energy_change=None):
+              initial_last_fock=None, energy_change=None, prepare=None):
     """Converge a matrix fixed point with DIIS, preserving explicit AD.
 
     ``evaluate(D,C,eps,previous)`` returns ``(energy,raw_fock,aux)``; previous
     is a state for incremental builds and None for a fresh convergence check.
+    Optional prepare(D,C,eps) computes a fifth argument for evaluate once
+    per trial state. Incremental and fresh evaluations of the same orbitals
+    may share this data. It is never carried to a different trial state.
     A failed fresh check switches subsequent advances to the full evaluator;
     those advances already supply their physical certificate without a repeat.
     ``diis_error(fock,state)`` may return a real or complex array. Complex errors
@@ -78,6 +81,10 @@ def solve_scf(initial_state, *, evaluate, diagonalize, density_from_coeff,
             energy_only=cfg.energy_only, has_prior_cycle=old.cycles > 0)
         return metrics, passed & finite_state(state)
 
+    def bind_evaluation(dm, coeff, eps):
+        shared = () if prepare is None else (prepare(dm, coeff, eps),)
+        return lambda previous: evaluate(dm, coeff, eps, previous, *shared)
+
     def advance(old):
         damp = ((old.cycles < cfg.fock_damping_cycles)
                 & ((old.cycles > 0) | (not cfg.skip_first_fock_damping)))
@@ -98,16 +105,17 @@ def solve_scf(initial_state, *, evaluate, diagonalize, density_from_coeff,
             active = jnp.asarray(True) if cfg.density_damping == "all" else count < 2
             mixing = jnp.where(active, jnp.asarray(cfg.damping, dtype=dtype), 0.)
             density = (1-mixing)*density+mixing*old.state.density
+        build = bind_evaluation(density, coeff, energies)
         full_tail = jnp.asarray(False)
         if cfg.refresh_on_convergence and cfg.conv_tol > 0:
             # A prior fresh failure starts a permanent full-evaluator tail.
             # The seed is fresh too, so exclude cycle zero from this transition.
             full_tail = old.state_is_fresh & (old.cycles > 0)
             energy, raw_fock, aux = jax.lax.cond(full_tail,
-                lambda _: evaluate(density, coeff, energies, None),
-                lambda _: evaluate(density, coeff, energies, old.state), None)
+                lambda _: build(None),
+                lambda _: build(old.state), None)
         else:
-            energy, raw_fock, aux = evaluate(density, coeff, energies, old.state)
+            energy, raw_fock, aux = build(old.state)
         state = SCFState(density, coeff, energies, energy, raw_fock, aux)
         rms = jnp.sqrt(jnp.mean(jnp.abs(density-old.state.density)**2))
         metrics, passed = assess(old, state, rms)
@@ -121,7 +129,7 @@ def solve_scf(initial_state, *, evaluate, diagonalize, density_from_coeff,
                 & (metrics.gradient < cfg.conv_tol_grad))
             refreshed = ~full_tail & (passed | ready)
             def refresh(_):
-                energy, fock, aux = evaluate(density, coeff, energies, None)
+                energy, fock, aux = build(None)
                 fresh = SCFState(density, coeff, energies, energy, fock, aux)
                 fresh_metrics, fresh_passed = assess(old, fresh, rms)
                 return fresh, fresh_metrics, fresh_passed
@@ -168,7 +176,7 @@ def solve_scf(initial_state, *, evaluate, diagonalize, density_from_coeff,
         # A consumer may select a different historical best state. Certify its
         # values once before returning it; this is not another main advance.
         def refresh_best(state):
-            energy, fock, aux = evaluate(state.density, state.mo_coeff, state.mo_energy, None)
+            energy, fock, aux = bind_evaluation(state.density, state.mo_coeff, state.mo_energy)(None)
             return state._replace(energy=energy, fock=fock, aux=aux)
         needed = valid_best & ~final.best_is_fresh
         best = jax.lax.cond(needed, refresh_best, lambda state: state, best)

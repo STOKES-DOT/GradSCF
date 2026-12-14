@@ -86,6 +86,24 @@ def _screening_memory_bytes(nk, ngrid, nmo, nocc, ntarget, norbs, nw, backend):
     return retained+orbitals+current_ov+fft_block+real_solve+pairing
 
 
+def _transition_axis(gram, differences, projected, diagonal, freqs, nk, config, q0_data):
+    """Screen projected vertices for one momentum block, including Wc(0)."""
+    flat = projected.reshape(gram.shape[0], -1)
+
+    def at_frequency(omega):
+        weights = _transition_weights(omega, differences, nk)
+        solved = solve_transition_screening(gram, weights, flat, config=config)
+        value = (jnp.sum(flat.conj()*solved.solution, axis=0)/nk).reshape(projected.shape[1:])
+        if q0_data is None:
+            return value, None, None, solved.converged
+        qij, q_abs, volume = q0_data
+        correction = transition_head_wing(gram, weights, jnp.asarray(qij).reshape(-1),
+            diagonal, q_abs, volume, nkpts=nk, config=config)
+        return value, correction.head, correction.wings, solved.converged & correction.converged
+
+    return jax.lax.map(at_frequency, freqs)
+
+
 def _screened_transition_kpoints(inputs, c_k, e_k, nocc, table, mesh, freqs,
                                  orbs, targets, config, max_memory_bytes, fc_q0):
     """Stream G-space factors by q/ki; retain only Gram/projection/frequency data."""
@@ -114,27 +132,58 @@ def _screened_transition_kpoints(inputs, c_k, e_k, nocc, table, mesh, freqs,
         # No G-space arrays may remain alive through the QP root iteration.
         jax.block_until_ready((gram, projected))
         del factors, transition, pair, projections
-        flat = projected.reshape(rank, -1)
         diagonal = jnp.stack([projected[:, kpos, p, ppos]
             for kpos in range(len(targets)) for ppos, p in enumerate(orbs)], axis=1)
-        def at_frequency(omega):
-            weights = _transition_weights(omega, differences, nk)
-            solved = solve_transition_screening(gram, weights, flat, config=config)
-            value = (jnp.sum(flat.conj()*solved.solution, axis=0)/nk).reshape(len(targets), nmo, len(orbs))
-            if fc_q0 is None or q != zero_q:
-                return value, None, None, solved.converged
-            qij, q_abs, volume = fc_q0
-            correction = transition_head_wing(gram, weights, jnp.asarray(qij).reshape(-1),
-                diagonal, q_abs, volume, nkpts=nk, config=config)
-            return value, correction.head, correction.wings.reshape(len(targets), len(orbs)), solved.converged & correction.converged
-        values, d00, dp0, valid = jax.lax.map(at_frequency, freqs)
+        values, d00, dp0, valid = _transition_axis(
+            gram, differences, projected, diagonal, freqs, nk, config,
+            fc_q0 if q == zero_q else None)
         if not bool(jnp.all(valid)):
             raise RuntimeError("A reduced imaginary-frequency screening solve failed its true residual check")
         interactions.append(values)
         blocks.append(dict(gram=gram, differences=differences, projected=projected))
         if fc_q0 is not None and q == zero_q:
-            head, wings = d00, dp0
+            head, wings = d00, dp0.reshape(len(freqs), len(targets), len(orbs))
     return blocks, interactions, head, wings
+
+
+def _transition_residue_block(omega, energies, ef, eta, nk, config, gram, differences,
+                              projected, static, occupation_sign, p, q0_data, del_static):
+    """One q contribution to a diagonal retarded self-energy, including signed subtraction."""
+    if static is None:
+        above = omega > ef
+        mask = jnp.where(above, (energies < omega) & (energies > ef),
+                         (energies > omega) & (energies < ef))
+        signed = jax.lax.stop_gradient(jnp.where(above, 1., -1.) * mask)
+        static = jnp.zeros_like(energies, dtype=jnp.complex128)
+    else:
+        signed = _static_residue_weights(omega, energies, ef, occupation_sign)
+        if q0_data is not None and del_static is None:
+            raise NotImplementedError('Static q0 subtraction requires matching head/wing cache')
+    # Inactive lanes can coincide with a bare pole under an outer vmap.
+    frequencies = jnp.where(signed != 0, jnp.abs(energies-omega), 0.)
+
+    def at_pole(args):
+        weight, frequency, pair, cached = args
+        def evaluate(_):
+            weights = _transition_weights(frequency, differences, nk, eta)
+            solved = solve_transition_screening(gram, weights, pair, config=config)
+            return weight*(jnp.vdot(pair, solved.solution)-nk*cached)
+        return jax.lax.cond(weight != 0, evaluate,
+            lambda _: jnp.zeros((), dtype=jnp.complex128), operand=None)
+
+    values = jax.lax.map(at_pole, (signed, frequencies, projected.T, static))
+    total = jnp.sum(values)/nk
+    if q0_data is not None:
+        qij, q_abs, volume = q0_data
+        def evaluate_head(_):
+            weights = _transition_weights(frequencies[p], differences, nk, eta)
+            correction = transition_head_wing(gram, weights, jnp.asarray(qij).reshape(-1),
+                projected[:, p], q_abs, volume, nkpts=nk, config=config)
+            value = correction.head+correction.wings
+            return signed[p]*(value if del_static is None else value-del_static)
+        total += jax.lax.cond(signed[p] != 0, evaluate_head,
+            lambda _: jnp.zeros((), dtype=jnp.complex128), operand=None)
+    return total
 
 
 def _sigma_residue_transition(omega, p, ppos, kn, kpos, e_k, blocks, table,
@@ -142,53 +191,16 @@ def _sigma_residue_transition(omega, p, ppos, kn, kpos, e_k, blocks, table,
                               occupation_sign=None, del_w_static=None):
     """Reduced q blocks, with matching signed static residues when supplied."""
     inverse = np.argsort(table, axis=0)
-    above = omega > ef
-    sign = jax.lax.stop_gradient(jnp.where(above, 1., -1.))
+    zero_q = (None if q0_data is None else
+              int(np.flatnonzero(np.all(table == np.arange(nk)[:, None], axis=0))[0]))
     total = jnp.zeros((), dtype=jnp.complex128)
     for q, block in enumerate(blocks):
-        km = int(inverse[kn, q])
-        energies = e_k[km]
-        mask = jax.lax.stop_gradient(jnp.where(above,
-            (energies < omega) & (energies > ef), (energies > omega) & (energies < ef)))
-        frequencies = jnp.abs(energies-omega)
-        pairs = block["projected"][:, kpos, :, ppos].T
-        signed = (sign*mask.astype(jnp.float64) if w_static is None else
-                  _static_residue_weights(omega, energies, ef, occupation_sign))
-        static = (jnp.zeros_like(energies, dtype=jnp.complex128) if w_static is None else
-                  nk*w_static[q][kpos, :, ppos])
-        def at_pole(args):
-            weight, frequency, projected, cached = args
-            def evaluate(_):
-                weights = _transition_weights(frequency, block["differences"], nk, eta)
-                solved = solve_transition_screening(block["gram"], weights, projected, config=config)
-                return weight*(jnp.vdot(projected, solved.solution)-cached)
-            # A zero-weight pole is not evaluated, including bare response
-            # poles of an inactive intermediate state at eta=0.
-            return jax.lax.cond(weight != 0, evaluate,
-                lambda _: jnp.zeros((), dtype=jnp.complex128), operand=None)
-        values = jax.lax.map(at_pole, (signed, frequencies, pairs, static))
-        total += jnp.sum(values)/nk
-    if q0_data is not None:
-        qij, q_abs, volume = q0_data
-        zero_q = int(np.flatnonzero(np.all(table == np.arange(nk)[:, None], axis=0))[0])
-        block = blocks[zero_q]
-        km = int(inverse[kn, zero_q])
-        energy = e_k[km][p]
-        selected = jax.lax.stop_gradient(jnp.where(above,
-            (energy < omega) & (energy > ef), (energy > omega) & (energy < ef)))
-        weight = (sign*selected.astype(jnp.float64) if w_static is None else
-                  _static_residue_weights(omega, jnp.asarray([energy]), ef,
-                      None if occupation_sign is None else occupation_sign[p:p+1])[0])
-        if w_static is not None and del_w_static is None:
-            raise NotImplementedError('Static q0 subtraction requires matching head/wing cache')
-        def evaluate_head(_):
-            weights = _transition_weights(jnp.abs(energy-omega), block["differences"], nk, eta)
-            correction = transition_head_wing(block["gram"], weights, jnp.asarray(qij).reshape(-1),
-                block["projected"][:, kpos, p, ppos], q_abs, volume, nkpts=nk, config=config)
-            value = correction.head+correction.wings
-            return weight*(value if w_static is None else value-del_w_static[kpos, ppos])
-        total += jax.lax.cond(weight != 0, evaluate_head,
-            lambda _: jnp.zeros((), dtype=jnp.complex128), operand=None)
+        energies = e_k[int(inverse[kn, q])]
+        total += _transition_residue_block(
+            omega, energies, ef, eta, nk, config, block["gram"], block["differences"],
+            block["projected"][:, kpos, :, ppos], None if w_static is None else w_static[q][kpos, :, ppos],
+            occupation_sign, p, q0_data if q == zero_q else None,
+            None if del_w_static is None else del_w_static[kpos, ppos])
     return total
 
 

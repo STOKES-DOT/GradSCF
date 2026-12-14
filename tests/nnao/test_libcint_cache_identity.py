@@ -64,7 +64,7 @@ def test_fixed_signature_tracks_actual_loaded_native_library_bytes(native_file, 
     n = topology.nao
     archive = write_fixed_cache(tmp_path/"old-cache.npz", legacy_key,
         np.eye(n), np.eye(n), np.ones((1, n*(n+1)//2)))
-    with pytest.raises(ValueError, match="(?i)rebuild|regenerat|recomput|重建"):
+    with pytest.raises(ValueError, match="(?i)rebuild|regenerat|recomput"):
         read_fixed_cache(archive, _signature(*args), "host")
 
 

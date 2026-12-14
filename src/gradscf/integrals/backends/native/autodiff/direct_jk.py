@@ -18,7 +18,7 @@ from .common import batch_product, register_cpu_product, register_target_batch
 
 @lru_cache(maxsize=32)
 def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, cutoff=0.,
-                      private_output_bytes=None):
+                      private_output_bytes=None, integral_device="auto"):
     from ..jk import _density_transpose, _private_output_limit, _zero_basis_tangent
 
     quota = _private_output_limit(private_output_bytes)
@@ -27,7 +27,8 @@ def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, 
     basis = np.asarray(basis_key, dtype=np.int32)
     nops = int(with_j) + int(with_k)
     products, adjoints = {}, {}
-    cuda_rule = cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k)
+    cuda_rule = cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k,
+                             strict=integral_device == "gpu")
 
     for order in (1, 2):
         push = core.Primitive(f"gradscf_direct_jk_geometry_order{order}_jvp")
@@ -71,10 +72,10 @@ def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, 
 
         register_cpu_product(push, partial(call, False, order),
                              lambda env, density, *vectors: (nops, *density.shape),
-                             cuda_rule=partial(cuda_rule, False))
+                             cuda_rule=partial(cuda_rule, False), integral_device=integral_device)
         register_cpu_product(pull, partial(call, True, order),
                              lambda env, density, *vectors: (*vectors[-1].shape[:-4], *env.shape),
-                             cuda_rule=partial(cuda_rule, True))
+                             cuda_rule=partial(cuda_rule, True), integral_device=integral_device)
         for primitive in (push, pull):
             batching.primitive_batchers[primitive] = partial(batch_product, primitive)
 
@@ -89,7 +90,8 @@ def geometry_products(atoms_key, basis_key, cart, with_j, with_k, *, workers=1, 
             if order == 2:
                 # Permit instantiated closure zeros, but no genuine third
                 # coordinate derivative. This guard has its own linear rule.
-                zero = _zero_basis_tangent("Native direct J/K third geometry derivatives are not supported").bind(denv)
+                zero = _zero_basis_tangent("Native direct J/K third geometry derivatives are not supported",
+                                           strict=integral_device == "gpu").bind(denv)
                 terms.append(jnp.zeros_like(primal) + zero)
             else:
                 terms.append(family[2].bind(env, density, reference, denv, *vectors))

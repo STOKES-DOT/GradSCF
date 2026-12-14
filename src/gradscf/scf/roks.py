@@ -262,7 +262,8 @@ class ROKS(_BaseKS):
     def _ro_controls(self):
         return dict(max_cycle=self.max_cycle, conv_tol=self.conv_tol,
                     conv_tol_density=self.conv_tol_density, conv_tol_grad=self.conv_tol_grad,
-                    damping=self.damp, level_shift=self.level_shift, max_memory=self.max_memory,
+                    damping=self.damp, level_shift=self.level_shift,
+                    max_memory=self.execution_plan.compute_memory, execution_plan=self.execution_plan,
                     jk_backend=self.jk_backend, direct_scf_tol=self.direct_scf_tol,
                     direct_scf_workers=self.direct_scf_workers,
                     grid_block_size=self.grid_block_size, grid_max_memory=self.grid_max_memory)
@@ -274,28 +275,23 @@ class ROKS(_BaseKS):
         self._configure_jax_cache()
         self.converged = False
         cfg = self._config()
-        inputs = build_uks_integral_inputs(
-            atom=self._spec(), basis=self.mol.basis, config=cfg, xc_spec=self.xc,
-            unit=self.mol.unit, charge=self.mol.charge, spin=self.mol.spin, cart=self.mol.cart,
-            grids_level=self.grids_level, max_l=self.max_l,
-            integral_backend=self.integral_backend, grid_ao_backend=self.grid_ao_backend,
-            libcint_geometry_grad_policy=self.geometry_grad_policy,
-            init_guess=self.init_guess, chkfile=self.chkfile, init_guess_sap_basis=self.sap_basis,
-            init_guess_chkfile_project=self.init_guess_chkfile_project, verbose=self.mol.verbose,
-        )
-        kwargs = dict(overlap=inputs.overlap, hcore=inputs.hcore, eri=inputs.eri,
-                      ao=inputs.ao, ao_deriv1=inputs.ao_deriv1, grid_weights=inputs.grid_weights,
-                      grid_ao=inputs.grid_ao, direct_basis=inputs.direct_basis,
-                      nuclear_repulsion=inputs.nuclear_repulsion,
-                      init_density_alpha=inputs.init_density_alpha,
-                      init_density_beta=inputs.init_density_beta)
-        if self.execution_device != "auto":
-            from ..tools.device import resolve_execution_device
-            device = resolve_execution_device(self.execution_device)
-            kwargs = jax.tree_util.tree_map(
-                lambda a: jax.device_put(a, device), kwargs,
+        with self._preparation_inputs(self._spec(), cfg) as (spec, mol, init_guess):
+            inputs = build_uks_integral_inputs(
+                atom=spec, basis=mol.basis, config=cfg, xc_spec=self.xc,
+                unit=mol.unit, charge=mol.charge, spin=mol.spin, cart=mol.cart,
+                grids_level=self.grids_level, max_l=self.max_l,
+                integral_backend=self.integral_backend, grid_ao_backend=self.grid_ao_backend,
+                libcint_geometry_grad_policy=self.geometry_grad_policy,
+                init_guess=init_guess, chkfile=self.chkfile, init_guess_sap_basis=self.sap_basis,
+                init_guess_chkfile_project=self.init_guess_chkfile_project, verbose=mol.verbose,
             )
-        result = run_roks_from_integrals(**kwargs, nalpha=inputs.nalpha, nbeta=inputs.nbeta, config=cfg)
+            kwargs = dict(overlap=inputs.overlap, hcore=inputs.hcore, eri=inputs.eri,
+                          ao=inputs.ao, ao_deriv1=inputs.ao_deriv1, grid_weights=inputs.grid_weights,
+                          grid_ao=inputs.grid_ao, direct_basis=inputs.direct_basis,
+                          nuclear_repulsion=inputs.nuclear_repulsion,
+                          init_density_alpha=inputs.init_density_alpha,
+                          init_density_beta=inputs.init_density_beta)
+            result = run_roks_from_integrals(**kwargs, nalpha=inputs.nalpha, nbeta=inputs.nbeta, config=cfg)
         self.scf_result = result
         self._sync_from_scf_result(result)
         self._scf_inputs = inputs

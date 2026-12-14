@@ -24,73 +24,64 @@ def build_restricted_lowrank_mo_response_action(
     term.
     """
 
+    from ..integrals.molecular.jk import _sum_packed_df
+
+    if include_exchange and k_factors is None:
+        raise ValueError("K low-rank factors are required for hybrid response.")
     alpha = jnp.asarray(hybrid_fraction, dtype=dtype)
-    j_source = jnp.asarray(j_factors, dtype=dtype)
     orbo = jnp.asarray(orbo, dtype=dtype)
     orbv = jnp.asarray(orbv, dtype=dtype)
-    j_ov = jnp.einsum("Qpq,pi,qa->Qia", j_source, orbo, orbv, precision=Precision.HIGHEST)
-    j_vo = jnp.einsum("Qpq,pa,qi->Qai", j_source, orbv, orbo, precision=Precision.HIGHEST)
+    nocc, nvir = orbo.shape[1], orbv.shape[1]
 
-    if include_exchange:
-        if k_factors is None:
-            raise ValueError("K low-rank factors are required for hybrid response.")
-        k_source = jnp.asarray(k_factors, dtype=dtype)
-        k_ov = jnp.einsum("Qpq,pi,qa->Qia", k_source, orbo, orbv, precision=Precision.HIGHEST)
-        k_vo = jnp.einsum("Qpq,pa,qi->Qai", k_source, orbv, orbo, precision=Precision.HIGHEST)
-        k_oo = jnp.einsum("Qpq,pi,qj->Qij", k_source, orbo, orbo, precision=Precision.HIGHEST)
-        k_vv = jnp.einsum("Qpq,pa,qb->Qab", k_source, orbv, orbv, precision=Precision.HIGHEST)
-    else:
-        k_ov = None
-        k_vo = None
-        k_oo = None
-        k_vv = None
+    def prepare(factors, coulomb, exchange):
+        source = jnp.asarray(factors, dtype=dtype)
+        packed = source.ndim == 2
 
-    nocc = int(orbo.shape[1])
-    nvir = int(orbv.shape[1])
+        def project(block):
+            def panel(left, right):
+                return jnp.einsum("Qpq,pi,qj->Qij", block, left, right, precision=Precision.HIGHEST)
+            ov = panel(orbo, orbv)
+            vo = ov.swapaxes(1, 2) if packed else panel(orbv, orbo)
+            return (ov, vo, panel(orbo, orbo) if exchange else None,
+                    panel(orbv, orbv) if exchange else None)
+
+        # Dense DF retains its one-time transform. For packed inputs never
+        # retain Qvv over the full auxiliary space, even for a single RHS.
+        cached = None if packed else project(source)
+
+        def apply(x, bottom_density, bottom_projection):
+            def contract(panels):
+                ov, vo, oo, vv = panels
+                out = jnp.zeros_like(x)
+                if coulomb:
+                    left = ov if bottom_density else vo.swapaxes(1, 2)
+                    right = ov if bottom_projection else vo.swapaxes(1, 2)
+                    rho = 2. * jnp.einsum("Qia,nia->nQ", left, x, precision=Precision.HIGHEST)
+                    out = jnp.einsum("Qia,nQ->nia", right, rho, precision=Precision.HIGHEST)
+                if exchange:
+                    if bottom_density == bottom_projection:
+                        k = jnp.einsum("Qij,Qab,njb->nia", oo, vv, x, precision=Precision.HIGHEST)
+                    else:
+                        k = jnp.einsum("Qaj,Qib,njb->nia", vo, ov, x, precision=Precision.HIGHEST)
+                    out = out - alpha*k
+                return out
+
+            if cached is not None:
+                return contract(cached)
+            return _sum_packed_df(source, orbo.shape[0], jnp.zeros_like(x),
+                                  lambda block: contract(project(block)))
+        return apply
+
+    shared = include_exchange and j_factors is k_factors
+    primary = prepare(j_factors, True, shared)
+    secondary = prepare(k_factors, False, True) if include_exchange and not shared else None
 
     def action(values: Array, *, bottom_density: bool, bottom_projection: bool) -> Array:
-        original_shape = jnp.asarray(values).shape
-        x = jnp.asarray(values, dtype=dtype).reshape(-1, nocc, nvir)
-        density_factor = j_ov if bottom_density else j_vo
-        if bottom_density:
-            rho_aux = 2.0 * jnp.einsum(
-                "Qia,nia->nQ",
-                density_factor,
-                x,
-                precision=Precision.HIGHEST,
-            )
-        else:
-            rho_aux = 2.0 * jnp.einsum(
-                "Qai,nia->nQ",
-                density_factor,
-                x,
-                precision=Precision.HIGHEST,
-            )
-        if bottom_projection:
-            out = jnp.einsum("Qia,nQ->nia", j_ov, rho_aux, precision=Precision.HIGHEST)
-        else:
-            out = jnp.einsum("Qai,nQ->nia", j_vo, rho_aux, precision=Precision.HIGHEST)
-
-        if include_exchange:
-            if bottom_density == bottom_projection:
-                assert k_oo is not None and k_vv is not None
-                k_out = 2.0 * jnp.einsum(
-                    "Qij,Qab,njb->nia",
-                    k_oo,
-                    k_vv,
-                    x,
-                    precision=Precision.HIGHEST,
-                )
-            else:
-                assert k_ov is not None and k_vo is not None
-                k_out = 2.0 * jnp.einsum(
-                    "Qaj,Qib,njb->nia",
-                    k_vo,
-                    k_ov,
-                    x,
-                    precision=Precision.HIGHEST,
-                )
-            out = out - 0.5 * alpha * k_out
-        return out.reshape(original_shape)
+        source = jnp.asarray(values, dtype=dtype)
+        x = source.reshape(-1, nocc, nvir)
+        out = primary(x, bottom_density, bottom_projection)
+        if secondary is not None:
+            out = out + secondary(x, bottom_density, bottom_projection)
+        return out.reshape(source.shape)
 
     return action

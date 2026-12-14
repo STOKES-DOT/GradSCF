@@ -24,6 +24,7 @@ from .builders import (
 )
 from .core import _contains_jax_tracer, _build_density_from_occ, _cache_signature
 from gradscf.scf.inputs.assembly import build_rks_integral_inputs
+from .execution import ExecutionPlan
 from .rks import RKSConfig, RKSResult, run_rks_from_integrals
 from .uks import UKSConfig, UKSResult
 
@@ -41,6 +42,24 @@ def _fresh_scf_like(source, target, **overrides):
                if f.init and f.name not in _SCF_RESULT_FIELDS and hasattr(source, f.name)}
     options.update(overrides)
     return target(**options)
+
+
+@dataclass(frozen=True, eq=False)
+class _DeviceOrbital:
+    """Keep an immutable JAX array as its own snapshot, without a host copy."""
+    value: jax.Array
+
+    def __eq__(self, other):
+        if not isinstance(other, _DeviceOrbital):
+            return False
+        a, b = self.value, other.value
+        if a is b:
+            return True
+        if a.device != b.device or a.shape != b.shape or a.dtype != b.dtype:
+            return False
+        return bool(jnp.array_equal(a.view(jnp.uint8), b.view(jnp.uint8)))
+
+    __hash__ = None
 
 
 @dataclass
@@ -63,7 +82,10 @@ class _BaseKS:
     grid_max_memory: float | None = None
     grid_screen_tol: float = 0.
     max_memory: float = field(default=DEFAULT_MAX_MEMORY_MB, kw_only=True)
-    execution_device: Literal["auto", "cpu", "gpu"] = "auto"
+    execution_device: Literal["auto", "cpu", "gpu", "hybrid"] = "auto"
+    strict_gpu: bool = field(default=False, kw_only=True)
+    max_gpu_memory: float | None = field(default=None, kw_only=True)
+    integral_storage: Literal["auto", "device", "packed", "host"] = field(default="auto", kw_only=True)
     init_guess: Any = "hcore"
     chkfile: str | None = None
     sap_basis: Any | None = None
@@ -91,14 +113,26 @@ class _BaseKS:
             self.grid_max_memory = validate_memory_mb(self.grid_max_memory, name="grid_max_memory")
 
     @property
+    def execution_plan(self) -> ExecutionPlan:
+        """Snapshot the current controls, including later changes to a facade."""
+        return ExecutionPlan(self.execution_device, self.max_memory, self.max_gpu_memory,
+                             self.integral_storage, self.strict_gpu)
+
+    @property
     def integral_backend(self):
         """Read-only provenance; integral engine selection is not a method option."""
         return "libcint"
 
-    def _orbital_signature(self):
+    def _orbital_key(self, value):
         from .reference import _array_signature
 
-        return tuple(None if value is None else _array_signature(value)
+        if ((self.strict_gpu or self.execution_device == "hybrid")
+                and isinstance(value, jax.Array) and not isinstance(value, jax.core.Tracer)):
+            return _DeviceOrbital(value)
+        return _array_signature(value)
+
+    def _orbital_signature(self):
+        return tuple(None if value is None else self._orbital_key(value)
                      for value in (self.mo_coeff, self.mo_occ, self.mo_energy))
 
     def _scf_signature(self, *, spec=None, config=None):
@@ -109,6 +143,7 @@ class _BaseKS:
             self.init_guess, self.chkfile, self.sap_basis, self.init_guess_chkfile_project))
 
     def _molecular_config(self, config_type, **extra):
+        plan = self.execution_plan
         return config_type(
             xc_spec=self._standard_xc_spec(),
             max_cycle=self.max_cycle,
@@ -123,7 +158,7 @@ class _BaseKS:
             only_dfj=self.only_dfj,
             direct_scf_tol=self.direct_scf_tol,
             direct_scf_workers=self.direct_scf_workers,
-            max_memory=self.max_memory,
+            max_memory=plan.compute_memory, execution_plan=plan,
             grid_block_size=self.grid_block_size,
             grid_max_memory=self.grid_max_memory,
             grid_screen_tol=self.grid_screen_tol,
@@ -324,9 +359,15 @@ class _BaseKS:
         self.scf_result = result
         self.reference = None
         self.e_tot = getattr(result, "total_energy", None)
-        orbitals = self._result_orbitals(result)
-        if orbital_device is not None:
-            orbitals = jax.device_put(orbitals, orbital_device)
+        if orbital_device is None and self.execution_device != "auto":
+            orbital_device = self._response_device()
+        if orbital_device is None:
+            orbitals = self._result_orbitals(result)
+        else:
+            # Commit outputs before the caller restores another default device.
+            # This also keeps UHF spin stacking next to the solved orbitals.
+            with jax.default_device(orbital_device):
+                orbitals = jax.device_put(self._result_orbitals(result), orbital_device)
         self.mo_coeff, self.mo_occ, self.mo_energy = orbitals
         self.cycles = getattr(result, "cycles", None)
         self.converged = bool(getattr(result, "converged", True))
@@ -349,17 +390,24 @@ class _BaseKS:
         )
 
     @contextmanager
-    def _preparation_inputs(self, spec):
-        """Place explicit RI and the eager solve together, preserving user arrays."""
-        if getattr(self, 'jk_backend', None) != 'df' or getattr(self, 'auxbasis', None) is None:
+    def _preparation_inputs(self, spec, config=None):
+        """Place live inputs and the solve together without mutating user arrays."""
+        config = self._config() if config is None else config
+        policy = config.execution_plan or self.execution_plan
+        policy.check_scf(config, self.init_guess)
+        if policy.strict_gpu and getattr(self, "compute_local_hfx_features", False):
+            raise NotImplementedError("Strict GPU cannot evaluate local HFX Rinv features")
+        explicit_ri = self.jk_backend == "df" and self.auxbasis is not None
+        if policy.mode == "auto" and not explicit_ri:
             yield spec, self.mol, self.init_guess
             return
         from ..integrals.molecular.density_fitting import _ri_device
 
-        # Complete a solved reference next to its existing inputs, even if
-        # the caller subsequently changed the response destination.
-        factors = getattr(self._scf_inputs, 'df_factors', None)
-        device = getattr(factors, 'device', None) or _ri_device(self._response_device())
+        device = self._response_device()
+        if explicit_ri and policy.integral_device == "auto":
+            # Preserve legacy preparation on hosts without a CUDA RI extension.
+            factors = getattr(self._scf_inputs, "df_factors", None)
+            device = getattr(factors, "device", None) or _ri_device(device)
 
         def put(values):
             return jax.tree_util.tree_map(lambda value: jax.device_put(value, device)
@@ -376,7 +424,7 @@ class _BaseKS:
                 and getattr(self, 'auxbasis', None) is not None):
             # Resolve outside preparation so auto follows the caller.
             return jax.config.jax_default_device or jax.devices()[0]
-        return resolve_execution_device(self.execution_device)
+        return resolve_execution_device(self.execution_plan.compute_device)
 
     def _put_on_requested_device(self, reference: Any) -> Any:
         from ..tools.device import put_molecule_on_device
@@ -396,8 +444,11 @@ class _BaseKS:
         reject_rsh_response(self)
         return self._ensure_reference()
 
-    def _check_reference_source(self, *, allow_unconverged: bool = False,
+    def _check_reference_source(self, *, allow_unconverged: bool = False, allow_host_ri=False,
                                 spec=None, config=None) -> None:
+        from ..integrals.molecular.host_ri import HostRIFactors
+        if not allow_host_ri and isinstance(getattr(self._scf_inputs, "df_factors", None), HostRIFactors):
+            raise NotImplementedError("Host-resident RI cannot export a full reference. Use packed for response export.")
         if self.e_tot is None or (not self.converged and not allow_unconverged):
             raise RuntimeError('Run and converge ground-state SCF before preparing a reference.')
         if self._cached_scf_key is None or self._cached_scf_key != self._scf_signature(spec=spec, config=config):
@@ -457,7 +508,7 @@ class RKS(_BaseKS):
         needs_ao_laplacian = _response_needs_laplacian(config, needs_ao_laplacian)
         device_arrays = (self.execution_device != "auto" or
                          (self.jk_backend == "df" and self.auxbasis is not None))
-        with self._preparation_inputs(spec) as (spec, mol, init_guess):
+        with self._preparation_inputs(spec, config) as (spec, mol, init_guess):
             self._complete_reference_inputs(spec, mol, config, needs_ao_laplacian)
             reference = build_restricted_reference_from_facade(
                 spec,
@@ -482,7 +533,7 @@ class RKS(_BaseKS):
 
     def _build_scf_result(self, spec: MoleculeSpec, *, config=None) -> Any:
         config = self._config() if config is None else config
-        with self._preparation_inputs(spec) as (spec, mol, init_guess):
+        with self._preparation_inputs(spec, config) as (spec, mol, init_guess):
             result, inputs = build_restricted_scf_result_from_facade(
                 spec,
                 **self._build_options(mol, init_guess, config),
@@ -520,6 +571,8 @@ class RKS(_BaseKS):
         self._configure_jax_cache()
         self._reset_scf_result()
         if self._is_external_xc():
+            if self.strict_gpu:
+                raise NotImplementedError("Strict GPU routing cannot certify external XC callbacks")
             return self._run_external_xc()
         spec, config = self._spec(), self._config()
         result = self._build_scf_result(spec, config=config)
@@ -624,7 +677,7 @@ class UKS(_BaseKS):
 
     def _build_scf_result(self, spec: MoleculeSpec, *, config=None) -> Any:
         config = self._config() if config is None else config
-        with self._preparation_inputs(spec) as (spec, mol, init_guess):
+        with self._preparation_inputs(spec, config) as (spec, mol, init_guess):
             result, inputs = build_unrestricted_scf_result_from_facade(
                 spec, **self._build_options(mol, init_guess, config), uks_config=config, return_inputs=True)
         self._scf_inputs = inputs
@@ -633,7 +686,7 @@ class UKS(_BaseKS):
     def _build_reference(self, spec: MoleculeSpec, *, config=None, needs_ao_laplacian=None) -> Any:
         config = self._config() if config is None else config
         needs_ao_laplacian = _response_needs_laplacian(config, needs_ao_laplacian)
-        with self._preparation_inputs(spec) as (spec, mol, init_guess):
+        with self._preparation_inputs(spec, config) as (spec, mol, init_guess):
             self._complete_reference_inputs(spec, mol, config, needs_ao_laplacian)
             return build_unrestricted_reference_from_facade(
                 spec, **self._build_options(mol, init_guess, config), uks_config=config,
@@ -650,6 +703,8 @@ class UKS(_BaseKS):
         self._configure_jax_cache()
         self._reset_scf_result()
         if self._is_external_xc():
+            if self.strict_gpu:
+                raise NotImplementedError("Strict GPU routing cannot certify external XC callbacks")
             return self._run_external_xc()
         spec, config = self._spec(), self._config()
         result = self._build_scf_result(spec, config=config)

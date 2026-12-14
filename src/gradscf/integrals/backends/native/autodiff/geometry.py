@@ -30,7 +30,7 @@ from .common import batch_product, register_cpu_product, register_target_batch
 
 @lru_cache(maxsize=64)
 def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=None, slab_shape=None,
-                       compact_layout=None, ri=None):
+                       compact_layout=None, ri=None, integral_device="auto"):
     # A derivative-only trace can eliminate the opaque bounded primal. Do not
     # rely on that primal's eager implementation to register the FFI handlers.
     register_integrals()
@@ -61,15 +61,18 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
         if bounded or operator != "eri":
             # CUDA can generate eligible ERI slabs on device. Other bounded
             # calls retain the host bridge. Full ERIs remain CPU-only.
+            if ri is not None:
+                from ..density_fitting import register_ri_product
+                suffix = "" if primal else "geometry_vjp" if transpose else "geometry_jvp"
+                return register_ri_product(primitive, call, output_shape, atoms, basis, cart, split,
+                                           layout, shape, suffix=suffix, integral_device=integral_device)
             rule = None
             if slab_shape is not None:
                 from .libintx_slab import cuda_slab_rule
-                rule = partial(cuda_slab_rule, atoms_key, basis_key, cart, shape, transpose)
-            if ri is not None:
-                from ..density_fitting import cuda_ri_rule
-                suffix = "" if primal else "geometry_vjp" if transpose else "geometry_jvp"
-                rule = cuda_ri_rule(atoms, basis, cart, split, layout, shape, suffix=suffix)
-            register_cpu_product(primitive, call, output_shape, cuda_rule=rule)
+                rule = partial(cuda_slab_rule, atoms_key, basis_key, cart, shape, transpose,
+                               strict=integral_device == "gpu")
+            register_cpu_product(primitive, call, output_shape, cuda_rule=rule,
+                                 integral_device=integral_device)
         else:
             primitive.def_impl(call)
             primitive.def_abstract_eval(lambda *args: jax.core.ShapedArray(output_shape(*args), jnp.float64))
@@ -321,22 +324,24 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
     return value
 
 
-def evaluate_ri_geometry(atm, bas, env, coords, nao, naux, split, cart, *, left=None):
+def evaluate_ri_geometry(atm, bas, env, coords, nao, naux, split, cart, *, left=None,
+                         integral_device="auto"):
     """Live 2c metric and either packed or first-leg projected 3c products."""
     from ..density_fitting import _key, _project
 
     atoms, basis = _key(atm), _key(bas)
     origin = jnp.zeros(3, dtype=env.dtype)
     def raw(layout):
-        return _geometry_function("ri", atoms, basis, nao, cart, ri=(layout, split, naux))(
-            env, coords, origin)
+        return _geometry_function("ri", atoms, basis, nao, cart, ri=(layout, split, naux),
+                                  integral_device=integral_device)(env, coords, origin)
 
     metric = raw(2)
     if left is None:
         return metric, raw(3)
     offsets = np.asarray(atm)[:, 1, None] + np.arange(3)
     packed = env.at[offsets].set(coords, unique_indices=True)
-    apply = _project(atoms, basis, cart, split, naux, nao, left.shape[1], False, moving=True)
+    apply = _project(atoms, basis, cart, split, naux, nao, left.shape[1], False, moving=True,
+                     integral_device=integral_device)
     return metric, apply(packed, left)
 
 
@@ -356,11 +361,11 @@ def evaluate_geometry(operator, atm, bas, env, coords, origin, nao, cart=True, *
                               compact_layout=compact_layout)(env, coords, origin)
 
 
-def evaluate_eri_slab(atm, bas, env, coords, bounds, shape, cart=True):
+def evaluate_eri_slab(atm, bas, env, coords, bounds, shape, cart=True, *, integral_device="auto"):
     """Evaluate a dynamic padded ERI shell slab with native coordinate AD.
 
-    Shell bounds remain dynamic operands under JIT; only topology and padded
-    shape select the cached derivative family. Coordinate products through
+    Shell bounds remain dynamic under JIT. Topology, padded shape and the
+    static device policy select the derivative family. Coordinate products through
     second order are supported, with fixed basis ENV and nonnegative omega.
     """
     atoms, basis, env, bounds, shape = _eri_slab_inputs(atm, bas, env, bounds, shape, cart)
@@ -369,5 +374,6 @@ def evaluate_eri_slab(atm, bas, env, coords, bounds, shape, cart=True):
         raise ValueError("Native ERI slab coordinates must be float64 with shape (natm, 3)")
     atoms_key = tuple(tuple(int(x) for x in row) for row in atoms)
     basis_key = tuple(tuple(int(x) for x in row) for row in basis)
-    return _geometry_function("eri", atoms_key, basis_key, 0, cart, slab_shape=shape)(
+    return _geometry_function("eri", atoms_key, basis_key, 0, cart, slab_shape=shape,
+                              integral_device=integral_device)(
         env, coords, jnp.zeros(3, dtype=jnp.float64), bounds)
