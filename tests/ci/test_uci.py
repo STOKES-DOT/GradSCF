@@ -154,5 +154,5 @@ def test_gradscf_open_shell_facade_and_stale_inputs(kind):
     assert float(obj.e_tot) >= float(oracle.e_tot)-1e-10
     from dataclasses import replace
     mf.mol = replace(mf.mol, spin=-1)
-    with pytest.raises(RuntimeError, match="SCF inputs changed"):
+    with pytest.raises(RuntimeError, match="Molecule or SCF configuration changed"):
         ci.UCISD(mf).kernel()

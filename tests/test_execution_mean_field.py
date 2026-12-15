@@ -24,7 +24,7 @@ def _solve(name, xc=None):
     mf = factory(mol, execution_device="gpu" if strict else _MODE, strict_gpu=strict,
                  max_cycle=100, conv_tol=1.e-10, conv_tol_grad=1.e-7, conv_tol_density=1.e-8,
                  direct_scf_tol=0., **options)
-    if os.getenv("GRADSCF_MATRIX_STORAGE") and name not in ("ROHF", "ROKS") and xc != "cam-b3lyp":
+    if os.getenv("GRADSCF_MATRIX_STORAGE") and xc != "cam-b3lyp":
         run_fitted(mf, "def2-universal-jkfit")
     else:
         mf.direct_scf().run()

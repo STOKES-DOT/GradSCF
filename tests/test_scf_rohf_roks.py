@@ -314,8 +314,8 @@ def test_rohf_requires_matching_jk_inputs():
         scf.run_rohf_from_integrals(**inputs, config=scf.ROHFConfig(jk_backend="direct"))
     with pytest.raises(ValueError, match="ERI"):
         scf.run_rohf_from_integrals(**inputs, eri=None)
-    with pytest.raises(NotImplementedError, match="full or direct"):
-        scf.ROHFConfig(jk_backend="df")
+    with pytest.raises(ValueError, match="df_factors"):
+        scf.run_rohf_from_integrals(**inputs, config=scf.ROHFConfig(jk_backend="df"))
 
 
 def test_roks_closed_shell_limit_matches_pyscf_rks():

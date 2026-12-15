@@ -1,12 +1,12 @@
 """Molecular CASCI and CASSCF front ends with common spatial orbitals."""
 
 from dataclasses import dataclass
+from functools import partial
 from numbers import Integral
 from threading import RLock
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from gradscf._cache import array_cache, static_controls
 from gradscf._memory import (
@@ -133,7 +133,7 @@ class CASCI:
         s = jnp.asarray(inputs.overlap)
         if c.ndim != 2 or jnp.iscomplexobj(c):
             raise ValueError("HF source must have real common spatial orbitals")
-        if not np.allclose(np.asarray(c.T @ s @ c), np.eye(c.shape[1]), atol=1e-8, rtol=0):
+        if not jnp.allclose(c.T @ s @ c, jnp.eye(c.shape[1], dtype=c.dtype, device=c.device), atol=1e-8, rtol=0):
             raise ValueError("HF orbitals must be S-orthonormal")
         ncore, unpaired = divmod(int(mf.mol.nelectron) - sum(self.nelecas), 2)
         if ncore < 0 or unpaired:
@@ -162,9 +162,12 @@ class CASCI:
         hcas, gcas, core_energy = transform_active(
             h, c, core=core, active=active, ecore=enuc, max_memory=self.max_memory, reserved_bytes=space.storage_bytes, **ao,
         )
-        state = solve_casci(hcas, gcas, space, ecore=core_energy, config=self.config,
-                            ci0=ci0, max_memory=self.max_memory,
-                            reserved_bytes=tree_storage_bytes(h, c, enuc, ao))
+        solve, budget = partial(solve_casci, operators=space), self.max_memory
+        if self.config.method == "davidson" and static_controls(self.config):
+            solve, budget = _casci_program(space), compiled_memory_mb(budget, c.device)
+        with jax.default_device(c.device):
+            state = solve(hcas, gcas, ecore=core_energy, config=self.config,
+                          ci0=ci0, max_memory=budget, reserved_bytes=tree_storage_bytes(h, c, enuc, ao))
         return state, c, None
 
     def _state(self):
@@ -183,6 +186,13 @@ class CASCI:
         state._check_state()
         spin2 = state.space.graph.spin2
         return spin2 * (spin2 + 2) / 4., spin2 + 1
+
+
+@array_cache(maxsize=8, max_bytes=16_000_000, payload_bytes=lambda _, space: space.storage_bytes)
+def _casci_program(space):
+    """Reuse the fixed-spin Davidson loop without retaining numerical inputs."""
+    return jax.jit(partial(solve_casci, operators=space),
+                   static_argnames=("config", "max_memory", "reserved_bytes"))
 
 
 @array_cache(maxsize=8, max_bytes=16_000_000, payload_bytes=lambda _, space: space.storage_bytes)

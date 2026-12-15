@@ -29,16 +29,25 @@ def build_tda_operator(
     oi, va = np.asarray(space.occupied), np.asarray(space.virtual)
     no, nv = len(space.occupied), len(space.virtual)
     loo = l[:, oi[:, None], oi[None, :]]
-    lov = l[:, oi[:, None], va[None, :]]
     gap = qp[va][None, :] - qp[oi][:, None]
-    kappa = 2.0 if singlet else 0.0
-    # Only diagonal virtual pairs are needed for the Davidson preconditioner.
-    diagonal = gap + kappa * jnp.sum(lov**2, axis=0)
+    # Spin-conserving BSE adds charge exchange once across both spins.
+    diagonal = gap.astype(jnp.result_type(qp, l))
+    if singlet:
+        lov = l[:, oi[:, None], va[None, :]]
+        diagonal = diagonal + 2.0 * jnp.sum(lov**2, axis=0)
+    # With a small occupied space, move the symmetric inverse dielectric
+    # to the occupied side once. Keep one Qoo panel and no screened Qvv.
+    screen_occupied = screening.cholesky is not None and no <= min(nv, block_size)
+    if screen_occupied:
+        loo = apply_static_screening(screening, loo)
+    diag_oo = jnp.diagonal(loo, axis1=1, axis2=2)
     for start in range(0, nv, block_size):
         vb = va[start : start + block_size]
-        screened = apply_static_screening(screening, l[:, vb, vb])
+        pairs = l[:, vb, vb]
+        if not screen_occupied:
+            pairs = apply_static_screening(screening, pairs)
         diagonal = diagonal.at[:, start : start + block_size].add(
-            -jnp.einsum("Pi,Pa->ia", jnp.diagonal(loo, axis1=1, axis2=2), screened)
+            -jnp.einsum("Pi,Pa->ia", diag_oo, pairs)
         )
 
     # Spectral closure conversion lifts inexact leaves, not boolean tracers.
@@ -52,11 +61,13 @@ def build_tda_operator(
         # (naux,nvir,nvir). Rematerialize these temporaries in reverse mode.
         if no * x.shape[-1] <= nv:
             rhs = jnp.einsum("Pab,jbk->Pjak", virtual_pairs, x)
-            screened = solve_static_screening(state, rhs).solution
-            return jnp.einsum("Pij,Pjak->iak", loo, screened)
+            if not screen_occupied:
+                rhs = solve_static_screening(state, rhs).solution
+            return jnp.einsum("Pij,Pjak->iak", loo, rhs)
         # Wide Davidson blocks use fewer RHS by screening a bare pair slab.
         # Auxiliary blocking also bounds the subsequent trial-vector workspace.
-        screened = apply_static_screening(state, virtual_pairs)
+        screened = (virtual_pairs if screen_occupied else
+                    apply_static_screening(state, virtual_pairs))
         out = jnp.zeros((no, virtual_pairs.shape[1], x.shape[-1]), dtype=x.dtype)
         for start in range(0, l.shape[0], block_size):
             partial = jnp.einsum("Pab,jbk->Pjak", screened[start:start+block_size], x)
@@ -65,8 +76,10 @@ def build_tda_operator(
 
     def apply(values):
         x = values.reshape(no, nv, -1)
-        charge = jnp.einsum("Pjb,jbk->Pk", lov, x)
-        y = gap[:, :, None] * x + kappa * jnp.einsum("Pia,Pk->iak", lov, charge)
+        y = gap[:, :, None] * x.astype(jnp.result_type(x, l))
+        if singlet:
+            charge = jnp.einsum("Pjb,jbk->Pk", lov, x)
+            y = y + 2.0 * jnp.einsum("Pia,Pk->iak", lov, charge)
         for start in range(0, nv, block_size):
             pairs = l[:, va[start : start + block_size, None], va[None, :]]
             y = y.at[:, start : start + block_size, :].add(-direct_block(x, pairs))
@@ -84,7 +97,7 @@ def build_tda_operator(
 def build_bse_operators(
     qp_energy, mo_factors, space, screening, *, singlet=True, block_size=16
 ):
-    """Return A/B actions; screened pair factors are never cached.
+    """Return A/B actions with bounded occupied-side screening.
 
     B[ia,jb] = kappa (ia|jb) - W[ib,aj]. Screening is applied after
     contraction with the trial vectors, in bounded occupied-index blocks.
@@ -97,19 +110,23 @@ def build_bse_operators(
     )
     l = jnp.asarray(mo_factors)
     oi, va = np.asarray(space.occupied), np.asarray(space.virtual)
-    no, nv = len(space.occupied), len(space.virtual)
     lov = l[:, oi[:, None], va[None, :]]
-    kappa = 2.0 if singlet else 0.0
-    diagonal = kappa * jnp.sum(lov**2, axis=0).reshape(-1)
+    return a, _build_b_operator(a, lov, space, screening, singlet, block_size)
+
+
+def _build_b_operator(a, lov, space, screening, singlet, block_size):
+    naux, no, nv = lov.shape
+    vertex = lov.reshape(naux, space.size)
+    diagonal = (2.0 * jnp.sum(vertex**2, axis=0) if singlet
+                else jnp.zeros(space.size, dtype=lov.dtype))
     for start in range(0, space.size, block_size):
-        indices = np.arange(start, min(start + block_size, space.size))
-        pairs = l[:, oi[indices // nv], va[indices % nv]]
+        pairs = vertex[:, start : start + block_size]
         screened = apply_static_screening(screening, pairs)
         diagonal = diagonal.at[start : start + block_size].add(
             -jnp.sum(pairs * screened, axis=0)
         )
 
-    screening = replace(screening, valid=screening.valid.astype(jnp.result_type(l, 1.0)))
+    screening = replace(screening, valid=screening.valid.astype(jnp.result_type(lov, 1.0)))
 
     @jax.checkpoint
     def direct_block(x, occupied_virtual_pairs):
@@ -120,29 +137,31 @@ def build_bse_operators(
             return jnp.einsum("Pja,Pijk->iak", lov, screened)
         screened = apply_static_screening(state, occupied_virtual_pairs)
         out = jnp.zeros((occupied_virtual_pairs.shape[1], nv, x.shape[-1]), dtype=x.dtype)
-        for start in range(0, l.shape[0], block_size):
+        for start in range(0, naux, block_size):
             partial = jnp.einsum("Pib,jbk->Pijk", screened[start:start+block_size], x)
             out += jnp.einsum("Pja,Pijk->iak", lov[start:start+block_size], partial)
         return out
 
     def apply(values):
         x = values.reshape(no, nv, -1)
-        charge = jnp.einsum("Pjb,jbk->Pk", lov, x)
-        y = kappa * jnp.einsum("Pia,Pk->iak", lov, charge)
+        if singlet:
+            charge = jnp.einsum("Pjb,jbk->Pk", lov, x)
+            y = 2.0 * jnp.einsum("Pia,Pk->iak", lov, charge)
+        else:
+            y = jnp.zeros_like(x, dtype=jnp.result_type(lov, x))
         for start in range(0, no, block_size):
             y = y.at[start : start + block_size].add(
                 -direct_block(x, lov[:, start : start + block_size])
             )
         return require_converged_derivative(y.reshape(space.size, -1), screening.valid != 0)
 
-    b = LinearOperator(
+    return LinearOperator(
         a.shape,
         a.dtype,
         lambda x: apply(x[:, None])[:, 0],
         diagonal=diagonal,
         matmat=apply,
     )
-    return a, b
 
 
 def _spin_operators(qp, factors, space, screening, *, singlet, block_size, tda):
@@ -158,16 +177,17 @@ def _spin_operators(qp, factors, space, screening, *, singlet, block_size, tda):
     for s, channel in enumerate(space.channels):
         l = jnp.asarray(factors[s])
         oi, va = jnp.asarray(channel.occupied, dtype=int), jnp.asarray(channel.virtual, dtype=int)
-        vertices.append(l[:, oi[:, None], va[None, :]].reshape(l.shape[0], channel.size))
+        lov = l[:, oi[:, None], va[None, :]]
+        vertices.append(lov.reshape(l.shape[0], channel.size))
         if not channel.size:
             blocks.append((None, None))
-        elif tda:
-            blocks.append((build_tda_operator(qp[s], l, channel, screening,
-                singlet=False, block_size=block_size), None))
-        else:
-            blocks.append(build_bse_operators(qp[s], l, channel, screening,
-                singlet=False, block_size=block_size))
+            continue
+        a = build_tda_operator(qp[s], l, channel, screening, singlet=False,
+                               block_size=block_size)
+        b = None if tda else _build_b_operator(a, lov, channel, screening, False, block_size)
+        blocks.append((a, b))
     vertex = jnp.concatenate(vertices, axis=1)
+    exchange_diagonal = jnp.sum(vertex**2, axis=0)
     split = space.channels[0].size
 
     def operator(index):
@@ -181,5 +201,5 @@ def _spin_operators(qp, factors, space, screening, *, singlet, block_size, tda):
                                     else block[index].diagonal
                                     for c, block in zip(space.channels, blocks)])
         return LinearOperator((space.size, space.size), vertex.dtype, apply,
-            matmat=apply, diagonal=diagonal + jnp.sum(vertex**2, axis=0))
+            matmat=apply, diagonal=diagonal + exchange_diagonal)
     return operator(0), None if tda else operator(1)

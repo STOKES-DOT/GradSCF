@@ -20,9 +20,10 @@ R_p(E; theta) = E_p - e_mf,p(theta) - delta_v_p(theta)
 Unrequested orbitals instead obey `R_p = E_p - e_mf,p`; this preserves their
 mean-field input response without singular zero rows. `update_w=False` gives
 evGW0 for both references. W0 is fixed across the outer iteration but retains
-its parameter response, including dependence on the initial spectrum. The
-restricted path caches W0 once; the unrestricted path currently reevaluates
-its arrays with fixed spectra. Both unrestricted spin channels currently
+its parameter response, including dependence on the initial spectrum. Both
+paths reuse the static and imaginary-axis projections within a solve.
+The real-axis residue frequencies follow the current G poles.
+Both unrestricted spin channels currently
 require at least one occupied and one virtual orbital; empty/full spin
 channels are rejected before constructing a contour Fermi energy.
 

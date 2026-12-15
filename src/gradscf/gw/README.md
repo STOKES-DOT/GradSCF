@@ -18,9 +18,26 @@ mean-field exchange subtraction stay fixed. W0 is built once per evGW0 call
 and reused across its outer iterations. `max_cycle`,
 `conv_tol` and `damp` configure only the outer eigenvalue loop. Functional
 molecular drivers accept `differentiation=SCFDifferentiationConfig()` for
-[outer implicit JVP/VJP](OUTER_RESPONSE.md); an inner implicit QP derivative
-is not its substitute. `UGW` offers the same three forward method choices
-for HF references; its W0 arrays are currently recomputed with fixed spectra.
+[outer implicit JVP/VJP](OUTER_RESPONSE.md). The inner QP and outer
+fixed-point derivatives have different residuals.
+
+`UGW` accepts the same three methods on a real collinear reference.
+It prepares the two orbital frames once per solve. Both spins contribute
+to each dielectric matrix. In evGW0 the static and imaginary-axis
+screening projections are shared across outer steps. Real-axis residue
+frequencies still move with G.
+
+For a complete, ordered G0W0 target space on CPU, the UGW facade can
+factor one retarded RPA matrix in the combined spin transition space.
+The imaginary-axis quadrature and QP solver settings stay fixed.
+Selection requires real factors, positive broadening, default screening,
+at least eight MOs and sixteen auxiliaries. With T spin-conserving
+transitions and N orbitals, the planner requires T ≤ 768, TN² ≤ 4,000,000
+and enough memory for both projected frames. A failed spectral check
+uses the direct dielectric action. Selected windows, GPU and hybrid
+keep direct contour-deformation screening. The functional
+`g0w0_cd_unrestricted` defaults to direct screening and accepts
+`resolvent_expansion=True` to request the bounded CPU route.
 
 ## Three independent windows
 

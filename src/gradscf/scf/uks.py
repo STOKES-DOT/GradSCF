@@ -27,7 +27,7 @@ from .core import (
 from .execution import ExecutionPlan
 from .energy import XCContribution, unrestricted_energy, unrestricted_fock
 from .rsh import local_xc_spec, validate_rsh_inputs
-from .iteration import orthonormal_diis_error, run_unrestricted_scf
+from .iteration import _spin_program, orthonormal_diis_error, run_unrestricted_scf
 from ..solvers.scf import orbital_orthogonalizer
 from .rks import (
     _build_jk,
@@ -595,6 +595,34 @@ def _spin_diis_error(fock_spin: Array, density_spin: Array, overlap: Array, cort
     return errors.reshape(-1)
 
 
+def _prepare_spin_grid(grid, cfg, kind, h, direct_basis, arrays, *,
+                       with_k, density_dtype, df_factors=None):
+    """Share a solve-local AO cache across real spin channels when it fits."""
+    if grid is None or kind not in {"LDA", "GGA", "MGGA"}:
+        return grid
+    from .._memory import tree_storage_bytes
+    from .inputs.grid import _scf_operator_reservation, prepare_scf_grid
+
+    reservation = _scf_operator_reservation(
+        df_factors, direct_basis, with_k=with_k, only_dfj=cfg.only_dfj,
+        density_dtype=density_dtype, workers=cfg.direct_scf_workers, cutoff=cfg.direct_scf_tol)
+    if reservation is None:
+        return grid
+    device_work, host_work = reservation
+    if df_factors is not None and with_k and not cfg.only_dfj:
+        # Both spin channels can have a live exchange product.
+        if df_factors.ndim == 2:
+            device_work *= 2
+        else:
+            device_work += df_factors.size * jnp.result_type(df_factors, density_dtype).itemsize
+    resident = tree_storage_bytes(h, *arrays, df_factors,
+        exclude=(df_factors,) if isinstance(df_factors, HostRIFactors) else ())
+    resident += 64 * h.size * max(8, h.dtype.itemsize)
+    return prepare_scf_grid(grid, max_memory=cfg.max_memory,
+        resident_bytes=resident + device_work, host_workspace_bytes=host_work,
+        deriv=0 if kind == "LDA" else 1, screen_tol=cfg.grid_screen_tol)
+
+
 def run_uks_from_integrals(
     *,
     overlap: Array,
@@ -647,7 +675,6 @@ def run_uks_from_integrals(
         raise ValueError("UKS jk_backend='df' requires df_factors.")
     if cfg.jk_backend == "direct" and direct_basis is None:
         raise ValueError("UKS jk_backend='direct' requires an AO J/K provider.")
-    traceable_inputs = _contains_jax_tracer((s, h, eri, eri_lr, dispersion_energy, df_factors_arr, ao, ao_deriv1, weights, enuc, grid_ao))
     nao = int(s.shape[0])
     if h.shape != (nao, nao):
         raise ValueError("hcore must have shape (nao, nao) for UKS.")
@@ -671,10 +698,10 @@ def run_uks_from_integrals(
     mo_energy_a = core_mo_energy if init_mo_energy_alpha is None else jnp.asarray(init_mo_energy_alpha)
     mo_energy_b = core_mo_energy if init_mo_energy_beta is None else jnp.asarray(init_mo_energy_beta)
 
-    mo_occ_a = _default_spin_mo_occ(nao, nalpha, h.dtype) if init_mo_occ_alpha is None else init_mo_occ_alpha
-    mo_occ_b = _default_spin_mo_occ(nao, nbeta, h.dtype) if init_mo_occ_beta is None else init_mo_occ_beta
-    mo_occ_a = _validate_spin_occ(mo_occ_a, nao=nao, nelec=nalpha, label="alpha")
-    mo_occ_b = _validate_spin_occ(mo_occ_b, nao=nao, nelec=nbeta, label="beta")
+    mo_occ_a = (_default_spin_mo_occ(nao, nalpha, h.dtype) if init_mo_occ_alpha is None
+                else _validate_spin_occ(init_mo_occ_alpha, nao=nao, nelec=nalpha, label="alpha"))
+    mo_occ_b = (_default_spin_mo_occ(nao, nbeta, h.dtype) if init_mo_occ_beta is None
+                else _validate_spin_occ(init_mo_occ_beta, nao=nao, nelec=nbeta, label="beta"))
 
     density_a = _validate_density_matrix(
         init_density_alpha,
@@ -702,29 +729,65 @@ def run_uks_from_integrals(
         alpha = None
         alpha_scalar = float(jnp.asarray(getattr(bound_xc, "exact_exchange_fraction", 0.0)))
 
-    if bound_xc is None and grid_ao is not None and xc_kind in {"LDA", "GGA", "MGGA"}:
-        from gradscf._memory import tree_storage_bytes
-        from .inputs.grid import prepare_scf_grid, _scf_operator_reservation
+    if bound_xc is None:
+        grid_ao = _prepare_spin_grid(
+            grid_ao, cfg, xc_kind, h, direct_basis,
+            (s, eri, eri_lr, ao, ao_deriv1, density_a, density_b, mo_coeff_a, mo_coeff_b),
+            df_factors=df_factors_arr, density_dtype=density_a.dtype,
+            with_k=rsh is not None or abs(alpha_scalar) > 1e-14,
+        )
 
-        resident = tree_storage_bytes(s, h, eri, eri_lr, df_factors_arr,
-            ao, ao_deriv1, density_a, density_b, mo_coeff_a, mo_coeff_b,
-            exclude=(df_factors_arr,) if isinstance(df_factors_arr, HostRIFactors) else ())
-        resident += 64 * s.size * max(8, h.dtype.itemsize)
-        operator = _scf_operator_reservation(df_factors_arr, direct_basis,
-            with_k=rsh is not None or abs(alpha_scalar) > 1e-14, only_dfj=cfg.only_dfj,
-            density_dtype=density_a.dtype, workers=cfg.direct_scf_workers, cutoff=cfg.direct_scf_tol)
-        if operator is not None:
-            device_work, host_work = operator
-            if df_factors_arr is not None and not cfg.only_dfj and abs(alpha_scalar) > 1e-14:
-                # Both spin channels can have a live exchange product.
-                if df_factors_arr.ndim == 2:
-                    device_work *= 2
-                else:
-                    device_work += df_factors_arr.size * jnp.result_type(df_factors_arr, density_a).itemsize
-            grid_ao = prepare_scf_grid(grid_ao, max_memory=cfg.max_memory,
-                resident_bytes=resident + device_work, host_workspace_bytes=host_work,
-                deriv=0 if xc_kind == "LDA" else 1, screen_tol=cfg.grid_screen_tol)
+    (density_spin, coeff_spin, energy_spin, fock_a, fock_b, energy, xc_energy,
+     converged_arr, cycles_arr) = _run_uks_iterations(
+        s=s, h=h, x=x, eri=eri, eri_lr=eri_lr, df_factors_arr=df_factors_arr,
+        direct_basis=direct_basis, enuc=enuc, alpha=alpha, cfg=cfg, xc_kind=xc_kind,
+        ao=ao, ao_deriv1=ao_deriv1, weights=weights, grid_ao=grid_ao, rsh=rsh,
+        nalpha=nalpha, nbeta=nbeta, dispersion_energy=dispersion_energy,
+        density_spin=jnp.stack((density_a, density_b)),
+        mo_coeff_spin=jnp.stack((mo_coeff_a, mo_coeff_b)),
+        mo_energy_spin=jnp.stack((mo_energy_a, mo_energy_b)),
+        mo_occ_spin=jnp.stack((mo_occ_a, mo_occ_b)), bound_xc=bound_xc,
+        molecule_template=molecule_template if bound_xc is not None else None,
+    )
+    density_a, density_b = density_spin
+    mo_coeff_a, mo_coeff_b = coeff_spin
+    mo_energy_a, mo_energy_b = energy_spin
+    traceable_inputs = _contains_jax_tracer((converged_arr, cycles_arr))
+    converged = bool(converged_arr) if not traceable_inputs else converged_arr
+    cycles = int(cycles_arr) if not traceable_inputs else cycles_arr
 
+    return UKSResult(
+        converged=converged,
+        total_energy=_host_float_unless_traced(energy),
+        electronic_energy=_host_float_unless_traced(energy - enuc - (0. if dispersion_energy is None else dispersion_energy)),
+        nuclear_repulsion=_host_float_unless_traced(enuc),
+        xc_energy=_host_float_unless_traced(xc_energy),
+        exact_exchange_fraction=float(alpha_scalar),
+        mo_energy_alpha=mo_energy_a,
+        mo_energy_beta=mo_energy_b,
+        mo_coeff_alpha=mo_coeff_a,
+        mo_coeff_beta=mo_coeff_b,
+        mo_occ_alpha=mo_occ_a,
+        mo_occ_beta=mo_occ_b,
+        density_matrix_alpha=density_a,
+        density_matrix_beta=density_b,
+        fock_matrix_alpha=fock_a,
+        fock_matrix_beta=fock_b,
+        overlap_matrix=s,
+        hcore_matrix=h,
+        cycles=cycles,
+        range_separated_coefficients=None if rsh is None else rsh.to_range_separated_hybrid_coefficients(),
+        dispersion_energy=dispersion_energy,
+    )
+
+
+@_spin_program("cfg", "xc_kind", "rsh", "nalpha", "nbeta")
+def _run_uks_iterations(
+    *, s, h, x, eri, eri_lr, df_factors_arr, direct_basis, enuc, alpha, cfg,
+    xc_kind, ao, ao_deriv1, weights, grid_ao, rsh, nalpha, nbeta, dispersion_energy,
+    density_spin, mo_coeff_spin, mo_energy_spin, mo_occ_spin, bound_xc, molecule_template,
+):
+    mo_occ_a, mo_occ_b = mo_occ_spin
     if direct_basis is not None and (cfg.jk_backend == "direct" or cfg.only_dfj):
         from ..integrals.backends.native.jk import _prepare_direct_basis
         direct_basis = _prepare_direct_basis(direct_basis)
@@ -801,8 +864,7 @@ def run_uks_from_integrals(
         return energy, jnp.stack([fa, fb]), (xc, matrices, jnp.asarray(previous is None))
 
     evaluator = evaluate_incremental if incremental else evaluate_plain
-    seed = evaluator(jnp.stack([density_a, density_b]), jnp.stack([mo_coeff_a, mo_coeff_b]),
-                     jnp.stack([mo_energy_a, mo_energy_b]), None)
+    seed = evaluator(density_spin, mo_coeff_spin, mo_energy_spin, None)
 
     def fock_builder(density_spin: Array, mo_coeff_spin: Array, mo_energy_spin: Array) -> tuple[Array, Array, Array]:
         energy, raw_fock, _ = seed
@@ -824,10 +886,10 @@ def run_uks_from_integrals(
         selected_state,
     ) = run_unrestricted_scf(
         fock_builder=fock_builder,
-        density_spin=jnp.stack([density_a, density_b], axis=0),
-        mo_coeff_spin=jnp.stack([mo_coeff_a, mo_coeff_b], axis=0),
-        mo_occ_spin=jnp.stack([mo_occ_a, mo_occ_b], axis=0),
-        mo_energy_spin=jnp.stack([mo_energy_a, mo_energy_b], axis=0),
+        density_spin=density_spin,
+        mo_coeff_spin=mo_coeff_spin,
+        mo_occ_spin=mo_occ_spin,
+        mo_energy_spin=mo_energy_spin,
         overlap=s,
         max_cycle=int(cfg.max_cycle),
         damping=float(cfg.damping),
@@ -858,6 +920,8 @@ def run_uks_from_integrals(
     fresh = selected_state.aux[2]
     if bound_shift:
         energy, xc_energy, fock_a, fock_b = full_selected(None)
+    elif not incremental:
+        energy, xc_energy, fock_a, fock_b = cached
     elif isinstance(fresh, jax.core.Tracer):
         energy, xc_energy, fock_a, fock_b = jax.lax.cond(fresh, lambda _: cached, full_selected, None)
     else:
@@ -866,29 +930,5 @@ def run_uks_from_integrals(
         # Report expectations of the selected raw Fock, retaining its branch.
         mo_energy_a = jnp.diag(mo_coeff_a.T @ fock_a @ mo_coeff_a)
         mo_energy_b = jnp.diag(mo_coeff_b.T @ fock_b @ mo_coeff_b)
-    converged = bool(converged_arr) if not traceable_inputs else converged_arr
-    cycles = int(cycles_arr) if not traceable_inputs else cycles_arr
-
-    return UKSResult(
-        converged=converged,
-        total_energy=_host_float_unless_traced(energy),
-        electronic_energy=_host_float_unless_traced(energy - enuc - (0. if dispersion_energy is None else dispersion_energy)),
-        nuclear_repulsion=_host_float_unless_traced(enuc),
-        xc_energy=_host_float_unless_traced(xc_energy),
-        exact_exchange_fraction=float(alpha_scalar),
-        mo_energy_alpha=mo_energy_a,
-        mo_energy_beta=mo_energy_b,
-        mo_coeff_alpha=mo_coeff_a,
-        mo_coeff_beta=mo_coeff_b,
-        mo_occ_alpha=mo_occ_a,
-        mo_occ_beta=mo_occ_b,
-        density_matrix_alpha=density_a,
-        density_matrix_beta=density_b,
-        fock_matrix_alpha=fock_a,
-        fock_matrix_beta=fock_b,
-        overlap_matrix=s,
-        hcore_matrix=h,
-        cycles=cycles,
-        range_separated_coefficients=None if rsh is None else rsh.to_range_separated_hybrid_coefficients(),
-        dispersion_energy=dispersion_energy,
-    )
+    return (density_spin, mo_coeff_spin, (mo_energy_a, mo_energy_b), fock_a,
+            fock_b, energy, xc_energy, converged_arr, cycles_arr)

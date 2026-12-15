@@ -262,14 +262,17 @@ def test_qsgw_fixed_frame_response_matches_reconverged_fd(variable):
         np.testing.assert_allclose(grad, 0., atol=2e-8)
 
 
-@pytest.mark.parametrize('method', ['g0w0', 'evgw', 'evgw0'])
-def test_unrestricted_gw_bse_optical_chain_reconverged_fd(method):
+@pytest.mark.parametrize('method,projected,tda', [
+    ('g0w0', False, True), ('evgw', False, True), ('evgw0', False, True),
+    ('g0w0', True, True), ('g0w0', True, False),
+])
+def test_unrestricted_gw_bse_optical_chain_reconverged_fd(method, projected, tda):
     from gradscf import bse
     from gradscf.gw import g0w0_cd_unrestricted
     from gradscf.gw.g0w0 import _mo_factors
     kw = _open_shell_inputs()
     space = bse.make_bse_space(3, kw['nocc'])
-    cfg = bse.BSEConfig(singlet=None, solver='dense', nroots=1,
+    cfg = bse.BSEConfig(singlet=None, solver='dense', nroots=1, tda=tda,
                         conv_tol=1e-11, adjoint_tol=1e-11)
     dipole_ao = jnp.array([[[0., .2, .4], [.2, 0., -.3], [.4, -.3, 0.]],
                           [[.1, -.3, .1], [-.3, -.1, .2], [.1, .2, .0]],
@@ -282,7 +285,7 @@ def test_unrestricted_gw_bse_optical_chain_reconverged_fd(method):
         if method == 'g0w0':
             args.pop('max_iter')
             args.pop('tol')
-            result = g0w0_cd_unrestricted(**args)
+            result = g0w0_cd_unrestricted(**args, resolvent_expansion=projected)
         else:
             result = evgw_cd_unrestricted(**args, update_w=method == 'evgw',
                                          differentiation=differentiation)
@@ -298,3 +301,6 @@ def test_unrestricted_gw_bse_optical_chain_reconverged_fd(method):
     grad = jax.jit(jax.grad(lambda t: run(t, _AD)))(0.)
     assert jnp.isfinite(grad) and abs(float(grad)) > 1e-7
     np.testing.assert_allclose(grad, fd, atol=3e-8, rtol=3e-5)
+    if projected:
+        tangent = jax.jit(lambda x: jax.jvp(lambda t: run(t, _AD), (x,), (1.,))[1])(0.)
+        np.testing.assert_allclose(tangent, grad, atol=2e-10, rtol=1e-8)

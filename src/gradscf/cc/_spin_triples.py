@@ -16,6 +16,7 @@ path instead materializes bounded six-index moments and uses a tensor solve.
 algorithm='streamed' selects four-index panels with response through second order.
 See NOTICE.md for software attribution; no PySCF runtime is used.
 """
+from functools import partial
 from itertools import combinations
 from math import isfinite
 
@@ -163,6 +164,17 @@ def evaluate_ucc_triples_from_integrals(ints, result, *, occupied=None, virtual=
         return assemble(connected, disconnected, minimum)
     if nv*(nv-1)*(nv-2)//6 > max_virtual_triples:
         raise ValueError("Virtual triples exceed max_virtual_triples")
+    return assemble(*_canonical_correction(
+        ints, t1, t2, eps, denominator_tol,
+        occupied=tuple(occupied), virtual=tuple(virtual),
+    ))
+
+
+@partial(jax.jit, static_argnames=("occupied", "virtual"))
+def _canonical_correction(ints, t1, t2, eps, denominator_tol, *, occupied, virtual):
+    """Share the virtual-triples loop for fresh states in the same spin layout."""
+    no, nv = t1.shape
+    zero = jnp.asarray(0., dtype=t1.dtype)
     combos = jnp.asarray([(a, b, c) for c, b, a in combinations(range(nv), 3)])
     so = jnp.asarray([0]*occupied[0]+[1]*occupied[1])
     sv = jnp.asarray([0]*virtual[0]+[1]*virtual[1])
@@ -199,5 +211,5 @@ def evaluate_ucc_triples_from_integrals(ints, result, *, occupied=None, virtual=
         return (connected+.5*jnp.sum(w*(v0+v1-v2)),
                 disconnected+.5*jnp.sum(w*(s0+s1-s2)), minimum)
 
-    return assemble(*jax.lax.fori_loop(0, len(combos), body,
-                                      (zero, zero, jnp.asarray(jnp.inf, dtype=t1.dtype))))
+    return jax.lax.fori_loop(0, len(combos), body,
+                             (zero, zero, jnp.asarray(jnp.inf, dtype=t1.dtype)))

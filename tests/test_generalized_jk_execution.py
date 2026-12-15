@@ -216,3 +216,39 @@ def test_generalized_facade_preserves_execution_configuration(method):
     assert mf.direct_scf() is mf
     assert mf._config().jk_backend == "direct"
     assert mf._scf_signature() not in (full_key, df_key)
+
+
+@pytest.mark.parametrize('packed', [False, True])
+def test_spinor_ri_hint_matches_complex_density_and_physical_response(packed):
+    rng = np.random.default_rng(54)
+    n, q, no = 6, 137, 3
+    c = jnp.asarray(np.linalg.qr(rng.normal(size=(2*n, no)) +
+                                1j*rng.normal(size=(2*n, no)))[0])
+    d = c @ c.conj().T
+    factors = rng.normal(size=(q, n, n)) * .08
+    factors = factors + factors.swapaxes(1, 2)
+    if packed:
+        i, j = np.tril_indices(n)
+        factors = factors[:, i, j]
+    b = jnp.asarray(factors)
+    trial = jnp.asarray(rng.normal(size=d.shape) + 1j*rng.normal(size=d.shape))
+    perturb = .1 * (trial + trial.conj().T)
+    directions = (.2*b, perturb, -.7*c)
+
+    def original(factors, density, occupied):
+        return gks.generalized_jk(None, density, df_factors=factors)
+
+    def compare(fn, dm):
+        def loss(factors, density, occupied):
+            j, k = fn(factors, density, occupied)
+            return jnp.vdot(trial, j - .4*k).real
+        args = (b, dm, c)
+        grad = jax.grad(loss, argnums=(0, 1, 2))
+        return (fn(*args), jax.jvp(fn, args, directions)[1], jax.jvp(grad, args, directions))
+
+    assert np.max(np.abs(d[:n, n:].imag)) > 1.e-3
+    for dm in (d, d + perturb):
+        left = jax.jit(lambda x: compare(gks._spinor_df_jk_with_hint, x))(dm)
+        right = jax.jit(lambda x: compare(original, x))(dm)
+        for got, expected in zip(jax.tree.leaves(left), jax.tree.leaves(right)):
+            np.testing.assert_allclose(got, expected, atol=2.e-11, rtol=2.e-11)

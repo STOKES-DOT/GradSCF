@@ -9,13 +9,16 @@ References
 from __future__ import annotations
 
 from collections.abc import Sequence
+import weakref
 
-import numpy as np
+import jax
 import jax.numpy as jnp
+import numpy as np
 
 from gradscf.integrals.molecular.factorization import eri_pair_matrix_to_df_factors
+from .._memory import array_device, tree_storage_bytes, workspace_bytes
 from ..scf.reference import as_reference, reference_state_signature, _array_signature
-from .g0w0 import g0w0_cd_unrestricted, _mo_factors
+from .g0w0 import g0w0_cd_unrestricted, _mo_factors, _requested_orbitals
 
 
 class UGW:
@@ -57,6 +60,7 @@ class UGW:
         self.result = None
         self._source_key = None
         self._ao_factors = None
+        self._bse_factors = None
 
     def _source_signature(self):
         mf = self._scf
@@ -95,7 +99,7 @@ class UGW:
 
     def get_bse_inputs(self, *, max_aux=1024, max_factor_elements=20_000_000):
         """Spin-resolved MO data sharing one AO Coulomb auxiliary metric."""
-        self.state_signature()
+        signature = self.state_signature()
         c = self.result.mo_coeff
         naux, nmo = self._ao_factors.shape[0], c.shape[-1]
         if naux > max_aux or 2 * naux * nmo * nmo > max_factor_elements:
@@ -104,9 +108,33 @@ class UGW:
         if any(x is None for x in (self.result.screening_energy,
                                    self.result.qp_computed_mask, self.result.converged_mask)):
             raise ValueError("GW result is missing screening or QP coverage metadata")
+        # Keep only a weak reference: a live BSE consumer can share the
+        # transform, but GW alone must not pin two full Qmm tensors.
+        device = array_device(c)
+        key = (signature, device, array_device(self._ao_factors))
+        cached = self._bse_factors
+        factors = cached[1]() if cached is not None and cached[0] == key else None
+        if factors is None or factors.is_deleted():
+            from ..ao2mo import MOIntegralProvider
+
+            output = 2*naux*nmo*nmo*jnp.result_type(self._ao_factors, c).itemsize
+            reserved = tree_storage_bytes(self.result, ref, getattr(self._scf, "_scf_inputs", None),
+                                          exclude=(self._ao_factors,))
+            with jax.default_device(device):
+                if jnp.iscomplexobj(self._ao_factors):
+                    workspace_bytes(self.max_memory, device=device,
+                        resident_bytes=reserved+self._ao_factors.nbytes+2*output)
+                    factors = jnp.stack([_mo_factors(self._ao_factors, coeff,
+                        max_memory=self.max_memory) for coeff in c])
+                else:
+                    provider = MOIntegralProvider({"a": c[0], "b": c[1]}, df_factors=self._ao_factors,
+                        max_memory=self.max_memory, reserved_bytes=reserved+output)
+                    factors = jnp.stack(provider.request_many("Qaa", "Qbb"))
+            if not isinstance(factors, jax.core.Tracer):
+                self._bse_factors = (key, weakref.ref(factors))
         return dict(qp_energy=self.result.mo_energy,
             screening_energy=self.result.screening_energy,
-            mo_factors=jnp.stack([_mo_factors(self._ao_factors, coeff) for coeff in c]),
+            mo_factors=factors,
             mo_coeff=c, nocc=tuple(int(np.count_nonzero(o > 0)) for o in self.mo_occ),
             dipole_ao=getattr(ref, "dipole_integrals", None),
             qp_computed_mask=self.result.qp_computed_mask,
@@ -155,11 +183,13 @@ class UGW:
         if self.method != "g0w0":
             raise NotImplementedError("Independent GW auxiliary fitting currently requires G0W0")
         self.auxbasis = auxbasis
+        self._bse_factors = None
         self._ri_key = self._ri_factors = None
         return self
 
     def kernel(self, orbs: Sequence[int] | None = None):
         self.result, self._source_key, self.converged = None, None, False
+        self._bse_factors = None
         if self.method not in {"g0w0", "evgw", "evgw0"}:
             raise ValueError("GW method must be g0w0, evgw or evgw0")
         if self.screening_config is not None and self.method != "g0w0":
@@ -199,16 +229,24 @@ class UGW:
             from .integrals import starting_potential
             potential = starting_potential(mf, jnp.asarray(rdm1).sum(axis=0),
                 jnp.asarray(fock), reference.h1e, max_memory=self.max_memory)
-        from .._memory import tree_storage_bytes
         extra = tree_storage_bytes(reference, getattr(mf, "_scf_inputs", None),
             exclude=(df_factors, potential))
         controls = dict(qp_solver=self.qp_solver, max_memory=self.max_memory,
             screening_config=self.screening_config, reserved_bytes=extra,
             v_mf_matrix=potential) if self.method == "g0w0" else dict(
             max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
-            update_w=self.method == "evgw")
-        from .._memory import array_device
-        import jax
+            update_w=self.method == "evgw", max_memory=self.max_memory, reserved_bytes=extra)
+        if self.method == "g0w0":
+            from ._memory import cpu_resolvent_inputs
+
+            nmo = mo_energy.shape[1]
+            orbs = _requested_orbitals(orbs, nmo)
+            controls["resolvent_expansion"] = (
+                self.screening_config is None and self.eta > 0 and nmo >= 8
+                and orbs == tuple(range(nmo)) and df_factors.shape[0] >= 16
+                and not jnp.iscomplexobj(df_factors)
+                and cpu_resolvent_inputs((mo_energy, mo_coeff, df_factors, fock,
+                    reference.h1e, rdm1, potential), jax.config.jax_default_device))
         with jax.default_device(array_device(reference.mo_energy)):
             res = driver(
                 mo_energy=(jnp.asarray(mo_energy[0]), jnp.asarray(mo_energy[1])),

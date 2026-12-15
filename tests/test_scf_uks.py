@@ -148,7 +148,8 @@ def test_uks_builds_only_missing_initial_guesses(
     initial_state = {}
     diagonalize = uks._diagonalize_fock
     build_density = uks._build_density_from_occ
-    solve = uks.run_unrestricted_scf
+    # Observe concrete initial guesses at the numerical program boundary.
+    solve = uks._run_uks_iterations
 
     def record_diagonalize(*args, **kwargs):
         diagonalizations.append(args[0])
@@ -164,7 +165,7 @@ def test_uks_builds_only_missing_initial_guesses(
 
     monkeypatch.setattr(uks, "_diagonalize_fock", record_diagonalize)
     monkeypatch.setattr(uks, "_build_density_from_occ", record_density)
-    monkeypatch.setattr(uks, "run_unrestricted_scf", record_solve)
+    monkeypatch.setattr(uks, "_run_uks_iterations", record_solve)
 
     result = run_uks_from_integrals(
         overlap=np.eye(2), hcore=hcore, eri=np.zeros((2, 2, 2, 2)),

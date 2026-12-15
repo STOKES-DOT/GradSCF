@@ -2,6 +2,7 @@
 from dataclasses import replace
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from .._memory import resolve_memory_mb, tree_storage_bytes, workspace_bytes
@@ -155,11 +156,14 @@ class CI:
         if isinstance(self.reference.nocc, tuple) and overlap_ab is None:
             if not hasattr(self.mf, "mo_coeff"):
                 raise ValueError("An explicit UnrestrictedReference requires overlap_ab")
-            coeff = np.asarray(self.mf.mo_coeff)
+            coeff = jnp.asarray(self.mf.mo_coeff)
             if coeff.ndim == 2:  # ROHF: a common orthonormal spatial frame.
-                overlap_ab = np.eye(coeff.shape[1])
+                overlap_ab = jnp.eye(coeff.shape[1], dtype=coeff.dtype)
             else:
-                overlap_ab = coeff[0].T @ np.asarray(self.mf.reference.overlap_matrix) @ coeff[1]
+                # UHF integral preparation needs no optical response reference.
+                solved = getattr(self.mf, "scf_result", None)
+                overlap = (self.mf.reference if solved is None else solved).overlap_matrix
+                overlap_ab = coeff[0].T @ overlap @ coeff[1]
         return spin_square(vector, self.space, overlap_ab=overlap_ab,
                            max_memory=self.max_memory,
                            reserved_bytes=self._density_reservation(vector))
@@ -212,6 +216,13 @@ class UCISDTQ(UCI):
         super().__init__(mf, max_excitation=4, **kwargs)
 
 
+def _check_ucis_stationarity(focks, nocc):
+    # Transfer only the reduced residual, even for large device-resident Focks.
+    residuals = [jnp.max(jnp.abs(fock[:no, no:]), initial=0.) for fock, no in zip(focks, nocc)]
+    if jnp.any(jnp.stack(residuals) > 1e-7):
+        raise ValueError("UCIS requires a stationary UHF reference; ROHF orbitals need not satisfy this condition")
+
+
 class UCIS(UCI):
     """Spin-conserving UHF/TDA singles; no singlet/triplet label."""
     def __init__(self, mf, **kwargs):
@@ -230,9 +241,7 @@ class UCIS(UCI):
             from ..ao2mo.scf import prepare_scf_source
             self.reference = ref = prepare_scf_source(self.mf, max_memory=self.max_memory,
                                                        allow_rohf=True)
-            for fock, no in zip(ref.focks, ref.nocc):
-                if np.max(np.abs(np.asarray(fock)[:no, no:]), initial=0.) > 1e-7:
-                    raise ValueError("UCIS requires a stationary UHF reference; ROHF orbitals need not satisfy this condition")
+            _check_ucis_stationarity(ref.focks, ref.nocc)
             full = make_uci_space(ref.coefficients[0].shape[1], ref.nocc,
                 max_excitation=1, frozen=self.frozen, max_determinants=self.max_determinants)
             if full.size == 1:
@@ -257,9 +266,7 @@ class UCIS(UCI):
             device=getattr(ref.h1[0],'device',None))
         aa,ab,bb = ref.eri
         focks,energy = _reference(ref.h1,((aa,ab),(ab.transpose(2,3,0,1),bb)),ref.nocc)
-        for fock,no in zip(focks,ref.nocc):
-            if np.max(np.abs(np.asarray(fock)[:no,no:]), initial=0.) > 1e-7:
-                raise ValueError("UCIS requires a stationary UHF reference; ROHF orbitals need not satisfy this condition")
+        _check_ucis_stationarity(focks, ref.nocc)
         self.result = solve_ucis(ref.h1, ref.eri, nocc=ref.nocc, frozen=self.frozen,
             config=self._config(), max_determinants=self.max_determinants,
             max_memory=self.max_memory,reserved_bytes=tree_storage_bytes(self.mf,ref,focks,energy,

@@ -1,4 +1,5 @@
 """Selected three-index DF factors with bounded auxiliary workspaces."""
+from functools import partial
 from math import prod
 
 import jax
@@ -60,6 +61,7 @@ def _output(factors, cs, request):
             jnp.result_type(factors.dtype, *(cs[i] for i in request)))
 
 
+@partial(jax.jit, static_argnames=("group", "rows"))
 def _transform_df_blocks(factors, cs, group, rows, cached=None):
     """One tile loop for selected Q panels, ERIs or a mixture of both."""
     q = factors.shape[0]

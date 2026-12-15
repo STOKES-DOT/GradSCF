@@ -140,7 +140,7 @@ def test_auxiliary_ri_cpu_products_survive_gpu_array_transfer(devices):
 
 
 @pytest.mark.parametrize("method,only_dfj", [
-    ("RHF", True), ("UHF", True), ("GHF", False), ("GKS", True),
+    ("RHF", True), ("UHF", True), ("ROHF", False), ("ROKS", True), ("GHF", False), ("GKS", True),
 ])
 def test_ri_device_whitening_and_direct_exchange(devices, monkeypatch, method, only_dfj):
     from gradscf import gto, scf
@@ -151,14 +151,14 @@ def test_ri_device_whitening_and_direct_exchange(devices, monkeypatch, method, o
     if not cuda_ri_available() or "rocm" in gpu.client.platform_version.lower():
         pytest.skip("Requires the CUDA RI extension")
     options = {}
-    if method == "GKS":
+    if method in ("GKS", "ROKS"):
         pytest.importorskip("jax_xc")
         options.update(xc="b3lyp", grids_level=0)
 
     def run(device):
         with jax.default_device(device):
             mol = gto.M(atom="H 0 0 0; H 0 0 1.4", unit="Bohr", basis="sto-3g",
-                        spin=2 if method == "UHF" else 0)
+                        spin=2 if method in ("UHF", "ROHF", "ROKS") else 0)
             mf = getattr(scf, method)(mol, execution_device=device.platform, **options)
             return mf.density_fit("weigend", only_dfj=only_dfj).run()
 

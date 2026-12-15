@@ -31,8 +31,9 @@ def run_rohf_from_integrals(
     nuclear_repulsion: float | Array, init_density_alpha: Array | None = None,
     init_density_beta: Array | None = None, init_mo_coeff: Array | None = None,
     config: ROHFConfig | None = None, direct_basis: Any | None = None,
+    df_factors: Array | None = None,
 ) -> ROHFResult:
-    """Run grid-free ROHF from real AO integrals or a direct J/K provider."""
+    """Run grid-free ROHF with real AO integrals, RI factors or direct J/K."""
 
     cfg = ROHFConfig() if config is None else config
     if cfg.xc_spec != "hf":
@@ -46,6 +47,7 @@ def run_rohf_from_integrals(
         grid_weights=jnp.zeros((0,), dtype=h.dtype),
         init_density_alpha=init_density_alpha, init_density_beta=init_density_beta,
         init_mo_coeff=init_mo_coeff, config=cfg, direct_basis=direct_basis,
+        df_factors=df_factors,
     )
     return ROHFResult(**{f.name: getattr(result, f.name) for f in fields(result)})
 
@@ -56,6 +58,8 @@ def run_rohf(
 ) -> ROHFResult:
     """Run Cartesian ROHF using a full ERI array or a direct J/K provider."""
 
+    if config is not None and config.jk_backend == "df":
+        raise ValueError("Use ROHF(mol).density_fit() or supply df_factors to run_rohf_from_integrals.")
     direct = None
     if config is not None and config.jk_backend == "direct":
         from gradscf.integrals.libcint import bind_cartesian
@@ -78,4 +82,4 @@ class ROHF(ROKS):
     def _config(self) -> ROHFConfig:
         if self.xc != "hf":
             raise ValueError("ROHF requires xc='hf'; use ROKS for a DFT functional.")
-        return ROHFConfig(**self._ro_controls())
+        return ROHFConfig(df_max_rank=self.df_max_rank, **self._molecular_controls())

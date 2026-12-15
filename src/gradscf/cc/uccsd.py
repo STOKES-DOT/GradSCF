@@ -5,7 +5,11 @@ UHF and ROHF orbitals are accepted without canonicalization; no spin-adapted
 ROCCSD claim is made. The integral blocks and amplitudes remain dense.
 """
 from typing import NamedTuple
+
+import jax
 import jax.numpy as jnp
+
+from gradscf._cache import static_controls
 from gradscf.ao2mo import validate_unrestricted_integrals, unrestricted_frozen_indices
 from gradscf.ao2mo.spin import _spin_eri_block
 from ..solvers.nonlinear.iterate import NonlinearConfig, solve_nonlinear
@@ -85,6 +89,30 @@ def run_ucc(h1, eri, *, nocc, nuclear_repulsion=0., frozen=None, config=None, t1
                                  max_memory=max_memory, reserved_bytes=reserved_bytes)
 
 
+def _solve_ground(ints, initial, safe, valid, *, layout, config, linear_config,
+                  max_memory=None, reserved_bytes=0, operator_min_bytes=0):
+    """Keep the amplitudes, denominators and all spin blocks dynamic."""
+    # Only the spin counts and model key the trace. SpinAmplitudeSpace itself
+    # can own large cached host-side gather maps after pack_blocks.
+    space = SpinAmplitudeSpace(*layout)
+
+    def equation(x):
+        return space.pack(*residual(*space.unpack(x), ints))
+
+    return solve_nonlinear(
+        equation, initial, update=lambda x, rx: x + rx / safe,
+        observable=lambda x: packed_correlation_energy(x, space, ints),
+        config=config, linear_config=linear_config, valid_inputs=valid,
+        max_memory=max_memory, reserved_bytes=reserved_bytes,
+        operator_min_bytes=operator_min_bytes,
+    )
+
+
+_compiled_ground = jax.jit(_solve_ground, static_argnames=(
+    "layout", "config", "linear_config", "max_memory", "reserved_bytes", "operator_min_bytes",
+))
+
+
 def run_ucc_from_integrals(ints, occupied, virtual, *, config=None, t1=None, t2=None,
                            max_memory=None, reserved_bytes=0):
     """Reuse the UCC equations/implicit solver with an already prepared frame.
@@ -126,12 +154,12 @@ def run_ucc_from_integrals(ints, occupied, virtual, *, config=None, t1=None, t2=
     ints, numerical, response, budget = ground_budget(ints, initial,
         (provided, t1, t2, eps, d1, diagonal, safe), numerical, linear_config(cfg),
         max_memory, reserved_bytes, no, sum(virtual), cfg.method, spin=True)
-    r = lambda x: space.pack(*residual(*space.unpack(x), ints))
-    e = lambda x: packed_correlation_energy(x, space, ints)
-    solved = solve_nonlinear(r, initial, update=lambda x, rx: x+rx/safe, observable=e,
-        config=numerical, linear_config=response, valid_inputs=valid, **budget)
+    layout = (tuple(occupied), tuple(virtual), cfg.method)
+    solve = _compiled_ground if static_controls(layout, numerical, response) else _solve_ground
+    solved = solve(ints, initial, safe, valid, layout=layout, config=numerical,
+                   linear_config=response, **budget)
     ta, tb = space.unpack_blocks(solved.solution)
-    ecorr = e(solved.solution)
+    ecorr = packed_correlation_energy(solved.solution, space, ints)
     return CCResult(ints.reference_energy+ecorr, ecorr, ints.reference_energy, ta, tb,
                     solved.residual_norm, solved.energy_change, solved.iterations,
                     solved.converged, minimum, jnp.asarray(METHODS.index(cfg.method), jnp.int32))

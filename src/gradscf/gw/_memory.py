@@ -1,6 +1,7 @@
 """Static molecular GW working-array plans using the common decimal-MB budget."""
 from dataclasses import dataclass
 
+import jax
 import numpy as np
 
 from .._memory import (DEFAULT_MAX_MEMORY_MB, array_device, array_storage_bytes,
@@ -184,3 +185,35 @@ def full_gw_working_bytes(naux, nmo, nw, *, transitions=None, screening_size=0, 
         batched = nw*naux*naux*16*2 <= (1 << 31)
         storage += 16*(8*naux*naux+2*naux*screening_size)*(nw if batched else 1)
     return storage
+
+
+def cpu_resolvent_inputs(arrays, default_device, *, allow_traced=False):
+    """Never select the host eigensolver for GPU or unplaced operands."""
+    if default_device is not None and getattr(default_device, "platform", default_device) != "cpu":
+        return False
+    for value in jax.tree.leaves(arrays):
+        # An outer jit target cannot be inferred from captured constants.
+        # Require a CPU context or a process restricted to the CPU backend.
+        if isinstance(value, jax.core.Tracer):
+            if not allow_traced or (default_device is None and jax.config.jax_platforms != "cpu"):
+                return False
+            continue
+        # NumPy inputs can be moved by the caller's default JAX placement.
+        # Require actual array devices, including C/B/F/h/D as well as e.
+        if not isinstance(value, jax.Array):
+            return False
+        devices = value.devices()
+        if not devices or any(device.platform != "cpu" for device in devices):
+            return False
+    return True
+
+
+def spin_resolvent_fits(plan, nmo, naux, transitions):
+    """Reserve both projected spin frames in addition to the CD workspace."""
+    if not (0 < transitions <= 768 and transitions*nmo*nmo <= 4_000_000):
+        return False
+    # Complex128 eigensolver work and basis transforms, joint transition
+    # vertices, plus left/right pair panels, shifts, solutions and slopes.
+    elements = 16*transitions**2 + 6*naux*transitions + 2*10*transitions*nmo*nmo
+    available = workspace_bytes(plan.max_memory, resident_bytes=plan.resident_bytes)
+    return 16*elements + plan.working_bytes <= available

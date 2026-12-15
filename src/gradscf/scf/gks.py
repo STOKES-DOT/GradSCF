@@ -14,6 +14,7 @@ from jaxtyping import Array
 from ..dft.xc import grid_energy, grid_value_and_grad, hybrid_coeff, parse_recipe, xc_type
 from .core import _contains_jax_tracer, _host_float_unless_traced
 from .facade import _BaseKS
+from .iteration import _spin_program
 from gradscf.scf.inputs.assembly import build_uks_integral_inputs
 from ..solvers.scf import SCFConfig, SCFState, orbital_gradient_norm, orbital_orthogonalizer, solve_scf
 from .rks import RKSResult
@@ -149,6 +150,50 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
         exchange = exchange_matrix(source, blocks)
     exchange = exchange.transpose(0, 2, 1, 3).reshape(2*n, 2*n)
     return j, _hermitian(exchange)
+
+
+def _spinor_df_jk(factors, density):
+    return generalized_jk(None, density, df_factors=factors)
+
+
+@jax.custom_jvp
+def _spinor_df_jk_with_hint(factors, density, occupied):
+    """Project a consistent spinor determinant in bounded auxiliary tiles."""
+    from ..integrals.molecular.jk import _packed_df_layout, _sum_df_tiles, _sum_packed_df
+
+    n = density.shape[0] // 2
+    orbital_density = occupied @ occupied.conj().T
+    tol = 64 * jnp.finfo(density.real.dtype).eps * jnp.maximum(1., jnp.max(jnp.abs(density)))
+    consistent = jnp.max(jnp.abs(density - orbital_density)) <= tol
+
+    def from_orbitals():
+        j, _ = generalized_jk(None, density, df_factors=factors, with_k=False)
+        c = occupied.reshape(2, n, -1)
+
+        def exchange(block):
+            # Z[s,p,Q,i] = sum_q B[Q,p,q] C[s,q,i]. One Gram matrix
+            # contains the diagonal and both complex spin-mixing blocks.
+            z = jnp.einsum("Qpq,sqi->spQi", block, c, precision=Precision.HIGHEST)
+            z = z.reshape(2*n, -1)
+            return jnp.matmul(z, z.conj().T, precision=Precision.HIGHEST)
+
+        start = jnp.zeros_like(density)
+        if factors.ndim == 2:
+            k = _sum_packed_df(factors, n, start, exchange)
+        else:
+            width, _ = _packed_df_layout(n, factors.shape[0], density.dtype.itemsize, True)
+            k = _sum_df_tiles(factors, width, start, exchange)
+        return j, _hermitian(k)
+
+    return jax.lax.cond(consistent, from_orbitals, lambda: _spinor_df_jk(factors, density))
+
+
+@_spinor_df_jk_with_hint.defjvp
+def _spinor_df_jk_with_hint_jvp(primals, tangents):
+    # A coincident density need not have the tangent of the orbital hint.
+    value = _spinor_df_jk_with_hint(*primals)
+    _, differential = jax.jvp(_spinor_df_jk, primals[:2], tangents[:2])
+    return value, differential
 
 
 def _scf_direct_spinor_jk(provider, density, *, cfg, df_factors=None,
@@ -371,18 +416,55 @@ def run_gks_from_integrals(
                 resident_bytes=resident + device_work, host_workspace_bytes=host_work,
                 deriv=0 if xc_type(cfg.xc_spec) == "LDA" else 1, screen_tol=cfg.grid_screen_tol)
 
-    def diagonalize(fock):
-        values, c = jnp.linalg.eigh(_hermitian(x.conj().T @ fock @ x))
-        return values, x @ c
+    eps0, c0 = _spinor_diagonalize(h, x)
+    dm0 = _spinor_density(c0, occ) if init_density is None else jnp.asarray(init_density, dtype=complex_dtype)
+    _validate_hermitian(dm0, (2*n, 2*n), "init_density")
+    final, converged, cycles, gradient = _run_gks_iterations(
+        h=h, s2=s2, x=x, occ=occ, nocc=int(nelectron), dm0=dm0, c0=c0, eps0=eps0,
+        eri=eri, eri_lr=eri_lr, df_factors=df_factors, direct_basis=direct_basis,
+        ao=ao, deriv=deriv, weights=weights, grid_ao=grid_ao, cfg=cfg, kind=kind,
+        nuclear_repulsion=nuclear_repulsion, dispersion_energy=dispersion_energy,
+    )
+    traced = _contains_jax_tracer((converged, cycles))
+    return GKSResult(
+        converged=converged if traced else bool(converged),
+        cycles=cycles if traced else int(cycles),
+        total_energy=_host_float_unless_traced(final.energy),
+        electronic_energy=_host_float_unless_traced(final.energy - nuclear_repulsion),
+        nuclear_repulsion=_host_float_unless_traced(nuclear_repulsion),
+        xc_energy=_host_float_unless_traced(final.aux[0]),
+        exact_exchange_fraction=float(hybrid_coeff(cfg.xc_spec)),
+        mo_energy=jnp.diag(final.mo_coeff.conj().T @ final.fock @ final.mo_coeff).real,
+        mo_coeff=final.mo_coeff, mo_occ=occ, density_matrix=final.density,
+        fock_matrix=final.fock, overlap_matrix=s2, hcore_matrix=h,
+        orbital_gradient_norm=_host_float_unless_traced(gradient),
+        range_separated_coefficients=parse_recipe(cfg.xc_spec).to_range_separated_hybrid_coefficients(),
+        dispersion_energy=dispersion_energy,
+    )
 
-    def density_from(coeff):
-        return _hermitian((coeff * occ) @ coeff.conj().T)
 
+def _spinor_diagonalize(fock, x):
+    values, c = jnp.linalg.eigh(_hermitian(x.conj().T @ fock @ x))
+    return values, x @ c
+
+
+def _spinor_density(coeff, occ):
+    return _hermitian((coeff * occ) @ coeff.conj().T)
+
+
+@_spin_program("cfg", "kind", "nocc")
+def _run_gks_iterations(
+    *, h, s2, x, occ, nocc, dm0, c0, eps0, eri, eri_lr, df_factors, direct_basis,
+    ao, deriv, weights, grid_ao, cfg, kind, nuclear_repulsion, dispersion_energy,
+):
     from .rsh import rsh_preset
     preset = rsh_preset(cfg.xc_spec)
     coefficients = None if preset is None else preset.to_range_separated_hybrid_coefficients()
     incremental = direct_basis is not None and (cfg.jk_backend == "direct" or cfg.only_dfj)
 
+    # Bound the projected spinor tile by the existing single-spin B @ D size.
+    orbital_ri = (cfg.jk_backend == "df" and not cfg.only_dfj and nocc * 2 <= h.shape[0] // 2
+                  and coefficients is None and hybrid_coeff(cfg.xc_spec) != 0.)
     if incremental:
         from ..integrals.backends.native.jk import _prepare_direct_basis
         direct_basis = _prepare_direct_basis(direct_basis)
@@ -398,6 +480,8 @@ def run_gks_from_integrals(
                 df_factors=df_factors, coefficients=coefficients, incremental=previous is not None)
             if previous is not None:
                 matrices = tuple(current+last for current, last in zip(matrices, previous.aux[1]))
+        elif orbital_ri:
+            matrices = _spinor_df_jk_with_hint(df_factors, dm, coeff[:, :nocc])
         energy, exc, fock = generalized_energy_and_fock(
             density=dm, hcore=h, eri=eri, nuclear_repulsion=nuclear_repulsion,
             ao=ao, ao_deriv1=deriv, grid_weights=weights, config=cfg,
@@ -407,12 +491,10 @@ def run_gks_from_integrals(
         )
         return energy, fock, (exc, () if matrices is None else matrices, jnp.asarray(previous is None or not incremental))
 
-    eps0, c0 = diagonalize(h)
-    dm0 = density_from(c0) if init_density is None else jnp.asarray(init_density, dtype=complex_dtype)
-    _validate_hermitian(dm0, (2*n, 2*n), "init_density")
     e0, f0, aux0 = evaluate(dm0, c0, eps0, None)
     result = solve_scf(SCFState(dm0, c0, eps0, e0, f0, aux0),
-        evaluate=evaluate, diagonalize=diagonalize, density_from_coeff=density_from,
+        evaluate=evaluate, diagonalize=lambda f: _spinor_diagonalize(f, x),
+        density_from_coeff=lambda c: _spinor_density(c, occ),
         prepare=prepare_xc if incremental else None,
         diis_error=lambda f, state: x.conj().T @ (
             f @ state.density @ s2 - s2 @ state.density @ f) @ x,
@@ -423,23 +505,7 @@ def run_gks_from_integrals(
             conv_tol_density=cfg.conv_tol_density, conv_tol_grad=cfg.conv_tol_grad,
             damping=cfg.damping, fock_damping_cycles=2,
             energy_only=cfg.convergence_metric == "energy", refresh_on_convergence=incremental))
-    final = result.state
-    traced = _contains_jax_tracer(result)
-    return GKSResult(
-        converged=result.converged if traced else bool(result.converged),
-        cycles=result.cycles if traced else int(result.cycles),
-        total_energy=_host_float_unless_traced(final.energy),
-        electronic_energy=_host_float_unless_traced(final.energy - nuclear_repulsion),
-        nuclear_repulsion=_host_float_unless_traced(nuclear_repulsion),
-        xc_energy=_host_float_unless_traced(final.aux[0]),
-        exact_exchange_fraction=float(hybrid_coeff(cfg.xc_spec)),
-        mo_energy=jnp.diag(final.mo_coeff.conj().T @ final.fock @ final.mo_coeff).real,
-        mo_coeff=final.mo_coeff, mo_occ=occ, density_matrix=final.density,
-        fock_matrix=final.fock, overlap_matrix=s2, hcore_matrix=h,
-        orbital_gradient_norm=_host_float_unless_traced(result.metrics.gradient),
-        range_separated_coefficients=parse_recipe(cfg.xc_spec).to_range_separated_hybrid_coefficients(),
-        dispersion_energy=dispersion_energy,
-    )
+    return result.state, result.converged, result.cycles, result.metrics.gradient
 
 
 @dataclass
@@ -458,16 +524,8 @@ class GKS(_BaseKS):
     scf_result: GKSResult | None = None
 
     def _config(self) -> GKSConfig:
-        return GKSConfig(xc_spec=self.xc, collinear=self.collinear, max_cycle=self.max_cycle,
-                         conv_tol=self.conv_tol, conv_tol_density=self.conv_tol_density,
-                         conv_tol_grad=self.conv_tol_grad, damping=self.damp, level_shift=self.level_shift,
-                         max_memory=self.execution_plan.compute_memory, execution_plan=self.execution_plan,
-                         jk_backend=self.jk_backend,
-                         auxbasis=self.auxbasis, only_dfj=self.only_dfj, df_tol=self.df_tol,
-                         df_max_rank=self.df_max_rank, direct_scf_tol=self.direct_scf_tol,
-                         direct_scf_workers=self.direct_scf_workers,
-                         grid_block_size=self.grid_block_size, grid_max_memory=self.grid_max_memory,
-                         grid_screen_tol=self.grid_screen_tol)
+        return GKSConfig(xc_spec=self.xc, collinear=self.collinear,
+                         df_max_rank=self.df_max_rank, **self._molecular_controls())
 
     def kernel(self, dm0: Array | None = None) -> Any:
         cfg = self._config()
@@ -523,14 +581,3 @@ class GKS(_BaseKS):
 
     def TDDFT(self, **kwargs: Any) -> Any:
         return self._ensure_reference()
-
-    def density_fit(self, auxbasis: str | None = None, *, only_dfj: bool = False) -> "GKS":
-        self.jk_backend = "df"
-        self.auxbasis = auxbasis or "def2-universal-jkfit"
-        self.only_dfj = bool(only_dfj)
-        return self
-
-    def direct_scf(self) -> "GKS":
-        self.jk_backend = "direct"
-        self.only_dfj = False
-        return self
