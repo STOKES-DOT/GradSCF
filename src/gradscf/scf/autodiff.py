@@ -483,6 +483,10 @@ def _repulsion_integrals_from_molecule(molecule: Any) -> Array:
 
 
 def _df_factors_from_molecule(molecule: Any) -> Array | None:
+    if getattr(molecule, "df_factors_lr", None) is not None:
+        raise NotImplementedError(
+            "DifferentiableSCF custom XC uses a single exchange fraction. "
+            "Use the molecular RSH SCF kernels for separate RI exchange operators.")
     df_factors = getattr(molecule, "df_factors", None)
     if df_factors is None:
         return None

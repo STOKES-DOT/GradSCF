@@ -97,7 +97,7 @@ post = mp.MP2(mixed, with_t2=False).run()
 | Controls | Molecular integral evaluation | SCF computation |
 |---|---|---|
 | `execution_device="cpu"` | CPU | CPU. Set `JAX_PLATFORMS=cpu` before importing JAX for a CPU-only process. |
-| `execution_device="gpu", strict_gpu=True` | JAX device one-electron moments, native CUDA direct Coulomb or full-rank explicit RI | GPU. Unsupported SCF integral routes raise. |
+| `execution_device="gpu", strict_gpu=True` | JAX device one-electron moments, native CUDA direct Coulomb or explicit RI | GPU. Unsupported SCF integral routes raise. |
 | `execution_device="hybrid"` | CPU libcint including direct shell contraction. Fixed explicit RI is generated and whitened on CPU. | GPU, including the XC grid and matrix contractions. Live RI geometry AD uses CPU integral products and a device-side differentiable metric solve. |
 | Existing `"auto"` or `"gpu"` without strict mode | Preserve automatic routing and permitted CPU bridges | Follow the existing device preference. |
 
@@ -105,8 +105,9 @@ Strict routing covers molecular SCF integral evaluation, including s–g
 Cartesian and real spherical functions. Choose direct J/K or specify an
 auxiliary basis. Fixed positive range-separation parameters are supported
 for direct J/K on a [range-aware CUDA build](src/gradscf/integrals/_native/README.md#cuda-direct-jk).
-This includes the long-range exchange leg of direct RSH methods and explicit
-RI-J/direct-K combinations where the SCF solver supports them. Older builds
+Direct RSH and explicit RI-J/direct-K are available where supported by
+the SCF solver. Paired RI-K requires the separate range-aware two- and
+three-center capability in the rebuilt native library. Older builds
 report a missing capability in strict mode. Full ERI, the atomic UHF guess,
 local HFX features and external functional callbacks are outside this contract.
 The direct GPU path supports density and geometry response through second
@@ -136,10 +137,12 @@ In explicit auxiliary RI, `integral_storage` controls the whitened factors.
 - `"device"` keeps the full three-index array on the compute device.
 - `"packed"` retains triangular AO pairs and expands bounded auxiliary
   tiles during contractions.
-- `"host"` streams fixed packed factors from CPU memory for hybrid RHF/RKS
-  or UHF/UKS. Restricted RI-MP2 can project occupied–virtual factors in
-  tiles. Its Qov output must fit on the device. General reference export,
-  moving-basis derivatives and unrestricted host-factor MP2 are unsupported.
+- `"host"` streams fixed packed factors from CPU memory for hybrid RHF/RKS,
+  UHF/UKS and ROHF/ROKS. GHF/GKS require device-resident factors. RI-MP2 from
+  RHF or UHF projects occupied–virtual factors in tiles. The complete Qov
+  output (both spin channels for UHF) must fit on the compute device.
+  General reference export, higher-order MP and moving-basis derivatives
+  remain unsupported with host factors.
 - `"auto"` checks the remaining workspace after SCF history, grid and
   direct-exchange reservations. Explicit GPU and hybrid plans prefer
   packed storage for RI-J when it fits and costs no more workspace than
@@ -283,7 +286,7 @@ mf = scf.RHF(mol, execution_device="gpu").density_fit("def2-universal-jkfit").ru
 ```
 
 With the [optional CUDA build](src/gradscf/integrals/_native/README.md#cuda-auxiliary-ri),
-explicit auxiliary fits in RHF/RKS, UHF/UKS and GHF/GKS can generate
+explicit auxiliary fits in RHF/RKS, UHF/UKS, ROHF/ROKS and GHF/GKS can generate
 two- and three-center Coulomb integrals on the GPU. Use
 `.density_fit("def2-universal-jkfit", only_dfj=True)` for fitted J and
 direct exact exchange. The metric rank decision and factorization stay
@@ -327,12 +330,14 @@ Each provider belongs to one orbital frame. See the
 [AO2MO guide](src/gradscf/ao2mo/README.md#named-integral-requests)
 for supported representations and cache lifetimes.
 
-## Direct restricted open-shell SCF
+## Restricted open-shell SCF
 
 ROHF and high-spin ROKS use a common set of real spatial orbitals. The
 default is `jk_backend="full"`. Set `jk_backend="direct"` or call
 `.direct_scf()` before running to use shell-direct J/K without storing
-a full or packed AO ERI tensor.
+a full or packed AO ERI tensor. Calling `.density_fit(auxbasis)` selects
+RI-JK. With `only_dfj=True`, the direct provider supplies the exact exchange
+part of the chosen functional.
 
 ```python
 from gradscf import dft, gto, scf
@@ -340,13 +345,53 @@ from gradscf import dft, gto, scf
 mol = gto.M(atom="Li 0 0 0; H 0 0 3", unit="Bohr", charge=1, spin=1, basis="sto-3g")
 hf = scf.ROHF(mol, jk_backend="direct", direct_scf_workers=4).run()
 ks = dft.ROKS(mol, xc="b3lyp", direct_scf_tol=1e-12).direct_scf().run()
+
+plans = (
+    dict(execution_device="cpu"),
+    dict(execution_device="gpu", strict_gpu=True),
+    dict(execution_device="hybrid"),
+)
+for plan in plans:  # The last two plans require a CUDA-capable installation.
+    fitted = scf.ROHF(mol, integral_storage="packed", **plan).density_fit("weigend").run()
+    split = dft.ROKS(mol, xc="b3lyp", **plan).density_fit("weigend", only_dfj=True).run()
 ```
 
 The direct build uses the current spin densities in each iteration.
 ROHF and global hybrids batch both spin blocks. Semilocal ROKS requests
 only Coulomb for the total density. The screening threshold defaults to
-zero. The restricted open-shell solver does not support RI, range-separated
-exchange or the closed-shell excited-state response interface.
+zero. The low-level `run_rohf_from_integrals` and `run_roks_from_integrals`
+interfaces accept real, whitened `df_factors` in dense or triangular pair
+layout with `jk_backend="df"`. Supply `direct_basis` for RI-J/direct-K.
+Post-SCF consumers that require a single integral representation reject
+RI-J/direct-K. Restricted open-shell range-separated exchange and the
+closed-shell excited-state response interface remain unsupported.
+
+### How the molecular SCF paths compare
+
+All eight facades share device, memory, fitting and convergence controls.
+They prepare new numerical inputs for every fresh solve. For built-in
+functionals the JIT program can be reused at the same shapes, topology and
+static settings. Changes to integrals, geometry-dependent grid data, orbital
+coefficients and initial densities flow through dynamic inputs.
+
+| Family | Density and exchange | SCF update |
+| --- | --- | --- |
+| RHF / RKS | One spatial density, occupied-orbital exchange where eligible | Restricted Fock and one orbital frame |
+| UHF / UKS | J from the spin sum, K for each spin | Two independent orbital frames |
+| ROHF / ROKS | Same spin contractions as UHF / UKS, common coefficients and separate occupations | One Roothaan effective Fock with closed, open and virtual subspaces |
+| GHF / GKS | Spin trace for J, all four complex spinor blocks for K | A Hermitian spinor problem of dimension twice the spatial AO count |
+
+For RI exchange, GHF and global-hybrid GKS can project occupied spinors
+when twice the electron count fits within the spatial AO dimension.
+The SCF checks that the occupied spinors reproduce the trial density
+before taking this path. Complex off-diagonal spin blocks are retained.
+Damped or independent densities use the density contraction. Both routes
+differentiate the physical density and RI factors.
+
+HF omits grid XC. When the memory plan permits, real open-shell KS methods
+reuse grid AOs within a solve. Restricted open-shell occupations can be
+noncontiguous. The RI exchange contraction uses the density when an occupied
+prefix would omit a nonzero occupation.
 
 ## Solved references
 
@@ -392,6 +437,64 @@ External periodic `dft.Functional` models may supply `q_energy_fn` to define a
 real per-cell energy for `D + Z_q + Z_q†`. `dfpt.DFPT(mf, q=q)` then derives the
 finite-q kernel by AD and retains model/reference derivatives. A diagonal-k
 energy alone is insufficient. See [the finite-q contract](src/gradscf/dfpt/FINITE_Q.md#external-energy-functionals).
+
+## Molecular Davidson controls
+
+`tdscf.TDA` and `tdscf.TDDFT` pass `davidson_initial_guess_count`
+through to both restricted and unrestricted solvers. For TDA,
+`davidson_max_trial_vectors` additionally controls expansion width.
+The configured memory budget and subspace size bound the working space.
+
+Unrestricted TDA keeps low-gap spin transitions in separate initial
+columns when space permits and uses the remaining columns to sample
+other directions. A small residual verifies an eigenpair. To check
+the ordering of nearby roots, compare wider searches or diagonalize
+the same response operator directly on a tractable system.
+
+### Range-separated RI exchange
+
+Use `dft.RKS(mol, xc="cam-b3lyp", integral_storage="packed").density_fit("weigend")`
+and run the SCF calculation before calling `tdscf.TDA` or `tdscf.TDDFT`.
+The same interface supports UKS. The full Coulomb and long-range
+exchange fits have separate auxiliary metrics. The range is static.
+The [RSH guide](src/gradscf/scf/RSH.md) covers execution modes, coefficient
+conventions, derivative support and the GKS ground-state interface.
+
+### Restricted molecular RI response
+
+A real, closed-shell singlet with packed RI factors uses the following
+path automatically. For example, with a converged density-fitted `mf`,
+
+```python
+from gradscf import tdscf
+
+td = tdscf.TDDFT(
+    mf,
+    nstates=3,
+    davidson_tol=1e-7,
+    davidson_max_subspace=80,
+    response_kernel_options={"two_electron_mode": "df", "grid_block_size": 4096},
+)
+result = td.kernel()
+```
+
+The two TDHF rows share one traversal of each triangular RI table.
+With `integral_cache="auto"`, the restricted planner retains occupied
+half-transforms when both their construction and the requested Ritz
+space fit. Use `integral_cache="none"` to recompute them per action.
+The action projects onto occupied orbitals, contracts the trial
+vectors in AO columns and transforms the outputs back to virtual
+orbitals. The largest auxiliary intermediates are tiled. Separate
+Coulomb and exchange tables remain independent. Ordered dense factors
+retain both orientations.
+
+The default eigenvalue path can reuse basis actions for a fixed
+linear RI operator with a standard local functional. It verifies
+candidate roots against the actual operator and retains the final
+differentiable metric evaluation. Custom response callbacks use fresh
+actions. At tight tolerances the default independence threshold for
+preconditioned corrections accounts for the orbital-gap scale. The
+requested physical residual tolerance still determines convergence.
 
 ## Local full TDDFT energy derivatives
 

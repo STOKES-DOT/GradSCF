@@ -134,7 +134,8 @@ def test_native_cid_spin_facade(reference):
     mf = getattr(scf, reference)(mol, conv_tol=1e-12, max_cycle=150).run()
     obj = mf.CID(conv_tol=1e-11).run()
     if reference == "UHF":
-        coeff, overlap = np.asarray(mf.mo_coeff), np.asarray(mf.reference.overlap_matrix)
+        assert mf.reference is None
+        coeff, overlap = np.asarray(mf.mo_coeff), np.asarray(mf.scf_result.overlap_matrix)
     else:
         coeff, overlap = (np.asarray(mf.mo_coeff),)*2, np.asarray(mf.scf_result.overlap_matrix)
     expected = spin_op.spin_square(_full_vector(obj.ci, obj.space), 3, (2, 1),

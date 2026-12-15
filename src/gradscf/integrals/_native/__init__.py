@@ -71,7 +71,7 @@ def _attach_cuda_plugin(handle):
 
     # Keep both handles alive and preserve _name for CPU diagnostics and cache keys.
     handle._cuda_plugin = plugin
-    for name in (*_CUDA_SYMBOLS, *_OPTIONAL_CUDA_TARGETS.values()):
+    for name in (*_CUDA_SYMBOLS, *_OPTIONAL_CUDA_TARGETS.values(), "GradSCFLibintXRIRangeCUDA"):
         if hasattr(plugin, name):
             setattr(handle, name, getattr(plugin, name))
 

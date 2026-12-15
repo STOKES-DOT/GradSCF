@@ -24,6 +24,17 @@ def plugin(monkeypatch, tmp_path):
     return library
 
 
+def test_optional_range_ri_capability_is_distinct_from_range_jk(plugin):
+    legacy = SimpleNamespace()
+    native._attach_cuda_plugin(legacy)
+    assert hasattr(legacy, "GradSCFLibintXJKRangeCUDA")
+    assert not hasattr(legacy, "GradSCFLibintXRIRangeCUDA")
+    plugin.GradSCFLibintXRIRangeCUDA = object()
+    current = SimpleNamespace()
+    native._attach_cuda_plugin(current)
+    assert current.GradSCFLibintXRIRangeCUDA is plugin.GradSCFLibintXRIRangeCUDA
+
+
 def test_no_plugin_needs_no_cuda_or_distribution_lookup(plugin):
     native.import_module.side_effect = ModuleNotFoundError(name="gradscf_cuda")
     cpu = SimpleNamespace()

@@ -1,4 +1,6 @@
 """Shared attachment policy for molecular GW self-consistency response."""
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 
@@ -19,6 +21,7 @@ def linear_config(config):
                               restart=20 if config.restart is None else config.restart)
 
 
+@partial(jax.jit, static_argnames=("method",))
 def require_valid(valid, residual, method):
     # These are failure certificates, not physical observables. A live
     # callback payload can retain the eager-seed loop in reverse-mode AD

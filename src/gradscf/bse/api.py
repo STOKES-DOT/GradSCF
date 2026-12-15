@@ -3,6 +3,7 @@
 from dataclasses import fields
 import jax
 import numpy as np
+from .._cache import static_controls
 from .types import BSEConfig
 from .space import make_bse_space, SpinBSESpace
 from .reference import reference_from_source, source_signature
@@ -10,7 +11,7 @@ from .response import run_bse
 from .properties import transition_dipoles, oscillator_strengths, polarizability, absorption_cross_section
 
 
-# Iterative operators close over dynamic spectra/factors during tracing. Keep
+# BSE operators close over dynamic spectra/factors during tracing. Keep
 # that trace stable across newly constructed references, spaces and facades.
 _run_bse_numerics = jax.jit(run_bse, static_argnames=("space", "screening_space", "config"))
 
@@ -83,16 +84,17 @@ class BSE:
         channels = space.channels if isinstance(space, SpinBSESpace) else (space,)
         for mask in (ref.qp_computed_mask, ref.qp_converged_mask):
             if mask is not None:
-                valid = np.shape(mask) == np.shape(ref.qp_energy) and np.asarray(mask).dtype == np.bool_
+                mask = np.asarray(mask)
+                valid = mask.shape == np.shape(ref.qp_energy) and mask.dtype == np.bool_
                 if valid:
                     masks = mask if isinstance(space, SpinBSESpace) else (mask,)
-                    valid = all(np.all(np.asarray(m)[list(c.occupied + c.virtual)])
+                    valid = all(np.all(m[list(c.occupied + c.virtual)])
                                 for c, m in zip(channels, masks))
                 if not valid:
                     raise ValueError(
                         "Every selected BSE level requires an actually computed, converged QP energy"
                     )
-        numerical = run_bse if cfg.solver == "dense" else _run_bse_numerics
+        numerical = _run_bse_numerics if static_controls(cfg, space, screen) else run_bse
         self.result = numerical(
             ref.qp_energy,
             ref.screening_energy,

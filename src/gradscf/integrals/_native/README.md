@@ -232,7 +232,7 @@ The routine is optional for ABI v1 and requires no new link dependency.
 
 The [CUDA build](#cuda-direct-jk) exports `gradscf_libintx_ri_cuda_v1`.
 GradSCF's `csrc/libintx_ri.cu` uses the common Hermite recurrence and
-the selected Boys evaluator for ordinary Coulomb integrals in FP64. A single
+the selected Boys evaluator for ordinary and long-range Coulomb integrals in FP64. A single
 auxiliary Gaussian is expanded against the constant function with no
 extra s normalization. The two-center metric is symmetric. Three-center
 values have shape `(naux, nao * (nao + 1) // 2)` with the lower triangle
@@ -241,9 +241,18 @@ length leaves that order unchanged.
 
 Both orbital and auxiliary bases support Cartesian and real spherical
 s through g shells, including multiple contractions. The CUDA call
-accepts up to 65535 Cartesian functions in its combined table. Unsupported
-tables and CPU builds use the native CPU implementation. Only shell maps
-and schedules can be reused across geometries.
+accepts up to 65535 Cartesian functions in its combined table. Automatic
+ordinary Coulomb plans can use the CPU for unsupported tables. Only shell
+maps and schedules can be reused across geometries.
+
+`integrals.make_auxiliary_plan(orbital, auxiliary, omega=0.33)` binds
+`erf(omega*r12)/r12` to **both** the metric and the packed three-center
+vertices. The static range in inverse Bohr participates in the metric cache
+signature. With the default `omega=0.`, both use ordinary Coulomb. Positive
+omega requires a rebuilt CPU library exporting `GradSCFRIRange` for host
+work and a CUDA extension exporting `GradSCFLibintXRIRangeCUDA` for device
+work. The J/K capability alone cannot certify RI support. Select
+`integral_device="cpu"` explicitly to run the integrals on a CPU in a GPU job.
 
 `plan.evaluate` returns values. For fixed geometry and auxiliary parameters,
 compute `metric = plan.metric_factor(p, aux)` once, then differentiate
@@ -251,11 +260,19 @@ compute `metric = plan.metric_factor(p, aux)` once, then differentiate
 basis. The three-center products support coefficient JVPs, VJPs and
 Hessian actions, and first-order exponent JVPs and VJPs. Auxiliary
 primitive parameters and higher exponent products remain unsupported.
-The default fixed-geometry path selects the metric rank and computes its
+For ordinary Coulomb, the default fixed-geometry path selects the metric rank and computes its
 Cholesky or spectral factor on the host. Strict GPU uses the full-rank
 device Cholesky contract below. The ordinary CUDA path whitens packed three-center values on
 device. [Streamed GW](../../gw/README.md#streamed-native-ri) projects
 each raw block first.
+
+Positive `omega` uses a symmetric inverse square root of the auxiliary
+metric on the subspace with eigenvalues above `lindep` on both CPU and
+GPU. The output keeps its auxiliary row count. The retained numerical
+rank can be smaller. The tangent rule includes rotations between
+retained and discarded subspaces and solves the inverse-square-root
+response without individual eigenvector derivatives. An ambiguous
+cutoff invalidates the derivative. The range is a fixed parameter.
 
 ## RI coordinate products
 
@@ -265,7 +282,7 @@ positions in the caller for molecular derivatives. The molecular SCF input
 builders do this when tracing an explicit auxiliary fit. Fixed basis
 exponents and contraction coefficients are required.
 
-`plan.geometry_factors(p, aux, lindep=1e-12)` computes `V = L @ L.T`
+For ordinary Coulomb, `plan.geometry_factors(p, aux, lindep=1e-12)` computes `V = L @ L.T`
 and solves `L @ factors = three` with JAX. Both `V` and `three` respond
 to center displacements. Every squared Cholesky pivot must exceed
 `lindep`. A failed rank check raises a value error in eager execution
@@ -410,7 +427,7 @@ int32 `(nshell, 8)` array, using libcint's public table layout. The dynamic
 `env` is a JAX float64 vector. The caller supplies normalized contraction
 coefficients in libcint convention and coordinates in Bohr. The range parameter
 `env[PTR_RANGE_OMEGA]` is zero for ordinary Coulomb and may be positive for the
-ERI value/geometry paths. Enable JAX x64 before constructing arrays. Tables may
+ERI and auxiliary RI paths. Enable JAX x64 before constructing arrays. Tables may
 be closed over by `jax.jit`; changing coordinates/exponents/coefficients in
 `env` updates values without replacing the static topology.
 
@@ -520,8 +537,8 @@ same first/second coordinate JVP/VJP and Hessian products as ordinary ERIs.
 Packed values and first/second coordinate products use the compact layout
 directly. Range-separated shell-direct J/K also accepts fixed omega, with its
 own density/coordinate products and zero-screening requirement for geometry.
-These paths do not imply range-separated auxiliary RI, omega differentiation,
-higher range-separated coordinate products or basis-parameter derivatives.
+The [auxiliary RI path](#cuda-auxiliary-ri) has its own derivative contract.
+Omega differentiation and higher range-separated coordinate products remain unsupported.
 
 The focused check is `tests/integrals/test_native_long_range_eri.py`: PySCF
 erf-Coulomb values, ordinary-Coulomb regression, first/second directional finite

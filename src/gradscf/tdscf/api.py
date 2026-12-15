@@ -122,7 +122,8 @@ class _BaseTD:
 
         rsh_source = (rsh_preset(getattr(self.mf, "xc", None) or getattr(self.mf, "xc_spec", "")) is not None
                       or getattr(self.mf, "range_separated_coefficients", None) is not None
-                      or getattr(self.mf, "eri_lr", None) is not None)
+                      or getattr(self.mf, "eri_lr", None) is not None
+                      or getattr(self.mf, "df_factors_lr", None) is not None)
         if rsh_source:
             from ..scf.facade import RKS, UKS
             from ..scf.molecules import RestrictedMolecule, UnrestrictedMolecule
@@ -191,6 +192,8 @@ class _BaseTD:
             "xc_params": params,
             "occupation_tolerance": self.occupation_tolerance,
             "excitation_threshold": self.excitation_threshold,
+            "davidson_initial_guess_count": self.davidson_initial_guess_count,
+            "davidson_max_trial_vectors": self.davidson_max_trial_vectors,
         }
 
     def _response_options(self):
@@ -213,8 +216,6 @@ class _BaseTD:
                 "davidson_tol": self.davidson_tol,
                 "davidson_max_iter": self.davidson_max_iter,
                 "davidson_max_subspace": self.davidson_max_subspace,
-                "davidson_initial_guess_count": self.davidson_initial_guess_count,
-                "davidson_max_trial_vectors": self.davidson_max_trial_vectors,
                 "tda_gradient_mode": self.tda_gradient_mode,
                 "eigenvector_adjoint_tol": self.eigenvector_adjoint_tol,
                 "eigenvector_adjoint_max_iter": self.eigenvector_adjoint_max_iter,

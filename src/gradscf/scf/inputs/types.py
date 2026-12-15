@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
+from numbers import Real
 from typing import Any, Literal
 from jaxtyping import Array
 from gradscf.integrals.basis import CartesianBasis
@@ -24,8 +26,29 @@ _UKS_KERNEL_FIELDS = _SCF_KERNEL_FIELDS + (
 )
 
 
-def _scf_kernel_kwargs(inputs, names) -> dict[str, Any]:
+def validate_df_omega(inputs, config):
+    """An LR fit belongs to one static erf range, independently of its rank."""
+    omega = inputs.df_omega
+    has_lr = inputs.df_factors_lr is not None
+    if has_lr or omega is not None:
+        if (not has_lr or inputs.df_factors is None or isinstance(omega, bool)
+                or not isinstance(omega, Real) or not isfinite(omega) or omega <= 0.):
+            raise ValueError("Range-separated RI requires both factor tables and a positive df_omega.")
+    if config is None:
+        return
+    from ..rsh import rsh_preset
+
+    preset = (rsh_preset(config.xc_spec) if config.jk_backend == "df"
+              and not getattr(config, "only_dfj", False) else None)
+    if omega != (None if preset is None else preset.default_omega):
+        raise ValueError("RI df_omega differs from the requested SCF exchange operator.")
+
+
+def _scf_kernel_kwargs(inputs, names, config) -> dict[str, Any]:
+    validate_df_omega(inputs, config)
     kwargs = {name: getattr(inputs, name) for name in names}
+    if inputs.df_factors_lr is not None:
+        kwargs["df_factors_lr"] = inputs.df_factors_lr
     if inputs.grid_ao is not None:
         kwargs["grid_ao"] = inputs.grid_ao
     if inputs.eri_lr is not None or inputs.dispersion_energy is not None:
@@ -64,10 +87,12 @@ class RKSIntegralInputs:
     dispersion_energy: Array | None = None
     grid_ao: Any | None = None
     ao_transform: Array | None = None
+    df_factors_lr: Array | None = None
+    df_omega: float | None = None
 
-    def as_rks_kwargs(self) -> dict[str, Any]:
+    def as_rks_kwargs(self, *, config=None) -> dict[str, Any]:
         """Return keyword arguments accepted by run_rks_from_integrals."""
-        return _scf_kernel_kwargs(self, _RKS_KERNEL_FIELDS)
+        return _scf_kernel_kwargs(self, _RKS_KERNEL_FIELDS, config)
 
     def response_eri_pair_matrix(self) -> Array | None:
         """Return packed AO-pair ERI data for response assembly when available."""
@@ -117,10 +142,12 @@ class UKSIntegralInputs:
     dispersion_energy: Array | None = None
     grid_ao: Any | None = None
     ao_transform: Array | None = None
+    df_factors_lr: Array | None = None
+    df_omega: float | None = None
 
-    def as_uks_kwargs(self) -> dict[str, Any]:
+    def as_uks_kwargs(self, *, config=None) -> dict[str, Any]:
         """Return keyword arguments accepted by run_uks_from_integrals."""
-        kwargs = _scf_kernel_kwargs(self, _UKS_KERNEL_FIELDS)
+        kwargs = _scf_kernel_kwargs(self, _UKS_KERNEL_FIELDS, config)
         if self.direct_basis is not None:
             kwargs["direct_basis"] = self.direct_basis
         return kwargs

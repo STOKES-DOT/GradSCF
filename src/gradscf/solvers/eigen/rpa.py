@@ -22,6 +22,25 @@ DEFAULT_RPA_MAXITER = 512
 __all__ = ["implicit_differential_davidson_lowest_tdhf"]
 
 
+def _projected_pencil(v, w, u1, u2):
+    """Project H and J in the real paired basis without doubling the OV rows."""
+    plus, minus = v + w, v - w
+    hp = _matmul(plus.T, u1 + u2)
+    hm = _matmul(minus.T, u1 - u2)
+    a, b = _symmetrize(.5 * (hp + hm)), _symmetrize(.5 * (hp - hm))
+    # The off-diagonal metric block is skew-symmetric, even when the
+    # individual plus/minus frames are orthonormal.
+    cross = _matmul(minus.T, plus)
+    c, d = _symmetrize(cross), .5 * (cross - cross.T)
+    return jnp.block([[a, b], [b, a]]), jnp.block([[c, d], [-d, -c]])
+
+
+def _pair_residual(x, y, hx, hy, omega):
+    rx, ry = hx - x * omega[None, :], hy + y * omega[None, :]
+    norm = jnp.sqrt(jnp.sum(jnp.abs(rx)**2, axis=0) + jnp.sum(jnp.abs(ry)**2, axis=0))
+    return rx, ry, norm
+
+
 def _davidson_lowest_tdhf(
     vind: Callable[[Array], Array],
     *,
@@ -34,10 +53,11 @@ def _davidson_lowest_tdhf(
     matrix_eps: float = 1e-10,
     preconditioner_floor: float = 1e-8,
     preconditioner_level_shift: float = 0.0,
-    orth_eps: float = 1e-10,
+    orth_eps: float | None = None,
     initial_vectors: Array | None = None,
     initial_guess_count: int | None = None,
     workload_callback: Callable[[dict], None] | None = None,
+    reuse_linear_action: bool = False,
 ) -> tuple[Array, Array, Array, Array]:
     """Real structured Davidson for stable TDHF/TDDFT problems in JAX.
 
@@ -47,6 +67,8 @@ def _davidson_lowest_tdhf(
     Its ordered host intervals include diagnostic synchronization overhead.
     """
 
+    if not isinstance(reuse_linear_action, bool):
+        raise TypeError("reuse_linear_action must be a static bool")
     if initial_guess_count is not None and (
         isinstance(initial_guess_count, bool)
         or not isinstance(initial_guess_count, Integral)
@@ -130,6 +152,12 @@ def _davidson_lowest_tdhf(
         dtype=dtype,
     )
     eps_arr = jnp.asarray(matrix_eps, dtype=dtype)
+    if orth_eps is None:
+        # Preconditioning divides the residual by a gap. Do not discard
+        # a still-needed independent direction at tight energy tolerances.
+        scale = jnp.maximum(1., jnp.max(jnp.abs(diag)))
+        floor = 64 * jnp.finfo(dtype).eps
+        orth_eps = jnp.minimum(1.e-10, jnp.maximum(floor, .01 * tol_arr / scale))
     orth_eps_arr = jnp.asarray(orth_eps, dtype=dtype)
     full_diag = jnp.concatenate([diag, -diag])
 
@@ -150,12 +178,6 @@ def _davidson_lowest_tdhf(
         basis_dim_in: Array,
         iteration: Array,
     ) -> tuple[Array, Array, Array, Array, Array, Array]:
-        primary_basis = jnp.concatenate([v_in.T.conj(), w_in.T.conj()], axis=1)
-        dual_basis = jnp.concatenate([w_in.T.conj(), v_in.T.conj()], axis=1)
-        primary_action = jnp.concatenate([u1_in.T, -u2_in.T], axis=1)
-        dual_action = jnp.concatenate([u2_in.T, -u1_in.T], axis=1)
-        projected_basis = jnp.concatenate([primary_basis, dual_basis], axis=0)
-        projected_action = jnp.concatenate([primary_action, dual_action], axis=0)
         projected_active = jnp.concatenate([active_in, active_in])
         active_outer = projected_active[:, None] & projected_active[None, :]
         # Preserve the RPA metric under projection. Q.T R Q is not a
@@ -163,15 +185,7 @@ def _davidson_lowest_tdhf(
         # Instead solve (Q.T H Q)c = omega (Q.T J Q)c. H is positive definite
         # for the stable problem; Cholesky turns the inverse-frequency pencil
         # into a small real symmetric eigenproblem, without forming physical H.
-        physical_metric = jnp.concatenate(
-            [jnp.ones(dim, dtype=dtype), -jnp.ones(dim, dtype=dtype)]
-        )
-        projected_h = _symmetrize(
-            _matmul(projected_basis, (projected_action * physical_metric).T)
-        )
-        projected_j = _symmetrize(
-            _matmul(projected_basis * physical_metric, projected_basis.T)
-        )
+        projected_h, projected_j = _projected_pencil(v_in, w_in, u1_in, u2_in)
         inactive_sign = jnp.concatenate(
             [
                 jnp.ones((max_subspace,), dtype=dtype),
@@ -200,26 +214,39 @@ def _davidson_lowest_tdhf(
         dual_coeff = coefficients[max_subspace:]
         x_full = _matmul(v_in, primary_coeff) + _matmul(w_in, dual_coeff)
         y_full = _matmul(w_in, primary_coeff) + _matmul(v_in, dual_coeff)
-        if workload is not None:
-            workload.record(
-                "apply_start", "residual", iteration=iteration, columns=nroots,
-                effective_columns=jnp.sum(selected_valid), subspace_dim=basis_dim_in,
-                residual_norms=missing_residuals, action_norm=_tree_norm((x_full, y_full)),
+
+        def true_residual(_):
+            if workload is not None:
+                workload.record(
+                    "apply_start", "residual", iteration=iteration, columns=nroots,
+                    effective_columns=jnp.sum(selected_valid), subspace_dim=basis_dim_in,
+                    residual_norms=missing_residuals, action_norm=_tree_norm((x_full, y_full)),
+                )
+            applied_x, applied_y = apply_pair(x_full, y_full)
+            r_x, r_y, residual_norms = _pair_residual(x_full, y_full, applied_x, applied_y, omega)
+            residual_norms = jnp.where(selected_valid, residual_norms, jnp.inf)
+            if workload is not None:
+                workload.record(
+                    "apply_end", "residual", iteration=iteration, columns=nroots,
+                    effective_columns=jnp.sum(selected_valid), subspace_dim=basis_dim_in,
+                    residual_norms=residual_norms,
+                    action_norm=_tree_norm((applied_x, applied_y)),
+                )
+            return r_x, r_y, residual_norms
+
+        if reuse_linear_action:
+            # H[V,W] and H[W,V] are already available as (U1,U2) and
+            # (U2,U1). Verify every candidate with the actual row action.
+            hx = _matmul(u1_in, primary_coeff) + _matmul(u2_in, dual_coeff)
+            hy = _matmul(u2_in, primary_coeff) + _matmul(u1_in, dual_coeff)
+            rx, ry, norms = _pair_residual(x_full, y_full, hx, hy, omega)
+            norms = jnp.where(selected_valid, norms, jnp.inf)
+            r_x, r_y, residual_norms = jax.lax.cond(
+                _all_roots_converged(norms, tol_arr), true_residual,
+                lambda _: (rx, ry, norms), operand=None,
             )
-        applied_x, applied_y = apply_pair(x_full, y_full)
-        r_x = applied_x - x_full * omega[None, :]
-        r_y = applied_y + y_full * omega[None, :]
-        residual_norms = jnp.sqrt(
-            jnp.sum(jnp.abs(r_x) ** 2, axis=0) + jnp.sum(jnp.abs(r_y) ** 2, axis=0)
-        )
-        residual_norms = jnp.where(selected_valid, residual_norms, jnp.inf)
-        if workload is not None:
-            workload.record(
-                "apply_end", "residual", iteration=iteration, columns=nroots,
-                effective_columns=jnp.sum(selected_valid), subspace_dim=basis_dim_in,
-                residual_norms=residual_norms,
-                action_norm=_tree_norm((applied_x, applied_y)),
-            )
+        else:
+            r_x, r_y, residual_norms = true_residual(None)
         return omega, x_full, y_full, r_x, r_y, residual_norms
 
     def _append_new_pairs(
@@ -555,15 +582,19 @@ def implicit_differential_davidson_lowest_tdhf(
     matrix_eps: float = 1e-10,
     preconditioner_floor: float = 1e-8,
     preconditioner_level_shift: float = 0.0,
-    orth_eps: float = 1e-10,
+    orth_eps: float | None = None,
     initial_guess_count: int | None = None,
     workload_callback: Callable[[dict], None] | None = None,
+    reuse_linear_action: bool = False,
 ) -> tuple[Array, Array, Array, Array]:
     """Return TDHF Davidson roots with implicit eigenvalue differentiation.
 
     An explicit initial count broadens the diagonal seed independently of the
     requested root count. Residual convergence alone does not certify that the
     initial space reaches every lower-energy symmetry sector.
+
+    Set reuse_linear_action only for a fixed real linear RPA map with
+    exchangeable X/Y blocks. The final metric action stays differentiable.
     """
 
     dim = int(size)
@@ -598,6 +629,7 @@ def implicit_differential_davidson_lowest_tdhf(
         orth_eps=orth_eps,
         initial_guess_count=initial_guess_count,
         workload_callback=workload,
+        reuse_linear_action=reuse_linear_action,
     )
     x_vecs = jax.lax.stop_gradient(x_vecs)
     y_vecs = jax.lax.stop_gradient(y_vecs)
@@ -618,12 +650,14 @@ def implicit_differential_davidson_lowest_tdhf(
         denominator,
         jnp.asarray(1e-30, dtype=x_vecs.dtype),
     )
-    values = require_converged_derivative(numerator / denominator, converged)
+    values = numerator / denominator
+    if reuse_linear_action or workload is not None:
+        _, _, residual_norms = _pair_residual(x_vecs, y_vecs, top, bottom, values)
+        if reuse_linear_action:
+            converged &= _all_roots_converged(
+                residual_norms, _residual_tol_with_dtype_slack(tol, x_vecs.dtype))
+    values = require_converged_derivative(values, converged)
     if workload is not None:
-        residual_norms = jnp.sqrt(
-            jnp.sum(jnp.abs(top - x_vecs * values[None, :]) ** 2, axis=0)
-            + jnp.sum(jnp.abs(bottom + y_vecs * values[None, :]) ** 2, axis=0)
-        )
         workload.record(
             "apply_end", "implicit_metric", iteration=None, columns=x_vecs.shape[1],
             effective_columns=x_vecs.shape[1], subspace_dim=None,

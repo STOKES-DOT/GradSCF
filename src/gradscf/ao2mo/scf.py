@@ -38,7 +38,7 @@ def prepare_scf_source(source, *, max_memory=None, allow_rohf=False, reserved_by
     rohf = allow_rohf and isinstance(source, ROKS)
     if (not isinstance(source, (RKS, UKS)) and not rohf) or str(source.xc).strip().lower() != "hf":
         raise NotImplementedError("Post-HF source preparation requires RHF/UHF; ROHF and DFT are not supported")
-    if allow_host_ri and isinstance(source, RKS) and not rohf:
+    if allow_host_ri and not rohf:
         source._check_reference_source(allow_host_ri=True)
     else:
         source._check_reference_source()
@@ -46,14 +46,17 @@ def prepare_scf_source(source, *, max_memory=None, allow_rohf=False, reserved_by
     if jnp.iscomplexobj(coeff):
         raise NotImplementedError("Post-HF source preparation requires real orbitals")
     unrestricted = isinstance(source, UKS) or rohf
-    if rohf:
+    if rohf or (unrestricted and source._scf_inputs is not None and source.scf_result is not None):
+        # Both spin Focks are already available. Building a response reference
+        # would materialize unrelated data and cannot export fixed host RI.
         inputs, result = source._scf_inputs, source.scf_result
-        if inputs is None or result is None:
-            raise RuntimeError('Solved ROHF spin Focks are missing; run SCF again before post-HF preparation')
-        ns, cs = (inputs.nalpha, inputs.nbeta), (coeff, coeff)
-        focks = tuple(transform_fock(f, coeff) for f in
-                      (result.fock_matrix_alpha, result.fock_matrix_beta))
-        reference_energy = result.total_energy
+        spin_focks = (getattr(result, "fock_matrix_alpha", None), getattr(result, "fock_matrix_beta", None))
+        if inputs is None or any(f is None for f in spin_focks):
+            raise RuntimeError('Solved spin Fock data is missing; run SCF again before post-HF preparation')
+        ns = (inputs.nalpha, inputs.nbeta)
+        cs = (coeff, coeff) if rohf else tuple(coeff)
+        focks = tuple(transform_fock(f, c) for c, f in zip(cs, spin_focks))
+        reference_energy = getattr(result, "total_energy", None)
         hcore = inputs.hcore
         factors, direct = inputs.df_factors, getattr(inputs,'direct_basis',None)
         eri, pair = inputs.eri, getattr(inputs,'eri_pair_matrix',None)

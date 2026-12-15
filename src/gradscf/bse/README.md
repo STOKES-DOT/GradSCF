@@ -166,10 +166,12 @@ Matsubara-to-real-axis continuation or root tracking across GW pole crossings.
 ## Storage and solver boundaries
 
 The default Davidson path does not form the transition-space A/B matrices or
-four-index W. A/B actions screen contracted trial vectors in orbital blocks;
-for wider trial blocks they instead screen a bare factor slab and contract it
-in auxiliary blocks. Neither path caches full screened virtual-pair or
-occupied-virtual factors. Reverse mode rematerializes these block intermediates.
+four-index W. For direct screening with nocc ≤ min(nvir, block_size),
+A applies the symmetric inverse dielectric to the occupied pair panel once
+per spin. This replaces the bare occupied panel in subsequent actions.
+Other A actions and the B action screen contracted trial vectors in orbital
+blocks. Wider trial blocks use bare factor slabs and auxiliary blocks.
+Screened virtual-pair and occupied-virtual arrays remain transient. Reverse mode rematerializes these block intermediates.
 The bare MO factor input remains resident.
 
 Static screening defaults to the bounded dense/direct solve. Select a
@@ -290,6 +292,14 @@ A_ia(s),jb(t) = delta_st delta_ij delta_ab gap^QP_ia(s)
                + (ia_s|jb_t) - delta_st W(ij_s,ab_s)
 B_ia(s),jb(t) = (ia_s|jb_t) - delta_st W(ib_s,aj_s)
 ```
+
+The first `BSE(ugw)` call requests both spin MO factor panels together.
+A second optical calculation on the same converged driver can share
+the panels while the first reference is alive. The GW driver holds a
+weak reference and checks the source, device and export limits on reuse.
+Each optical solve builds screening for its own requested window.
+Dense and Davidson solves reuse compiled programs across matching
+spaces and static settings while taking spectra and factors as inputs.
 
 Same-spin direct actions reuse the restricted factorized kernels. One joint
 low-rank charge action supplies the intra- and inter-spin exchange terms.

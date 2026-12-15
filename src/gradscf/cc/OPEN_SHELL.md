@@ -129,9 +129,14 @@ validates convergence and SCF input freshness; use `run_ucc`/`solve_ci` under JI
 
 ## Cost and references
 
-The initial implementation materializes dense spin ERIs with O((2*nmo)^4)
-storage. It supports DF input transformation but is not a DF-CC contraction
-algorithm. CI retains the existing determinant and connection limits.
+For SCF-backed UCCD and UCCSD, UHF and ROHF use the same selected
+integral blocks. ROHF supplies the common orbital coefficients twice
+and keeps the two physical spin Focks. The resulting blocks can be
+reused by Lambda, density and triples calculations. The virtual-only
+interaction follows the selected dense, RI or direct integral source.
+The cluster amplitudes remain dense. Explicit MO references still
+supply the full spin-resolved ERIs. CI retains its determinant and
+connection limits.
 
 The CC contractions are adapted from PySCF 2.9.0 `gccsd` and `gintermediates`;
 see [NOTICE.md](NOTICE.md) for exact source hashes and Apache-2.0 attribution.

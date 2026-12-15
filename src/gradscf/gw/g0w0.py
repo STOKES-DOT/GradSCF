@@ -645,6 +645,7 @@ def g0w0_cd_unrestricted(
     screening_config=None,
     v_mf_matrix=None,
     reserved_bytes: int = 0,
+    resolvent_expansion: bool = False,
 ) -> GWResult:
     """Spin-unrestricted G0W0 with contour deformation.
 
@@ -665,7 +666,36 @@ def g0w0_cd_unrestricted(
     supplies independent alpha/beta spectra for W (evGW0); G still uses
     ``mo_energy_poles``. Both spin channels currently require occupied and
     virtual orbitals for the spin-resolved contour Fermi estimates.
+    The optional resolvent_expansion requests a bounded shared retarded
+    RPA model for complete ordered spin frames. Direct CD is the default.
     """
+    inputs = _prepare_unrestricted(
+        mo_energy=mo_energy, mo_coeff=mo_coeff, nocc=nocc, df_factors=df_factors,
+        fock_matrix=fock_matrix, hcore_matrix=hcore_matrix, density_matrix=density_matrix,
+        nw=nw, orbs=orbs, max_memory=max_memory, reserved_bytes=reserved_bytes,
+        screening_config=screening_config, v_mf_matrix=v_mf_matrix)
+    if resolvent_expansion:
+        from ._memory import cpu_resolvent_inputs, spin_resolvent_fits
+
+        nmo = inputs["mo_energy"][0].size
+        transitions = sum(no*(nmo-no) for no in inputs["nocc"])
+        plan = inputs["_preparation"]["plan"]
+        arrays = (mo_energy, mo_coeff, df_factors, fock_matrix, hcore_matrix, density_matrix,
+                  v_mf_matrix, mo_energy_poles, screening_energy, eta if isinstance(eta, jax.Array) else None)
+        resolvent_expansion = (
+            plan is not None and screening_config is None and inputs["orbs"] == tuple(range(nmo))
+            and cpu_resolvent_inputs(arrays, jax.config.jax_default_device, allow_traced=True)
+            and spin_resolvent_fits(plan, nmo, df_factors.shape[0], transitions))
+    return _run_ugw_numerics(
+        **inputs, resolvent_expansion=resolvent_expansion, eta=eta, diff_mode=diff_mode, qp_solver=qp_solver,
+        mo_energy_poles=mo_energy_poles, screening_energy=screening_energy,
+        linearized=linearized, evaluate_only=evaluate_only)
+
+
+def _prepare_unrestricted(*, mo_energy, mo_coeff, nocc, df_factors, fock_matrix,
+                          hcore_matrix, density_matrix, nw, orbs, max_memory,
+                          reserved_bytes, screening_config=None, v_mf_matrix=None):
+    """Plan on the input device and transform each fixed orbital frame once."""
     df_factors = jnp.asarray(df_factors)
     if screening_config is not None:
         from ..solvers import LinearSolverConfig
@@ -674,15 +704,6 @@ def g0w0_cd_unrestricted(
         if screening_config.method != "gmres":
             raise ValueError("Explicit screening_config supports GMRES; omit it for dense screening")
     e_a, e_b = (jnp.asarray(e, dtype=jnp.float64) for e in mo_energy)
-    p_a, p_b = (
-        (e_a, e_b)
-        if mo_energy_poles is None
-        else (jnp.asarray(p, dtype=jnp.float64) for p in mo_energy_poles)
-    )
-    s_a, s_b = ((p_a, p_b) if screening_energy is None else
-                tuple(jnp.asarray(e, dtype=jnp.float64) for e in screening_energy))
-    if any(e.shape != e_a.shape for e in (e_b, p_a, p_b, s_a, s_b)):
-        raise ValueError('Unrestricted G/W spectra must have the same (nmo,) shape.')
     c_a, c_b = (jnp.asarray(c, dtype=jnp.float64) for c in mo_coeff)
     nocc_a, nocc_b = int(nocc[0]), int(nocc[1])
     nmo = e_a.shape[0]
@@ -691,11 +712,9 @@ def g0w0_cd_unrestricted(
     orbs = _requested_orbitals(orbs,nmo)
 
     selected = not jnp.iscomplexobj(df_factors)
-    prepared_a = prepared_b = None
     if selected:
         from ._memory import plan_gw
         from .integrals import prepare_selected_factors
-        from .screened import screened_w_selected
         reserved = reserved_bytes+array_storage_bytes(*jax.tree.leaves(
             (mo_energy, fock_matrix, hcore_matrix, density_matrix, v_mf_matrix)))
         plan = plan_gw(df_factors, c_a, nocc=max(nocc_a, nocc_b),
@@ -711,14 +730,14 @@ def g0w0_cd_unrestricted(
                 reserved_bytes=reserved+extra)
         vertices_a = prepare(c_a, nocc_a, array_storage_bytes(c_b))
         vertices_b = prepare(c_b, nocc_b, array_storage_bytes(c_a, *vertices_a.values()))
-        b_a = b_b = None
-        b_ov_a, b_ov_b = vertices_a["b_ov"], vertices_b["b_ov"]
         exchange_a, exchange_b = vertices_a["exchange"], vertices_b["exchange"]
     else:
         if screening_config is not None:
             raise NotImplementedError("Unrestricted screened-action planning requires real molecular factors")
         b_a, b_b = _mo_factors(df_factors, c_a), _mo_factors(df_factors, c_b)
-        b_ov_a, b_ov_b = b_a[:, :nocc_a, nocc_a:], b_b[:, :nocc_b, nocc_b:]
+        plan = None
+        vertices_a = dict(b_mn=b_a, b_ov=b_a[:, :nocc_a, nocc_a:])
+        vertices_b = dict(b_mn=b_b, b_ov=b_b[:, :nocc_b, nocc_b:])
         exchange_a = jnp.diag(_exchange_mo(b_a, nocc_a))[jnp.asarray(orbs)]
         exchange_b = jnp.diag(_exchange_mo(b_b, nocc_b))[jnp.asarray(orbs)]
 
@@ -744,93 +763,111 @@ def g0w0_cd_unrestricted(
     delta_v_a = correction(c_a, exchange_a, potential_a)
     delta_v_b = correction(c_b, exchange_b, potential_b)
 
+    return dict(mo_energy=(e_a, e_b), mo_coeff=(c_a, c_b), nocc=(nocc_a, nocc_b),
+                orbs=orbs, nw=int(nw), _preparation=dict(
+                    plan=plan, vertices=(vertices_a, vertices_b),
+                    delta_v=(delta_v_a, delta_v_b), grid=scaled_legendre_grid(nw)))
+
+
+def _spin_response(omega, channels):
+    return sum(rho_response_iw(omega, energy, ov, spin_factor=2.)
+               for energy, ov, _ in channels)
+
+
+@jax.jit
+def _screen_unrestricted(preparation, spectra):
+    """One dielectric per frequency serves both frames, including static W."""
+    from .screened import screened_w_selected
+
+    vertices = preparation["vertices"]
+    channels = tuple((e, v["b_ov"], 2.) for e, v in zip(spectra, vertices))
+    joint = jnp.concatenate([v["b_mp"] for v in vertices], axis=1)
+    freqs, _ = preparation["grid"]
+    return screened_w_selected(joint, lambda w: _spin_response(w, channels),
+        jnp.concatenate((jnp.zeros(1), freqs)), preparation["plan"], channels=channels)
+
+
+def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
+                  diff_mode, qp_solver="secant", mo_energy_poles=None,
+                  screening_energy=None, linearized=False, evaluate_only=False,
+                  resolvent_expansion=False):
+    """Apply the coupled two-spin CD model to dynamic G and W spectra."""
     from .outer_response import require_occupation_gap
-    for spectrum, occupation in ((p_a, nocc_a), (p_b, nocc_b), (s_a, nocc_a), (s_b, nocc_b)):
-        require_occupation_gap(spectrum, occupation, 'Unrestricted G0W0')
-    ef_a = 0.5 * (jnp.max(p_a[:nocc_a]) + jnp.min(p_a[nocc_a:]))
-    ef_b = 0.5 * (jnp.max(p_b[:nocc_b]) + jnp.min(p_b[nocc_b:]))
 
-    freqs, wts = scaled_legendre_grid(nw)
+    e_a, e_b = mo_energy
+    p_a, p_b = (
+        (e_a, e_b)
+        if mo_energy_poles is None
+        else (jnp.asarray(p, dtype=jnp.float64) for p in mo_energy_poles)
+    )
+    s_a, s_b = ((p_a, p_b) if screening_energy is None else
+                tuple(jnp.asarray(e, dtype=jnp.float64) for e in screening_energy))
+    if any(e.shape != e_a.shape for e in (e_b, p_a, p_b, s_a, s_b)):
+        raise ValueError('Unrestricted G/W spectra must have the same (nmo,) shape.')
+    poles, spectra = (p_a, p_b), (s_a, s_b)
+    for spin, occupied in enumerate(nocc):
+        require_occupation_gap(poles[spin], occupied, "Unrestricted G0W0")
+        if screening_energy is not None:
+            require_occupation_gap(spectra[spin], occupied, "Unrestricted G0W0")
 
-    def response_fn(omega):
-        return rho_response_iw(omega, s_a, b_ov_a, spin_factor=2.0) + rho_response_iw(
-            omega, s_b, b_ov_b, spin_factor=2.0
-        )
+    vertices, plan = _preparation["vertices"], _preparation["plan"]
+    freqs, wts = _preparation["grid"]
+    # Even for fixed W0 the retarded residues follow the moving G poles.
+    channels = tuple((e, v["b_ov"], 1.) for e, v in zip(spectra, vertices))
+    projected = _preparation.get("projected")
+    if plan is not None and projected is None:
+        projected = _screen_unrestricted(_preparation, spectra)
 
-    channels = ((s_a, b_ov_a, 1.0), (s_b, b_ov_b, 1.0))
-    if selected:
-        # One dielectric factor per frequency serves BOTH orbital frames.
-        joint = jnp.concatenate((vertices_a["b_mp"], vertices_b["b_mp"]), axis=1)
-        projected = screened_w_selected(joint, response_fn,
-            jnp.concatenate((jnp.zeros(1), freqs)), plan,
-            channels=((s_a, b_ov_a, 2.), (s_b, b_ov_b, 2.)))
-        def stack(vertices, values):
-            return dict(wmn_p=values[1:].transpose(1, 0, 2), wmn_static=values[0],
-                b_pm=vertices["b_pm"].transpose(1, 0, 2),
-                b_mp=vertices["b_mp"].transpose(1, 0, 2), p_index=jnp.asarray(orbs))
-        prepared_a = stack(vertices_a, projected[:, :len(orbs)])
-        prepared_b = stack(vertices_b, projected[:, len(orbs):])
-        wmn = wmn_b = static_a = static_b = None
+    def solve_spin(spin, model):
+        v, energy, occupied = vertices[spin], poles[spin], nocc[spin]
+        ef = 0.5 * (jnp.max(energy[:occupied]) + jnp.min(energy[occupied:]))
+        if plan is not None:
+            values = projected[:, spin*len(orbs):(spin+1)*len(orbs)]
+            prepared = dict(wmn_p=values[1:].transpose(1, 0, 2), wmn_static=values[0],
+                b_pm=v["b_pm"].transpose(1, 0, 2),
+                b_mp=v["b_mp"].transpose(1, 0, 2), p_index=jnp.asarray(orbs))
+            wmn = static = None
+        else:
+            def response(omega):
+                return _spin_response(omega, channels)
+            wmn = screened_w_imag_axis(v["b_mn"], response, freqs)
+            static = screened_w_imag_axis(v["b_mn"], response, jnp.zeros(1))[0]
+            prepared = None
+        return _qp_loop(
+            mo_energy=energy, b_mn=v.get("b_mn"), channels=channels,
+            wmn=wmn, freqs=freqs, wts=wts, ef=ef, eta=eta,
+            delta_v=_preparation["delta_v"][spin], nocc=occupied, orbs=orbs,
+            diff_mode=diff_mode, qp_solver=qp_solver, wmn_static=static,
+            prepared=prepared, execution_plan=plan, e_mf=mo_energy[spin], resolvent_data=model,
+            linearized=linearized, evaluate_only=evaluate_only, return_diagnostics=True)
+
+    def solve_pair(models=(None, None)):
+        return jax.tree.map(lambda a, b: jnp.stack((a, b)),
+                            solve_spin(0, models[0]), solve_spin(1, models[1]))
+
+    if resolvent_expansion:
+        from .poles import spin_retarded_resolvent
+        valid, models = spin_retarded_resolvent(channels, vertices, eta)
+        values = jax.lax.cond(valid, lambda: solve_pair(models), solve_pair)
     else:
-        wmn = screened_w_imag_axis(b_a, response_fn, freqs)
-        wmn_b = screened_w_imag_axis(b_b, response_fn, freqs)
-        static_a = screened_w_imag_axis(b_a, response_fn, jnp.zeros(1))[0]
-        static_b = screened_w_imag_axis(b_b, response_fn, jnp.zeros(1))[0]
-
-    qp_a, sig_a, mask_a, conv_a, residual_a, weight_a, diagnostics_a = _qp_loop(
-        mo_energy=p_a,
-        b_mn=b_a,
-        channels=channels,
-        wmn=wmn,
-        freqs=freqs,
-        wts=wts,
-        ef=ef_a,
-        eta=float(eta),
-        delta_v=delta_v_a,
-        nocc=nocc_a,
-        orbs=orbs,
-        diff_mode=diff_mode,
-        qp_solver=qp_solver,
-        wmn_static=static_a, prepared=prepared_a, execution_plan=plan if selected else None,
-        e_mf=e_a,
-        linearized=linearized,
-        evaluate_only=evaluate_only,
-        return_diagnostics=True,
-    )
-    qp_b, sig_b, mask_b, conv_b, residual_b, weight_b, diagnostics_b = _qp_loop(
-        mo_energy=p_b,
-        b_mn=b_b,
-        channels=channels,
-        wmn=wmn_b,
-        freqs=freqs,
-        wts=wts,
-        ef=ef_b,
-        eta=float(eta),
-        delta_v=delta_v_b,
-        nocc=nocc_b,
-        orbs=orbs,
-        diff_mode=diff_mode,
-        qp_solver=qp_solver,
-        wmn_static=static_b, prepared=prepared_b, execution_plan=plan if selected else None,
-        e_mf=e_b,
-        linearized=linearized,
-        evaluate_only=evaluate_only,
-        return_diagnostics=True,
-    )
+        values = solve_pair()
+    qp, sigma, mask, converged, residual, weight, diagnostics = values
     return GWResult(
-        mo_energy=jnp.stack([qp_a, qp_b]),
-        mo_coeff=jnp.stack([c_a, c_b]),
-        converged=conv_a & conv_b,
-        sigma_qp=jnp.stack([sig_a, sig_b]),
-        converged_mask=jnp.stack([mask_a, mask_b]),
-        nw=int(nw),
-        qp_residual=jnp.stack([residual_a, residual_b]),
-        qp_computed_mask=jnp.zeros((2,nmo),dtype=bool).at[:,jnp.asarray(orbs)].set(not evaluate_only),
-        screening_energy=jnp.stack([s_a, s_b]),
-        qp_weight=jnp.stack([weight_a, weight_b]),
-        method='g0w0',
-        **{key: jnp.stack((diagnostics_a[key], diagnostics_b[key])) for key in diagnostics_a},
-    )
+        mo_energy=qp, mo_coeff=jnp.stack(mo_coeff), converged=jnp.all(converged),
+        sigma_qp=sigma, converged_mask=mask, nw=nw, qp_residual=residual,
+        qp_computed_mask=jnp.zeros_like(qp, dtype=bool).at[:, jnp.asarray(orbs)].set(not evaluate_only),
+        screening_energy=jnp.stack(spectra), qp_weight=weight, method="g0w0", **diagnostics)
+
+
+_UGW_STATIC_ARGS = ("nocc", "nw", "orbs", "diff_mode", "qp_solver", "linearized",
+                    "evaluate_only", "resolvent_expansion")
+_run_ugw_numerics = jax.jit(_ugw_numerics, static_argnames=_UGW_STATIC_ARGS)
+
+
+@partial(jax.jit, static_argnames=_UGW_STATIC_ARGS)
+def _run_ugw_residual(**kwargs):
+    """Drop slope and diagnostic work for intermediate evGW iterations."""
+    return _ugw_numerics(evaluate_only=True, **kwargs).qp_residual
 
 
 __all__ = ["g0w0_cd_restricted", "g0w0_cd_unrestricted"]

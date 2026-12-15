@@ -59,58 +59,76 @@ source SHA256, the corrected three B97 coefficient vectors, and PW92 rounding.
 Ordinary-density LibXC energy/potential/kernel checks retain their strict
 elementwise tolerances.
 
-`build_rks_integral_inputs` / `build_uks_integral_inputs` construct ordinary
-full ERIs, `eri_lr`, and `dispersion_energy` from native integrals and the
-geometry-only CHG expression. CHG currently supports H/C/N/O/F. Both ERI
-tensors occupy O(nao^4) storage. Cartesian molecular grids/AOs and the native
-CPU float64 backend are required; DF and direct-SCF are explicitly rejected.
+## Operator storage and response
 
-Low-level `run_rks_from_integrals`, its traceable variant, and
-`run_uks_from_integrals` require explicit `eri_lr` and `dispersion_energy` when
-the complete method name is selected. Their defaults are `None` so a missing
-component is distinguishable from a valid zero dispersion correction.
-`total_energy = electronic_energy + nuclear_repulsion + dispersion_energy`;
-the nuclear-repulsion field continues to contain only the nuclear Coulomb term.
-For RSH results, `exact_exchange_fraction` is the short-range value and
-`range_separated_coefficients` is `(omega, long_range_fraction, short_range_fraction)`.
-Both added result metadata fields remain `None` for ordinary HF/DFT methods.
+The molecular RKS and UKS adapters support full four-center ERIs, native
+direct J/K and an explicit auxiliary fit. For range-separated RI-K, the
+two independent auxiliary metrics correspond to the kernels
 
-The existing fixed-occupation orbital solver accepts the same two numerical
-inputs. They are dynamic leaves in its `args` dictionary, including across
-`attach_scf_backward`; no integral or dispersion array is stored in static
-configuration. Both implicit and explicit/unrolled modes use the same energy.
-The scalar orbital objective evaluates that same local point energy directly;
-it does not construct an unused Vxc/Fock derivative graph. Final state/Fock
-evaluation retains the potential path. This private branch reuses the same
-J/K assembly and shared energy algebra, with no change to solver tolerances,
-iteration policy, or training/cache strategy.
-Closed-shell RKS uses `minimize_roks_from_integrals` with equal alpha/beta
-occupations. UKS uses `minimize_uks_from_integrals`. Open-shell shared-orbital
-ROKS and spinor GKS are outside this extension.
+\[
+v_0(r)=1/r,\qquad v_\omega(r)=\operatorname{erf}(\omega r)/r .
+\]
 
-The dedicated `tdscf.TDA` / `tdscf.TDDFT` adapter supports closed-shell RKS
-singlets with full AO ERIs. It reuses the converged reference and shared
-response/eigen solvers. The Hartree action uses the full Coulomb tensor and
-the exchange action uses both tensors with the coefficients above. The local
-singlet kernel projects the same SCF spin Hessian onto equal alpha/beta
-perturbations, retaining the SCF density cutoff. In `RestrictedMolecule`,
-`eri_lr` remains a dynamic leaf; the fixed coefficients and `xc_density_floor`
-are static metadata. TDA and full TDDFT excitation energies and oscillator strengths are
-checked against PySCF, including complete A/B matrices after explicitly
-aligning the independent SCF orbital phases. CHG is geometry-only and does
-not add a shift to vertical excitation energies or a density-response kernel.
-The LR-tensor derivative checks hold the SCF reference orbitals, energies and
-grid fixed. They validate explicit response inputs, not a relaxed SCF
-geometry/parameter derivative of the excited state. Raw `RestrictedMolecule`
-inputs retain the caller's responsibility for consistency; facade conversion
-keeps the existing converged-state and freshness checks.
+Each table uses its own two-center metric and three-center vertices.
+With short- and long-range exact exchange fractions `sr` and `lr`, the
+Hartree term uses only the ordinary Coulomb fit. The exchange is
 
-This TD extension does not implement triplet or unrestricted RSH response,
-DF/RIS exchange, or custom XC overrides. The general single-exchange
-reference boundary stays closed: RSH `to_reference` / `as_reference` and the
-GW state-signature adapter still reject these states. GW, DFPT and HF-only
-CC/CI guards remain in force. The restricted TD adapter is the only exception
-and validates both ERI channels before constructing its response action.
+\[
+K_{\mathrm{eff}}=s_r K_0+(l_r-s_r)K_\omega .
+\]
+
+This includes pure long-range exchange (`sr=0`) and screened short-range
+exchange (`lr=0`). A negative long-range correction is intentional.
+The low-level kernels accept `df_factors` and `df_factors_lr` as separate
+real packed or dense tables. The `eri_lr` field belongs to the four-center
+representation. On a prepared RI input `df_omega` identifies the range
+in inverse bohr. The static response metadata stores `(omega, lr, sr)`.
+Use a fresh auxiliary plan after changing the range.
+
+```python
+from gradscf import dft, gto, tdscf
+
+mol = gto.M(atom="O 0 0 0; H 0 -.757 .587; H 0 .757 .587",
+            unit="Angstrom", basis="sto-3g", cart=False)
+mf = dft.RKS(mol, xc="cam-b3lyp", init_guess="hcore", grids_level=0,
+             execution_device="cpu", integral_storage="packed")
+mf.density_fit("weigend").run()
+td = tdscf.TDDFT(mf, nstates=2, davidson_initial_guess_count=10,
+                 response_kernel_options={"two_electron_mode": "df"})
+result = td.kernel()
+```
+
+For a spin-polarized collinear reference, use `dft.UKS`. Both TDA and
+full TDDFT use `auto` or `df` with a matching paired reference. The RI
+response retains both exchange terms for each spin. The restricted packed
+action can cache one occupied half transformation per exchange table
+under the combined working-memory budget. The cache is local to the
+response. `integral_cache="none"` forces recomputation. Ordered dense
+factors keep their two orientations.
+
+The GKS ground-state kernel also supports the paired fit. Generalized
+spinor TD response, restricted triplets, RSH in open-shell ROKS, RI-J
+with direct K in response, host-resident TD factors, RIS and independent
+response fit overrides are outside this interface. Fixed host tables
+support hybrid RKS and UKS ground-state SCF.
+
+The full four-center route needs `eri` and `eri_lr`. The direct route
+uses the native provider. With either integral representation, a recipe
+requiring dispersion also needs the geometry-only contribution. For
+ωB97X-D the CHG implementation supports H/C/N/O/F. It shifts the total
+energy and contributes no density kernel or vertical energy shift.
+
+The numerical factor arrays are dynamic JAX inputs. The integral
+implementation differentiates the metric and vertices at a fixed
+range and resolved spectral cutoff. The general single-exchange neural
+SCF adapter, orbital-optimization adapter and general reference export
+have separate support boundaries. The dedicated TD and GW entry points
+validate their own reference contracts. Explicit response derivatives
+at fixed orbitals do not establish relaxed nuclear gradients.
+
+See [native RI details](../integrals/_native/README.md) and the focused
+tests in `tests/integrals/test_ri_range.py`, `tests/test_scf_rsh_ri.py`,
+`tests/test_scf_rsh_ri_inputs.py` and `tests/test_*restricted_rsh_ri_response.py`.
 
 Focused checks include `tests/test_wb97xd_local.py`,
 `tests/test_wb97xd_stable_local.py`, `tests/test_wb97xd_scf.py`,

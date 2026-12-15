@@ -28,7 +28,7 @@ from .defaults import (
     TD_POSITIVE_EIG_THRESHOLD,
 )
 from ..solvers.eigen.davidson import (
-    _davidson_search_nroots, _solver_dtype,
+    _davidson_max_subspace, _davidson_search_nroots, _solver_dtype,
 )
 from ..solvers.eigen.response import (
     EigenGradientMode,
@@ -319,7 +319,7 @@ def _unrestricted_ao_response_action(
         _validate_restricted_rsh_mode(molecule, mode)
         _, long_range, short_range = rsh
         alpha = jnp.asarray(short_range, dtype=dtype)
-        if not use_direct:
+        if not use_direct and getattr(molecule, "df_factors_lr", None) is None:
             eri_lr = jnp.asarray(molecule.eri_lr, dtype=dtype)
         include_exchange = True
 
@@ -348,7 +348,13 @@ def _unrestricted_ao_response_action(
         j_fn = lambda density: jk_fn(density)[0]
     elif mode in {"auto", "df"} and has_df:
         source = jnp.asarray(factors, dtype=dtype)
-        jk_fn = lambda density: _jk_from_df_factors(source, density)
+        if rsh is None:
+            jk_fn = lambda density: _jk_from_df_factors(source, density)
+        else:
+            from .response import _rsh_df_jk
+            source_lr = jnp.asarray(molecule.df_factors_lr, dtype=dtype)
+            jk_fn = lambda density: _rsh_df_jk(source, source_lr, density, rsh)
+            alpha = jnp.asarray(1., dtype=dtype)
         j_fn = lambda density: _j_from_df_factors(source, density)
     else:
         source = getattr(molecule, "eri_pair_matrix", None)
@@ -389,6 +395,7 @@ def _unrestricted_df_mo_response_action(
     *,
     include_exchange: bool,
     dtype: Any,
+    include_coulomb: bool = True,
 ) -> Callable[..., tuple[Array, Array]]:
     alpha = jnp.asarray(hybrid_fraction, dtype=dtype)
     factors = jnp.asarray(df_factors, dtype=dtype)
@@ -440,45 +447,45 @@ def _unrestricted_df_mo_response_action(
             return jnp.einsum("Qij,Qab,njb->nia", b_oo, b_vv, x, precision=Precision.HIGHEST)
         return jnp.einsum("Qaj,Qib,njb->nia", b_vo, b_ov, x, precision=Precision.HIGHEST)
 
-    def contract(
-        fac_a, fac_b,
-        alpha_values: Array,
-        beta_values: Array,
-        *,
-        bottom_density: bool,
-        bottom_projection: bool,
-    ) -> tuple[Array, Array]:
-        alpha_shape = jnp.asarray(alpha_values).shape
-        beta_shape = jnp.asarray(beta_values).shape
-        rho_aux = aux_projection(fac_a, alpha_values, bottom_density=bottom_density)
-        rho_aux = rho_aux + aux_projection(fac_b, beta_values, bottom_density=bottom_density)
-        out_alpha = project_j(fac_a, rho_aux, alpha_shape, bottom_projection=bottom_projection)
-        out_beta = project_j(fac_b, rho_aux, beta_shape, bottom_projection=bottom_projection)
-        if include_exchange:
-            out_alpha = out_alpha - alpha * exchange_projection(
-                fac_a,
-                alpha_values,
-                bottom_density=bottom_density,
-                bottom_projection=bottom_projection,
-            ).reshape(alpha_shape)
-            out_beta = out_beta - alpha * exchange_projection(
-                fac_b,
-                beta_values,
-                bottom_density=bottom_density,
-                bottom_projection=bottom_projection,
-            ).reshape(beta_shape)
-        return out_alpha, out_beta
+    def action(alpha_values, beta_values, *, bottom_density=False,
+               bottom_projection=False, y=None):
+        # TDA and individual A/B actions have one source and one projection.
+        # Full TDHF has both. Keep the two orientations for dense ordered pairs.
+        x = (alpha_values, beta_values)
+        sources = ((x, bottom_density),) if y is None else ((x, False), (y, True))
 
-    def action(alpha_values, beta_values, *, bottom_density, bottom_projection):
         def apply(panels):
-            return contract(*panels, alpha_values, beta_values, bottom_density=bottom_density,
-                            bottom_projection=bottom_projection)
+            if include_coulomb:
+                charge_sources = sources
+                if factors.ndim == 2 and y is not None:
+                    charge_sources = ((tuple(map(jnp.add, x, y)), False),)
+                rho = sum(aux_projection(fac, v, bottom_density=bottom)
+                          for values, bottom in charge_sources
+                          for fac, v in zip(panels, values))
+
+            def project_spin(spin, bottom):
+                fac = panels[spin]
+                shape = x[spin].shape
+                out = (project_j(fac, rho, shape, bottom_projection=bottom)
+                       if include_coulomb else jnp.zeros(shape, dtype=dtype))
+                if include_exchange:
+                    exchange = sum(exchange_projection(
+                        fac, values[spin], bottom_density=source_bottom,
+                        bottom_projection=bottom) for values, source_bottom in sources)
+                    out = out - alpha * exchange.reshape(shape)
+                return out
+
+            def pair(bottom):
+                return project_spin(0, bottom), project_spin(1, bottom)
+
+            return pair(bottom_projection) if y is None else (pair(False), pair(True))
 
         if cached is not None:
             return apply(cached)
-        # Reuse each auxiliary block across both spins without retaining full Qvv.
+        # Project each auxiliary tile once for both spins and both X/Y actions.
         from ..integrals.molecular.jk import _sum_packed_df
-        initial = (jnp.zeros_like(alpha_values, dtype=dtype), jnp.zeros_like(beta_values, dtype=dtype))
+        zeros = tuple(jnp.zeros_like(v, dtype=dtype) for v in x)
+        initial = zeros if y is None else (zeros, zeros)
         return _sum_packed_df(factors, orbo_alpha.shape[0], initial, lambda block: apply(project(block)))
 
     return action
@@ -526,6 +533,29 @@ def _unrestricted_memory_plan(molecule, resolved_xc, de_a, de_b, options, *,
         resolved_xc = UnrestrictedSemilocalResponseFunctional(resolved_xc)
     standard_hf = (type(resolved_xc) is UnrestrictedSemilocalResponseFunctional
                    and resolved_xc.xc_spec == "hf")
+    memory = _response_memory_inputs(molecule, resolved_xc, spin_channels=2)
+    if getattr(molecule, "df_factors_lr", None) is not None:
+        from ..integrals.molecular.jk import _packed_df_layout
+
+        # The shared ledger already counts both AO tables. Dense MO factors
+        # persist, whereas packed tables only expand one auxiliary panel.
+        nao = molecule.mo_coeff.shape[-2]
+        item = max(8, jnp.result_type(de_a, de_b).itemsize)
+        _, lr, sr = molecule.range_separated_coefficients
+        for table, with_j, weight in ((molecule.df_factors, True, sr),
+                                      (molecule.df_factors_lr, False, lr-sr)):
+            exchange = _needs_exchange_terms(weight)
+            if not with_j and not exchange:
+                continue
+            width = table.shape[0]
+            if table.ndim == 2:
+                width, scratch = _packed_df_layout(nao, width, item, True)
+                memory["resident_bytes"] += scratch
+            fields = sum((o+v)**2 if exchange else 2*o*v for o, v in (de_a.shape, de_b.shape))
+            memory["resident_bytes"] += width * fields * item
+            # Charge the auxiliary-density and OV exchange intermediates per RHS.
+            vectors = (2 if rpa else 1)*(de_a.size + de_b.size) if exchange else 0
+            memory["grid_vector_bytes"] += width * item * (int(with_j) + vectors)
     return plan_response_memory(
         molecule.mo_coeff.shape[-2], de_a.size + de_b.size, nroots,
         jnp.result_type(de_a, de_b), options.max_memory,
@@ -536,7 +566,7 @@ def _unrestricted_memory_plan(molecule, resolved_xc, de_a, de_b, options, *,
                         else options.integral_cache), direct_workers=options.direct_workers,
         direct_tol=options.direct_tol,
         grid_block_size=options.grid_block_size if resolved_xc is not None and not standard_hf else 0,
-        **_response_memory_inputs(molecule, resolved_xc, spin_channels=2),
+        **memory,
     )
 
 
@@ -614,16 +644,23 @@ def _build_unrestricted_response_operator_data(
                   and getattr(molecule, "direct_basis", None) is not None)
     if (not use_direct and response_options.two_electron_mode in {"auto", "df"}
             and df_factors is not None and int(jnp.asarray(df_factors).size) > 0):
-        ao_mo_response_action_fn = _unrestricted_df_mo_response_action(
-            df_factors,
-            orbo_a,
-            orbv_a,
-            orbo_b,
-            orbv_b,
-            hybrid_fraction,
-            include_exchange=_needs_exchange_terms(hybrid_fraction),
-            dtype=jnp.result_type(de_a, de_b),
-        )
+        def projected(factors, weight, *, with_j):
+            return _unrestricted_df_mo_response_action(
+                factors, orbo_a, orbv_a, orbo_b, orbv_b, weight,
+                include_exchange=_needs_exchange_terms(weight), include_coulomb=with_j,
+                dtype=jnp.result_type(de_a, de_b),
+            )
+
+        full = projected(df_factors, hybrid_fraction if rsh is None else rsh[2], with_j=True)
+        if rsh is None or rsh[1] == rsh[2]:
+            ao_mo_response_action_fn = full
+        else:
+            # The LR metric contributes same-spin exchange only. Each table
+            # keeps its own auxiliary rank and its fused alpha/beta X/Y pass.
+            lr = projected(molecule.df_factors_lr, rsh[1] - rsh[2], with_j=False)
+
+            def ao_mo_response_action_fn(*args, **kwargs):
+                return jax.tree.map(jnp.add, full(*args, **kwargs), lr(*args, **kwargs))
     spin_grid_response_hvp = (
         None
         if resolved_xc is None
@@ -842,63 +879,15 @@ def _unrestricted_tdhf_action(
     fock_x_alpha, fock_x_beta = _unrestricted_fock_actions(data, x_alpha, x_beta)
     fock_y_alpha, fock_y_beta = _unrestricted_fock_actions(data, y_alpha, y_beta)
     if data.ao_mo_response_action_fn is not None:
-        upper_x_alpha, upper_x_beta = data.ao_mo_response_action_fn(
-            x_alpha,
-            x_beta,
-            bottom_density=False,
-            bottom_projection=False,
-        )
-        upper_y_alpha, upper_y_beta = data.ao_mo_response_action_fn(
-            y_alpha,
-            y_beta,
-            bottom_density=True,
-            bottom_projection=False,
-        )
-        lower_x_alpha, lower_x_beta = data.ao_mo_response_action_fn(
-            x_alpha,
-            x_beta,
-            bottom_density=False,
-            bottom_projection=True,
-        )
-        lower_y_alpha, lower_y_beta = data.ao_mo_response_action_fn(
-            y_alpha,
-            y_beta,
-            bottom_density=True,
-            bottom_projection=True,
-        )
+        (upper_a, upper_b), (lower_a, lower_b) = data.ao_mo_response_action_fn(
+            x_alpha, x_beta, y=(y_alpha, y_beta))
         xc_alpha, xc_beta = _unrestricted_xc_action(
-            data,
-            x_alpha + y_alpha,
-            x_beta + y_beta,
-        )
-        upper_alpha = (
-            upper_x_alpha
-            + upper_y_alpha
-            + xc_alpha
-            + fock_x_alpha
-        )
-        upper_beta = (
-            upper_x_beta
-            + upper_y_beta
-            + xc_beta
-            + fock_x_beta
-        )
-        lower_alpha = (
-            lower_x_alpha
-            + lower_y_alpha
-            + xc_alpha
-            + fock_y_alpha
-        )
-        lower_beta = (
-            lower_x_beta
-            + lower_y_beta
-            + xc_beta
-            + fock_y_beta
-        )
-        return _join_unrestricted_rows(upper_alpha, upper_beta), _join_unrestricted_rows(
-            lower_alpha,
-            lower_beta,
-        )
+            data, x_alpha + y_alpha, x_beta + y_beta)
+        upper = _join_unrestricted_rows(upper_a + xc_alpha + fock_x_alpha,
+                                        upper_b + xc_beta + fock_x_beta)
+        lower = _join_unrestricted_rows(lower_a + xc_alpha + fock_y_alpha,
+                                        lower_b + xc_beta + fock_y_beta)
+        return upper, lower
 
     density_alpha = _unrestricted_transition_density(
         data.orbo_alpha,
@@ -1060,6 +1049,21 @@ def _finalize_unrestricted_tda_result(
     )
 
 
+def _spin_tda_initial_vectors(gaps, config):
+    """Keep low-gap spin transitions intact and seed other sectors separately."""
+    # The spectral solver requests one additional boundary root for AD.
+    count = min(gaps.size, config.nroots + 1)
+    width = config.initial_guess_count or 2 * count
+    capacity = _davidson_max_subspace(count, gaps.size, config.max_subspace)
+    width = min(capacity, max(count, width))
+    if width == count:
+        return None  # Preserve the generic mixed seed in a minimal subspace.
+    units = jax.nn.one_hot(jnp.argsort(gaps)[:count], gaps.size, dtype=gaps.dtype).T
+    extra = jax.random.normal(jax.random.PRNGKey(config.seed),
+                              (gaps.size, width - count), dtype=gaps.dtype)
+    return jnp.concatenate((units, extra / jnp.sqrt(float(gaps.size))), axis=1)
+
+
 def solve_unrestricted_tda_from_operator(
     de_a: Array,
     de_b: Array,
@@ -1071,6 +1075,8 @@ def solve_unrestricted_tda_from_operator(
     davidson_tol: float = TD_DAVIDSON_TOL,
     davidson_max_iter: int = TD_DAVIDSON_MAX_CYCLE,
     davidson_max_subspace: int | None = None,
+    davidson_initial_guess_count: int | None = None,
+    davidson_max_trial_vectors: int | None = None,
     tda_gradient_mode: EigenGradientMode = "eigenvalue_only",
     eigenvector_adjoint_tol: float = 1e-6,
     eigenvector_adjoint_max_iter: int = 64,
@@ -1091,15 +1097,19 @@ def solve_unrestricted_tda_from_operator(
         diagonal=diag,
         matmat=matrix_action,
     )
+    config = EigenSolverConfig(
+        nroots=nroots,
+        atol=davidson_tol,
+        maxiter=davidson_max_iter,
+        max_subspace=davidson_max_subspace,
+        value_min=excitation_threshold,
+        initial_guess_count=davidson_initial_guess_count,
+        max_trial_vectors=davidson_max_trial_vectors,
+    )
     solved = solve_hermitian(
         operator,
-        config=EigenSolverConfig(
-            nroots=nroots,
-            atol=davidson_tol,
-            maxiter=davidson_max_iter,
-            max_subspace=davidson_max_subspace,
-            value_min=excitation_threshold,
-        ),
+        config=config,
+        initial_vectors=_spin_tda_initial_vectors(diag, config),
         response=EigenResponseConfig(
             target=(
                 "eigenpairs"
@@ -1179,6 +1189,7 @@ def solve_unrestricted_casida_from_tdhf_operator(
     davidson_tol: float = TD_DAVIDSON_TOL,
     davidson_max_iter: int = FULL_TDDFT_DAVIDSON_MAX_CYCLE,
     davidson_max_subspace: int | None = None,
+    davidson_initial_guess_count: int | None = None,
 ) -> UnrestrictedTDDFTResult:
     dim = int(jnp.asarray(de_a).size + jnp.asarray(de_b).size)
     nroots = dim if nstates is None else min(int(nstates), dim)
@@ -1198,6 +1209,7 @@ def solve_unrestricted_casida_from_tdhf_operator(
         tol=davidson_tol,
         max_iter=davidson_max_iter,
         max_subspace=davidson_max_subspace,
+        initial_guess_count=davidson_initial_guess_count,
         matrix_eps=matrix_eps,
     )
     return _finalize_unrestricted_casida_result(
@@ -1242,6 +1254,8 @@ class UnrestrictedTDA:
     eigenvector_adjoint_tol: float = 1e-6
     eigenvector_adjoint_max_iter: int = 64
     response_kernel_options: ResponseKernelOptions | dict[str, Any] | None = None
+    davidson_initial_guess_count: int | None = None
+    davidson_max_trial_vectors: int | None = None
 
     def gen_tda_vind(self):
         vind, _, _, _ = build_unrestricted_tda_operator(
@@ -1325,6 +1339,8 @@ class UnrestrictedTDA:
             davidson_tol=self.davidson_tol,
             davidson_max_iter=self.davidson_max_iter,
             davidson_max_subspace=memory.max_subspace,
+            davidson_initial_guess_count=self.davidson_initial_guess_count,
+            davidson_max_trial_vectors=self.davidson_max_trial_vectors,
             tda_gradient_mode=self.tda_gradient_mode,
             eigenvector_adjoint_tol=self.eigenvector_adjoint_tol,
             eigenvector_adjoint_max_iter=self.eigenvector_adjoint_max_iter,
@@ -1350,6 +1366,8 @@ class UnrestrictedCasidaTDDFT:
     eigenvector_adjoint_tol: float = 1e-6
     eigenvector_adjoint_max_iter: int = 64
     response_kernel_options: ResponseKernelOptions | dict[str, Any] | None = None
+    davidson_initial_guess_count: int | None = None
+    davidson_max_trial_vectors: int | None = None
 
     def tda(self, nstates: int | None = None) -> UnrestrictedTDAResult:
         from .execution import execute_response
@@ -1379,6 +1397,8 @@ class UnrestrictedCasidaTDDFT:
             davidson_tol=self.davidson_tol,
             davidson_max_iter=self.davidson_max_iter,
             davidson_max_subspace=memory.max_subspace,
+            davidson_initial_guess_count=self.davidson_initial_guess_count,
+            davidson_max_trial_vectors=self.davidson_max_trial_vectors,
             tda_gradient_mode=self.tda_gradient_mode,
             eigenvector_adjoint_tol=self.eigenvector_adjoint_tol,
             eigenvector_adjoint_max_iter=self.eigenvector_adjoint_max_iter,
@@ -1485,5 +1505,6 @@ class UnrestrictedCasidaTDDFT:
             davidson_tol=self.davidson_tol,
             davidson_max_iter=self.davidson_max_iter,
             davidson_max_subspace=memory.max_subspace,
+            davidson_initial_guess_count=self.davidson_initial_guess_count,
         )
         return self._apply_posthoc_correction(result, use_tda=False)

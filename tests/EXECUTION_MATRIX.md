@@ -31,7 +31,8 @@ done
 Set `GRADSCF_MATRIX_STORAGE=packed` or `device` to compare triangular
 and dense RI on the same orbital and auxiliary bases. Explicit storage
 enables def2-universal-jkfit on the supported mean-field and TD cases.
-ROHF, ROKS and CAM-B3LYP keep their direct references. The small GW
+ROHF and ROKS participate in the RI checks. CAM-B3LYP keeps its direct
+reference. The small GW
 examples use weigend. Set the variable to `auto` for automatic RI
 selection or leave it unset for the original direct mean-field matrix.
 The RI helper checks that each explicitly requested representation was

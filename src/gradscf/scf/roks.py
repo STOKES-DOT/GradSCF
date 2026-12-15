@@ -10,6 +10,7 @@ import jax.numpy as jnp
 from jaxtyping import Array
 
 from ..dft.xc import hybrid_coeff, parse_recipe, xc_type
+from ..integrals.molecular.host_ri import as_df_factors
 from .core import _build_density_from_occ, _contains_jax_tracer, _host_float_unless_traced
 from .core import _diagonalize_fock, _orthogonalizer, _validate_density_matrix
 from .facade import _BaseKS
@@ -17,21 +18,26 @@ from gradscf.scf.inputs.assembly import build_uks_integral_inputs
 from ..solvers.scf.metrics import convergence_reached
 from ..solvers.nonlinear.diis import DIIS_SPACE as _PYSCF_LIKE_DIIS_SPACE, diis_extrapolate as _diis_extrapolate
 from .rks import RKSResult
-from .iteration import apply_level_shift as _apply_level_shift, orthonormal_diis_error as _orthonormal_diis_error
-from .uks import UKSConfig, _raw_fock_and_energy_for_state
+from .iteration import (
+    _spin_program,
+    apply_level_shift as _apply_level_shift,
+    orthonormal_diis_error as _orthonormal_diis_error,
+)
+from .uks import UKSConfig, _prepare_spin_grid, _raw_fock_and_energy_for_state
 
 
 @dataclass(frozen=True)
 class ROKSConfig(UKSConfig):
-    """Real restricted open-shell SCF with full or direct J/K."""
+    """Real restricted open-shell SCF with full, fitted or direct J/K."""
 
     conv_tol_grad: float = 1e-7
-    jk_backend: Literal["full", "direct"] = "full"
 
     def __post_init__(self):
         super().__post_init__()
-        if self.jk_backend not in ("full", "direct") or self.only_dfj:
-            raise NotImplementedError("Restricted open-shell SCF supports only full or direct J/K.")
+        if self.jk_backend not in ("full", "df", "direct"):
+            raise ValueError("ROKS requires full, df or direct J/K.")
+        if self.only_dfj and self.jk_backend != "df":
+            raise ValueError("only_dfj requires jk_backend='df'.")
 
 
 @dataclass(frozen=True)
@@ -56,8 +62,9 @@ def roothaan_fock(fock_alpha: Array, fock_beta: Array,
     """
 
     closed = density_minor @ overlap
-    opened = (density_major - density_minor) @ overlap
-    virtual = jnp.eye(overlap.shape[0], dtype=overlap.dtype) - density_major @ overlap
+    occupied = density_major @ overlap
+    opened = occupied - closed
+    virtual = jnp.eye(overlap.shape[0], dtype=overlap.dtype) - occupied
     average = (fock_alpha + fock_beta) * 0.5
     diagonal = sum(p.T @ average @ p for p in (closed, opened, virtual))
     cross = (opened.T @ fock_beta @ closed + opened.T @ fock_alpha @ virtual
@@ -110,6 +117,7 @@ def run_roks_from_integrals(
     init_density_alpha: Array | None = None, init_density_beta: Array | None = None,
     init_mo_coeff: Array | None = None, config: ROKSConfig | None = None,
     grid_ao: Any | None = None, direct_basis: Any | None = None,
+    df_factors: Array | None = None,
 ) -> ROKSResult:
     """Solve high-spin, common-orbital ROKS using real AO integrals.
 
@@ -130,34 +138,89 @@ def run_roks_from_integrals(
         raise ValueError("ROKS requires positive max_cycle, density/gradient tolerances, and nonnegative conv_tol.")
     if cfg.convergence_metric not in ("energy_and_residual", "energy"):
         raise ValueError("ROKS requires energy_and_residual or energy convergence.")
-    if cfg.jk_backend == "direct":
-        from ..integrals.backends.native.jk import _prepare_direct_basis
-
-        if not callable(getattr(direct_basis, "get_jk", None)):
-            raise ValueError("ROKS jk_backend='direct' requires a direct_basis J/K provider.")
-        direct_basis = _prepare_direct_basis(direct_basis)
-        eri = None
+    if cfg.jk_backend == "df":
+        if df_factors is None:
+            raise ValueError("ROKS jk_backend='df' requires df_factors.")
+        df_factors = as_df_factors(df_factors)
+        if (df_factors.shape[1:] not in {(nao, nao), (nao*(nao+1)//2,)}
+                or df_factors.shape[0] == 0 or jnp.issubdtype(df_factors.dtype, jnp.complexfloating)):
+            raise ValueError("ROKS df_factors must be real, nonempty dense or packed AO factors.")
     else:
+        df_factors = None
+    if cfg.jk_backend == "direct" or cfg.only_dfj:
+        if not callable(getattr(direct_basis, "get_jk", None)):
+            raise ValueError("ROKS direct exchange requires a direct_basis J/K provider.")
+    else:
+        direct_basis = None
+    if cfg.jk_backend == "full":
         if eri is None or not jnp.size(eri):
             raise ValueError("Full-integral ROKS requires an ERI array.")
         eri = jnp.asarray(eri)
-        direct_basis = None
+    else:
+        eri = None
     if any(jnp.iscomplexobj(a) for a in (s, h, eri, init_density_alpha, init_density_beta, init_mo_coeff)):
         raise ValueError("ROKS currently supports real orbitals and integrals only.")
     kind = xc_type(cfg.xc_spec)
     if kind not in {"HF", "LDA", "GGA"}:
         raise NotImplementedError("ROKS supports HF, LDA, and GGA/global hybrids only.")
-    alpha = jnp.asarray(hybrid_coeff(cfg.xc_spec), dtype=h.dtype)
+    fraction = hybrid_coeff(cfg.xc_spec)
+    alpha = jnp.asarray(fraction, dtype=h.dtype)
     enuc = jnp.asarray(nuclear_repulsion, dtype=h.dtype)
     ao, deriv, weights = map(jnp.asarray, (ao, ao_deriv1, grid_weights))
     x = _orthogonalizer(s, cfg.orthogonalization_eps)
+    if (init_density_alpha is None) != (init_density_beta is None):
+        raise ValueError("Provide both alpha and beta initial densities, or neither.")
+    grid_ao = _prepare_spin_grid(
+        grid_ao, cfg, kind, h, direct_basis,
+        (s, eri, ao, deriv, init_density_alpha, init_density_beta, init_mo_coeff),
+        with_k=abs(fraction) > 1e-14, density_dtype=h.dtype, df_factors=df_factors,
+    )
+    (coeff, occ, dm, energy, exc, fs, fock, cycles, converged, gradient) = _run_roks_iterations(
+        h=h, s=s, x=x, eri=eri, direct_basis=direct_basis, df_factors=df_factors, cfg=cfg, kind=kind,
+        alpha=alpha, enuc=enuc, ao=ao, deriv=deriv, weights=weights, grid_ao=grid_ao,
+        nalpha=nalpha, nbeta=nbeta, init_density_alpha=init_density_alpha,
+        init_density_beta=init_density_beta, init_mo_coeff=init_mo_coeff,
+    )
+    traced = _contains_jax_tracer((converged, cycles))
+    # Unshifted orbital energies are evaluated in the returned common orbitals.
+    eps = jnp.diag(coeff.T @ fock @ coeff)
+    eps_spin = jax.vmap(lambda f: jnp.diag(coeff.T @ f @ coeff))(fs)
+    return ROKSResult(
+        converged=converged if traced else bool(converged),
+        cycles=cycles if traced else int(cycles),
+        total_energy=_host_float_unless_traced(energy),
+        electronic_energy=_host_float_unless_traced(energy - enuc),
+        nuclear_repulsion=_host_float_unless_traced(enuc),
+        xc_energy=_host_float_unless_traced(exc),
+        exact_exchange_fraction=float(fraction),
+        mo_energy=eps, mo_coeff=coeff, mo_occ=occ,
+        density_matrix=dm.sum(axis=0), fock_matrix=fock,
+        overlap_matrix=s, hcore_matrix=h,
+        density_matrix_alpha=dm[0], density_matrix_beta=dm[1],
+        fock_matrix_alpha=fs[0], fock_matrix_beta=fs[1],
+        mo_energy_alpha=eps_spin[0], mo_energy_beta=eps_spin[1],
+        orbital_gradient_norm=_host_float_unless_traced(gradient),
+    )
+
+
+@_spin_program("cfg", "kind", "nalpha", "nbeta")
+def _run_roks_iterations(
+    *, h, s, x, eri, direct_basis, df_factors, cfg, kind, alpha, enuc, ao, deriv, weights, grid_ao,
+    nalpha, nbeta, init_density_alpha, init_density_beta, init_mo_coeff,
+):
+    if direct_basis is not None:
+        from ..integrals.backends.native.jk import _prepare_direct_basis
+        direct_basis = _prepare_direct_basis(direct_basis)
+    nao = h.shape[0]
     alpha_major = nalpha >= nbeta
     ncore, nopen = min(nalpha, nbeta), abs(nalpha - nbeta)
 
-    def evaluate(density):
+    def evaluate(density, coeff=None, spin_occ=(None, None)):
         energy, exc, fa, fb = _raw_fock_and_energy_for_state(
             density_a=density[0], density_b=density[1], ao=ao, ao_deriv1=deriv,
-            weights=weights, h=h, eri=eri, df_factors=None, enuc=enuc,
+            weights=weights, h=h, eri=eri, df_factors=df_factors, enuc=enuc,
+            mo_coeff_a=coeff, mo_coeff_b=coeff, mo_occ_a=spin_occ[0], mo_occ_b=spin_occ[1],
+            nocc_a=nalpha, nocc_b=nbeta,
             alpha=alpha, cfg=cfg, xc_kind=kind,
             grid_ao=grid_ao, direct_basis=direct_basis,
         )
@@ -170,11 +233,10 @@ def run_roks_from_integrals(
         major_fock = fs[0 if alpha_major else 1]
         majority_energy = jnp.diag(coeff.T @ major_fock @ coeff)
         occ = _ro_occupations(energy, majority_energy, ncore, nopen)
-        dm = jax.vmap(lambda o: _build_density_from_occ(coeff, o))(_ro_spin_occ(occ, alpha_major))
-        return occ, dm
+        spin_occ = _ro_spin_occ(occ, alpha_major)
+        dm = jax.vmap(lambda o: _build_density_from_occ(coeff, o))(spin_occ)
+        return occ, spin_occ, dm
 
-    if (init_density_alpha is None) != (init_density_beta is None):
-        raise ValueError("Provide both alpha and beta initial densities, or neither.")
     initial_fock = h
     initial_spin_fock = jnp.stack([h, h])
     if init_density_alpha is not None:
@@ -191,15 +253,15 @@ def run_roks_from_integrals(
         if coeff0.shape != (nao, nao):
             raise ValueError("init_mo_coeff must have shape (nao, nao).")
         energy0 = jnp.diag(coeff0.T @ initial_fock @ coeff0)
-    occ0, dm0 = fill(energy0, coeff0, initial_spin_fock)
-    e0, exc0, fs0, f0 = evaluate(dm0)
+    occ0, spin_occ0, dm0 = fill(energy0, coeff0, initial_spin_fock)
+    e0, exc0, fs0, f0 = evaluate(dm0, coeff0, spin_occ0)
     state = _ROIteration(
         coeff0, occ0, dm0, e0, exc0, fs0, f0, f0,
         jnp.zeros((_PYSCF_LIKE_DIIS_SPACE, nao, nao), dtype=h.dtype),
         jnp.zeros((_PYSCF_LIKE_DIIS_SPACE, nao * nao), dtype=h.dtype),
         jnp.asarray(0, jnp.int32), jnp.asarray(0, jnp.int32),
         jnp.asarray(0, jnp.int32), jnp.asarray(False),
-        _ro_gradient(coeff0, _ro_spin_occ(occ0, alpha_major), fs0),
+        _ro_gradient(coeff0, spin_occ0, fs0),
     )
 
     def advance(old):
@@ -209,11 +271,13 @@ def run_roks_from_integrals(
             f, _orthonormal_diis_error(f, old.density.sum(axis=0), s, x),
             old.fock_hist, old.err_hist, old.head, old.count,
         )
-        shifted = _apply_level_shift(f, s, old.density.sum(axis=0), jnp.asarray(cfg.level_shift))
+        shifted = f
+        if not isinstance(cfg.level_shift, (int, float)) or cfg.level_shift != 0.:
+            shifted = _apply_level_shift(f, s, old.density.sum(axis=0), jnp.asarray(cfg.level_shift))
         eps, coeff = _diagonalize_fock(shifted, x)
-        occ, density = fill(eps, coeff, old.fock_spin)
-        energy, exc, fs, effective = evaluate(density)
-        gradient = _ro_gradient(coeff, _ro_spin_occ(occ, alpha_major), fs)
+        occ, spin_occ, density = fill(eps, coeff, old.fock_spin)
+        energy, exc, fs, effective = evaluate(density, coeff, spin_occ)
+        gradient = _ro_gradient(coeff, spin_occ, fs)
         delta_dm = jnp.sqrt(jnp.mean((density - old.density) ** 2))
         converged = convergence_reached(
             energy - old.energy, delta_dm, gradient, conv_tol=cfg.conv_tol,
@@ -227,26 +291,8 @@ def run_roks_from_integrals(
         return jax.lax.cond(old.converged, lambda x: x, advance, old), None
 
     final, _ = jax.lax.scan(step, state, xs=None, length=cfg.max_cycle)
-    traced = _contains_jax_tracer(final)
-    # Unshifted orbital energies are evaluated in the returned common orbitals.
-    eps = jnp.diag(final.coeff.T @ final.fock @ final.coeff)
-    eps_spin = jax.vmap(lambda f: jnp.diag(final.coeff.T @ f @ final.coeff))(final.fock_spin)
-    return ROKSResult(
-        converged=final.converged if traced else bool(final.converged),
-        cycles=final.cycles if traced else int(final.cycles),
-        total_energy=_host_float_unless_traced(final.energy),
-        electronic_energy=_host_float_unless_traced(final.energy - enuc),
-        nuclear_repulsion=_host_float_unless_traced(enuc),
-        xc_energy=_host_float_unless_traced(final.xc_energy),
-        exact_exchange_fraction=float(hybrid_coeff(cfg.xc_spec)),
-        mo_energy=eps, mo_coeff=final.coeff, mo_occ=final.occ,
-        density_matrix=final.density.sum(axis=0), fock_matrix=final.fock,
-        overlap_matrix=s, hcore_matrix=h,
-        density_matrix_alpha=final.density[0], density_matrix_beta=final.density[1],
-        fock_matrix_alpha=final.fock_spin[0], fock_matrix_beta=final.fock_spin[1],
-        mo_energy_alpha=eps_spin[0], mo_energy_beta=eps_spin[1],
-        orbital_gradient_norm=_host_float_unless_traced(final.gradient),
-    )
+    return (final.coeff, final.occ, final.density, final.energy, final.xc_energy,
+            final.fock_spin, final.fock, final.cycles, final.converged, final.gradient)
 
 
 @dataclass
@@ -255,25 +301,21 @@ class ROKS(_BaseKS):
 
     conv_tol_grad: float = 1e-7
     scf_result: ROKSResult | None = None
-    jk_backend: Literal["full", "direct"] = "full"
+    jk_backend: Literal["full", "df", "direct"] = "full"
     direct_scf_tol: float = 0.
     direct_scf_workers: int = 1
 
-    def _ro_controls(self):
-        return dict(max_cycle=self.max_cycle, conv_tol=self.conv_tol,
-                    conv_tol_density=self.conv_tol_density, conv_tol_grad=self.conv_tol_grad,
-                    damping=self.damp, level_shift=self.level_shift,
-                    max_memory=self.execution_plan.compute_memory, execution_plan=self.execution_plan,
-                    jk_backend=self.jk_backend, direct_scf_tol=self.direct_scf_tol,
-                    direct_scf_workers=self.direct_scf_workers,
-                    grid_block_size=self.grid_block_size, grid_max_memory=self.grid_max_memory)
+    auxbasis: str | None = None
+    only_dfj: bool = False
+    df_tol: float = 1e-10
+    df_max_rank: int | None = None
 
     def _config(self) -> ROKSConfig:
-        return ROKSConfig(xc_spec=self.xc, **self._ro_controls())
+        return ROKSConfig(xc_spec=self.xc, df_max_rank=self.df_max_rank, **self._molecular_controls())
 
     def kernel(self) -> Any:
         self._configure_jax_cache()
-        self.converged = False
+        self._reset_scf_result()
         cfg = self._config()
         with self._preparation_inputs(self._spec(), cfg) as (spec, mol, init_guess):
             inputs = build_uks_integral_inputs(
@@ -288,6 +330,7 @@ class ROKS(_BaseKS):
             kwargs = dict(overlap=inputs.overlap, hcore=inputs.hcore, eri=inputs.eri,
                           ao=inputs.ao, ao_deriv1=inputs.ao_deriv1, grid_weights=inputs.grid_weights,
                           grid_ao=inputs.grid_ao, direct_basis=inputs.direct_basis,
+                          df_factors=inputs.df_factors,
                           nuclear_repulsion=inputs.nuclear_repulsion,
                           init_density_alpha=inputs.init_density_alpha,
                           init_density_beta=inputs.init_density_beta)
@@ -312,10 +355,3 @@ class ROKS(_BaseKS):
 
     def TDDFT(self, **kwargs: Any) -> Any:
         raise NotImplementedError("TDDFT for restricted open-shell references is not implemented.")
-
-    def density_fit(self) -> "ROKS":
-        raise NotImplementedError("Restricted open-shell density fitting is not implemented.")
-
-    def direct_scf(self) -> "ROKS":
-        self.jk_backend = "direct"
-        return self

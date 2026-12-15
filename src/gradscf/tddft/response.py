@@ -54,6 +54,7 @@ class _RestrictedResponseOperatorData:
     fock_virtual: Array | None = None
     memory_plan: Any | None = None
     linear_xc_response: bool = False
+    reuse_linear_action: bool = False
 
 
 def _assert_finite(values: Array, *, label: str) -> None:
@@ -394,13 +395,22 @@ def _project_restricted_transition_to_grid(
     factors: _RestrictedResponseFactors,
     values: Array,
 ) -> Array:
+    # _orbital_factor_channels puts the undifferentiated virtual field
+    # first in each GGA channel. Reuse X @ V0.T for rho and all three
+    # derivatives, including when the cached fields were sliced separately.
+    common = None
     projected = []
     for channel in factors.channels:
         total = None
-        for coefficient, left, right in channel:
-            contracted = jnp.einsum(
-                "nia,ga->ngi", values, right, precision=Precision.HIGHEST,
-            )
+        for index, (coefficient, left, right) in enumerate(channel):
+            shared = factors.feature_kind == "GGA" and index == 0
+            contracted = common if shared else None
+            if contracted is None:
+                contracted = jnp.einsum(
+                    "nia,ga->ngi", values, right, precision=Precision.HIGHEST,
+                )
+                if shared:
+                    common = contracted
             term = coefficient * jnp.einsum(
                 "gi,ngi->ng",
                 left,
@@ -422,18 +432,26 @@ def _project_grid_response_to_restricted_transition(
         (int(weighted.shape[0]), int(first_left.shape[1]), int(first_right.shape[1])),
         dtype=weighted.dtype,
     )
+    common = None
     for channel_idx, channel in enumerate(factors.channels):
         channel_weight = weighted[:, channel_idx, :]
-        for coefficient, left, right in channel:
+        for index, (coefficient, left, right) in enumerate(channel):
             scaled = jnp.einsum(
                 "gi,ng->ngi", left, channel_weight, precision=Precision.HIGHEST,
             )
+            if factors.feature_kind == "GGA" and index == 0:
+                # Transpose the shared projection after summing w_k O_k.
+                term = coefficient * scaled
+                common = term if common is None else common + term
+                continue
             out = out + coefficient * jnp.einsum(
                 "ngi,ga->nia",
                 scaled,
                 right,
                 precision=Precision.HIGHEST,
             )
+    if common is not None:
+        out = out + jnp.einsum("ngi,ga->nia", common, first_right, precision=Precision.HIGHEST)
     return out
 
 def _restricted_grid_xc_response(
@@ -787,6 +805,14 @@ def _j_from_full_eri(eri: Array, density: Array) -> Array:
     return jnp.einsum("pqrs,nrs->npq", eri, density, precision=Precision.HIGHEST)
 
 
+def _rsh_df_jk(factors, factors_lr, density, coefficients):
+    """Full J and sr K + (lr - sr) K_lr for ordered transition densities."""
+    from ..scf.rsh import _combine_df_jk
+    return _combine_df_jk(factors, factors_lr, coefficients,
+                          lambda b: _jk_from_df_factors(b, density),
+                          lambda b: _j_from_df_factors(b, density))
+
+
 def _jk_from_df_factors(df_factors: Array, density: Array) -> tuple[Array, Array]:
     if df_factors.ndim == 2:
         from ..integrals.molecular.jk import build_jk_from_df
@@ -829,6 +855,7 @@ def _restricted_df_mo_response_action(
     *,
     include_exchange: bool,
     dtype: Any,
+    cache_half: bool = False,
 ) -> Callable[..., Array]:
     return build_restricted_lowrank_mo_response_action(
         df_factors,
@@ -837,7 +864,7 @@ def _restricted_df_mo_response_action(
         orbv,
         hybrid_fraction,
         include_exchange=include_exchange,
-        dtype=dtype,
+        dtype=dtype, cache_half=cache_half,
     )
 
 
@@ -864,7 +891,7 @@ def _restricted_ao_response_action(
         _validate_restricted_rsh_mode(molecule, two_electron_mode)
         _, long_range, short_range = rsh
         alpha = jnp.asarray(short_range, dtype=dtype)
-        if not use_direct:
+        if not use_direct and getattr(molecule, "df_factors_lr", None) is None:
             eri_lr = jnp.asarray(molecule.eri_lr, dtype=dtype)
         include_exchange = True
     df_factors = getattr(molecule, "df_factors", None)
@@ -894,7 +921,12 @@ def _restricted_ao_response_action(
         j_fn = lambda density: jk_fn(density)[0]
     elif mode in {"auto", "df"} and df_factors is not None and int(jnp.asarray(df_factors).size) > 0:
         source = jnp.asarray(df_factors, dtype=dtype)
-        jk_fn = lambda density: _jk_from_df_factors(source, density)
+        if rsh is None:
+            jk_fn = lambda density: _jk_from_df_factors(source, density)
+        else:
+            lr = jnp.asarray(molecule.df_factors_lr, dtype=dtype)
+            jk_fn = lambda density: _rsh_df_jk(source, lr, density, rsh)
+            alpha = jnp.asarray(1., dtype=dtype)
         j_fn = lambda density: _j_from_df_factors(source, density)
     else:
         eri_pair_matrix = getattr(molecule, "eri_pair_matrix", None)
@@ -936,11 +968,15 @@ def _restricted_rsh_coefficients(molecule):
 
 
 def _validate_restricted_rsh_mode(molecule, two_electron_mode):
-    if str(two_electron_mode).lower() not in {"auto", "direct"}:
-        raise NotImplementedError("Range-separated response requires native direct J/K or full AO ERIs; DF/RIS is unsupported.")
-    factors = getattr(molecule, "df_factors", None)
-    if factors is not None and int(jnp.asarray(factors).size):
-        raise NotImplementedError("Range-separated response does not support DF factors.")
+    mode = str(two_electron_mode).lower()
+    if getattr(molecule, "df_factors_lr", None) is not None:
+        if mode not in {"auto", "df"}:
+            raise NotImplementedError("Paired range-separated RI requires auto or df response.")
+        if any(getattr(molecule, name, None) is not None
+               for name in ("response_df_factors_j", "response_df_factors_k")):
+            raise ValueError("Separate response fits cannot override a paired range-separated RI reference.")
+    elif mode not in {"auto", "direct"}:
+        raise NotImplementedError("Use native direct J/K or full AO ERIs, or provide paired RI factors.")
 
 
 def _unused_ao_response_action(_density: Array) -> Array:
@@ -963,12 +999,19 @@ def _restricted_lowrank_response_action_for_options(
     include_exchange: bool,
     need_b_terms: bool,
     dtype: Any,
+    cache_half: bool = False,
 ) -> Callable[..., Array] | None:
     mode = response_kernel_options.two_electron_mode
     if mode == "direct":
         return None
 
     df_factors = getattr(molecule, "df_factors", None)
+    factors_lr = getattr(molecule, "df_factors_lr", None)
+    if factors_lr is not None:
+        _, lr, sr = molecule.range_separated_coefficients
+        return build_restricted_lowrank_mo_response_action(
+            df_factors, df_factors, orbo, orbv, sr, include_exchange=sr != 0.,
+            dtype=dtype, cache_half=cache_half, lr_factors=factors_lr, lr_correction=lr-sr)
     if mode == "auto":
         if df_factors is None or int(jnp.asarray(df_factors).size) == 0:
             return None
@@ -978,7 +1021,7 @@ def _restricted_lowrank_response_action_for_options(
             orbv,
             hybrid_fraction,
             include_exchange=include_exchange,
-            dtype=dtype,
+            dtype=dtype, cache_half=cache_half,
         )
 
     if mode == "df":
@@ -999,7 +1042,7 @@ def _restricted_lowrank_response_action_for_options(
             orbv,
             hybrid_fraction,
             include_exchange=include_exchange,
-            dtype=dtype,
+            dtype=dtype, cache_half=cache_half,
         )
 
     if mode == "ris":
@@ -1042,6 +1085,7 @@ def _build_restricted_response_operator_data(
     need_b_terms: bool = True,
     response_kernel_options: ResponseKernelOptions | dict[str, Any] | None = None,
     singlet: bool = True,
+    _memory_plan=None,
 ) -> _RestrictedResponseOperatorData:
     response_options = normalize_response_kernel_options(
         response_kernel_options,
@@ -1085,16 +1129,19 @@ def _build_restricted_response_operator_data(
     from ._semilocal_response import SemilocalResponseFunctional
     standard_hf = isinstance(resolved_xc, SemilocalResponseFunctional) and resolved_xc.xc_spec == "hf"
     response_dtype = jnp.result_type(delta_eps, weights)
-    memory_plan = plan_response_memory(
+    memory_plan = _memory_plan or plan_response_memory(
         orbo.shape[0], delta_eps.size, 1, response_dtype, response_options.max_memory,
         rpa=need_b_terms,
         direct_basis=(getattr(molecule, "direct_basis", None)
                       if response_options.two_electron_mode in {"auto", "direct"} else None),
-        integral_cache="none" if rsh is not None else response_options.integral_cache,
+        integral_cache="none" if rsh is not None and getattr(molecule, "direct_basis", None) is not None
+                       else response_options.integral_cache,
         direct_workers=response_options.direct_workers, direct_tol=response_options.direct_tol,
         grid_block_size=(response_options.grid_block_size
                          if resolved_xc is not None and not standard_hf else 0),
-        **_response_memory_inputs(molecule, resolved_xc),
+        **_response_memory_inputs(
+            molecule, resolved_xc, ri_batch=(orbo.shape[1], 64 if need_b_terms else 32)
+            if response_options.two_electron_mode in {"auto", "df", "ris"} else None),
     )
     molecule = _response_grid_view(molecule, memory_plan.grid_block_size,
         native_private_output_bytes=memory_plan.native_private_output_bytes)
@@ -1218,7 +1265,8 @@ def _build_restricted_response_operator_data(
                 nonlocal_xc_b_action_fn = pair_nonlocal_b_action
 
     include_exchange = _needs_exchange_terms(hybrid_fraction)
-    ao_mo_response_action_fn = None if rsh is not None or not singlet else _restricted_lowrank_response_action_for_options(
+    use_ri = rsh is None or getattr(molecule, "df_factors_lr", None) is not None
+    ao_mo_response_action_fn = None if not use_ri or not singlet else _restricted_lowrank_response_action_for_options(
         molecule,
         orbo,
         orbv,
@@ -1227,6 +1275,7 @@ def _build_restricted_response_operator_data(
         include_exchange=include_exchange,
         need_b_terms=need_b_terms,
         dtype=response_dtype,
+        cache_half=bool(memory_plan.ri_half_cache_bytes),
     )
     if ao_mo_response_action_fn is None:
         ao_response_action_fn = _restricted_ao_response_action(
@@ -1259,6 +1308,12 @@ def _build_restricted_response_operator_data(
         fock_virtual=fock_virtual,
         memory_plan=memory_plan,
         linear_xc_response=linear_xc_response,
+        reuse_linear_action=(
+            ao_mo_response_action_fn is not None
+            and (resolved_xc is None or type(resolved_xc) is SemilocalResponseFunctional)
+            and (xc_response_action_fn is None or linear_xc_response)
+            and nonlocal_xc_a_action_fn is None and nonlocal_xc_b_action_fn is None
+        ),
     )
 
 
@@ -1345,6 +1400,12 @@ def _restricted_tdhf_action(
     xc_response = (_restricted_xc_action(data, x + y)
                    if data.linear_xc_response else
                    _restricted_xc_action(data, x) + _restricted_xc_action(data, y))
+    pair = getattr(data.ao_mo_response_action_fn, "pair", None)
+    if (pair is not None and data.nonlocal_xc_a_action_fn is None
+            and data.nonlocal_xc_b_action_fn is None):
+        upper, lower = pair(x, y)
+        return (_restricted_fock_action(data, x) + upper + xc_response,
+                _restricted_fock_action(data, y) + lower + xc_response)
     if (data.ao_mo_response_action_fn is None
             and data.nonlocal_xc_a_action_fn is None
             and data.nonlocal_xc_b_action_fn is None):
@@ -1421,6 +1482,7 @@ def build_restricted_tdhf_operator(
     xc_params: Any | None = None,
     occupation_tolerance: float = 1e-8,
     response_kernel_options: ResponseKernelOptions | dict[str, Any] | None = None,
+    _memory_plan=None,
 ):
     data = _build_restricted_response_operator_data(
         molecule,
@@ -1428,6 +1490,7 @@ def build_restricted_tdhf_operator(
         xc_params=xc_params,
         occupation_tolerance=occupation_tolerance,
         response_kernel_options=response_kernel_options,
+        _memory_plan=_memory_plan,
     )
     delta_eps = data.delta_eps
     nocc, nvir = delta_eps.shape
@@ -1450,6 +1513,7 @@ def build_restricted_tdhf_operator(
 
     vind.memory_plan = plan
     vind.delta_eps = delta_eps
+    vind.reuse_linear_action = data.reuse_linear_action
     return vind
 
 
@@ -1478,6 +1542,7 @@ def gen_tdhf_vind(
     xc_params: Any | None = None,
     occupation_tolerance: float = 1e-8,
     response_kernel_options: ResponseKernelOptions | dict[str, Any] | None = None,
+    _memory_plan=None,
 ):
     return build_restricted_tdhf_operator(
         molecule,
@@ -1485,4 +1550,5 @@ def gen_tdhf_vind(
         xc_params=xc_params,
         occupation_tolerance=occupation_tolerance,
         response_kernel_options=response_kernel_options,
+        _memory_plan=_memory_plan,
     )

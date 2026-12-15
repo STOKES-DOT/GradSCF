@@ -33,7 +33,7 @@ _SCF_RESULT_FIELDS = (
     'reference', 'scf_result', '_scf_inputs', '_cached_scf_key', '_cached_response_key', '_cached_orbital_key',
     'e_tot', 'mo_energy', 'mo_coeff', 'mo_occ', 'cycles', 'converged',
 )
-_MolecularKS = TypeVar("_MolecularKS", "RKS", "UKS")
+_MolecularKS = TypeVar("_MolecularKS", bound="_BaseKS")
 
 
 def _fresh_scf_like(source, target, **overrides):
@@ -142,10 +142,22 @@ class _BaseKS:
             self.max_l, self.integral_backend, self.geometry_grad_policy, self.grid_ao_backend,
             self.init_guess, self.chkfile, self.sap_basis, self.init_guess_chkfile_project))
 
-    def _molecular_config(self, config_type, **extra):
+    def density_fit(self: _MolecularKS, auxbasis: str | None = None, *,
+                    only_dfj: bool = False) -> _MolecularKS:
+        """Use fixed-geometry auxiliary RI with CUDA preparation when available."""
+        self.jk_backend = "df"
+        self.auxbasis = auxbasis or 'def2-universal-jkfit'
+        self.only_dfj = bool(only_dfj)
+        return self
+
+    def direct_scf(self: _MolecularKS) -> _MolecularKS:
+        self.jk_backend = "direct"
+        self.only_dfj = False
+        return self
+
+    def _molecular_controls(self):
         plan = self.execution_plan
-        return config_type(
-            xc_spec=self._standard_xc_spec(),
+        return dict(
             max_cycle=self.max_cycle,
             conv_tol=self.conv_tol,
             conv_tol_density=self.conv_tol_density,
@@ -162,7 +174,6 @@ class _BaseKS:
             grid_block_size=self.grid_block_size,
             grid_max_memory=self.grid_max_memory,
             grid_screen_tol=self.grid_screen_tol,
-            **extra,
         )
 
     def _build_options(self, mol, init_guess, config):
@@ -446,9 +457,8 @@ class _BaseKS:
 
     def _check_reference_source(self, *, allow_unconverged: bool = False, allow_host_ri=False,
                                 spec=None, config=None) -> None:
-        from ..integrals.molecular.host_ri import HostRIFactors
-        if not allow_host_ri and isinstance(getattr(self._scf_inputs, "df_factors", None), HostRIFactors):
-            raise NotImplementedError("Host-resident RI cannot export a full reference. Use packed for response export.")
+        from .reference import _check_integral_export
+        _check_integral_export(self, allow_host_ri=allow_host_ri)
         if self.e_tot is None or (not self.converged and not allow_unconverged):
             raise RuntimeError('Run and converge ground-state SCF before preparing a reference.')
         if self._cached_scf_key is None or self._cached_scf_key != self._scf_signature(spec=spec, config=config):
@@ -499,7 +509,8 @@ class RKS(_BaseKS):
     hfx_chunk_size: int = 512
 
     def _config(self) -> RKSConfig:
-        return self._molecular_config(RKSConfig, df_max_rank=self.df_max_rank)
+        return RKSConfig(xc_spec=self._standard_xc_spec(), df_max_rank=self.df_max_rank,
+                         **self._molecular_controls())
 
     def _build_reference(self, spec: MoleculeSpec, *, config=None, needs_ao_laplacian=None) -> Any:
         if self.only_dfj:
@@ -585,19 +596,6 @@ class RKS(_BaseKS):
 
         return stabilize_scf(self, **kwargs)
 
-    def density_fit(self: _MolecularKS, auxbasis: str | None = None, *,
-                    only_dfj: bool = False) -> _MolecularKS:
-        """Use fixed-geometry auxiliary RI with CUDA preparation when available."""
-        self.jk_backend = "df"
-        self.auxbasis = auxbasis or 'def2-universal-jkfit'
-        self.only_dfj = bool(only_dfj)
-        return self
-
-    def direct_scf(self: _MolecularKS) -> _MolecularKS:
-        self.jk_backend = "direct"
-        self.only_dfj = False
-        return self
-
 
 @dataclass
 class RHF(RKS):
@@ -668,7 +666,7 @@ class UKS(_BaseKS):
         return reference
 
     def _config(self) -> UKSConfig:
-        return self._molecular_config(UKSConfig)
+        return UKSConfig(xc_spec=self._standard_xc_spec(), **self._molecular_controls())
 
     def _result_orbitals(self, result):
         return tuple(jnp.stack([getattr(result, name+'_alpha'),
@@ -724,8 +722,6 @@ class UKS(_BaseKS):
         return unrestricted_stability(self, **kwargs)
 
     stabilize = RKS.stabilize
-    density_fit = RKS.density_fit
-    direct_scf = RKS.direct_scf
 
 
 @dataclass(frozen=True)

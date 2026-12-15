@@ -118,7 +118,7 @@ ffi::Error geometry(ffi::BufferR2<ffi::S32> atoms,ffi::BufferR2<ffi::S32> basis,
                     Real vector,ffi::ResultBuffer<ffi::F64> result,
                     int32_t layout,int32_t cart,int32_t split,int32_t pull) {
   try {
-    IntegralTables t(atoms,basis,env,4,cart);
+    IntegralTables t(atoms,basis,env,4,cart,true);
     if (split<1 || split>=t.nbas || (layout!=2 && layout!=3) || (pull!=0 && pull!=1))
       throw std::invalid_argument("Invalid RI geometry layout or shell split");
     const int64_t n=t.ao[split],m=t.n-n;
@@ -148,7 +148,7 @@ ffi::Error projected_geometry(ffi::BufferR2<ffi::S32> atoms,ffi::BufferR2<ffi::S
                     ffi::BufferR1<ffi::F64> direction,ffi::ResultBuffer<ffi::F64> result,
                     int32_t cart,int32_t split,int32_t mode) {
   try {
-    IntegralTables t(atoms,basis,env,4,cart);
+    IntegralTables t(atoms,basis,env,4,cart,true);
     if (split<1 || split>=t.nbas || mode<0 || mode>2)
       throw std::invalid_argument("Invalid projected RI geometry mode or shell split");
     const int64_t n=t.ao[split],m=t.n-n;

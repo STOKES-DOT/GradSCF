@@ -41,7 +41,10 @@ from .g0w0 import (
     g0w0_cd_restricted,
     _run_g0w0_numerics,
     _run_g0w0_residual,
-    g0w0_cd_unrestricted,
+    _prepare_unrestricted,
+    _screen_unrestricted,
+    _run_ugw_numerics,
+    _run_ugw_residual,
 )
 from .types import GWResult
 from .._memory import DEFAULT_MAX_MEMORY_MB
@@ -349,12 +352,15 @@ def evgw_cd_unrestricted(
     initial_guess=None,
     differentiation: SCFDifferentiationConfig | None = None,
     update_w: bool = True,
+    max_memory: float = DEFAULT_MAX_MEMORY_MB,
+    reserved_bytes: int = 0,
 ) -> GWResult:
     """Spin-unrestricted evGW; ``update_w=False`` keeps the initial W spectra.
 
     ``differentiation`` enables coupled alpha/beta outer implicit response,
-    including the initial-spectrum dependence of W0. The unrestricted W0
-    arrays are currently reevaluated per step, with the same fixed spectra.
+    including the initial-spectrum dependence of W0. The fixed orbital
+    vertices and, for evGW0, static and imaginary-axis W0 are shared across
+    iterations. Real-axis residues follow the current poles.
     ``diis_space>0`` uses the same shared DIIS/implicit contract as the
     restricted driver, packing both spin spectra into one coupled residual.
     ``initial_guess`` is an optional real (2,nmo) full numerical pole spectrum;
@@ -363,24 +369,22 @@ def evgw_cd_unrestricted(
     require_real(mo_energy, mo_coeff, df_factors, fock_matrix, hcore_matrix, density_matrix)
     if type(update_w) is not bool:
         raise TypeError('update_w must be boolean')
-    e0 = jnp.stack([jnp.asarray(mo_energy[0]), jnp.asarray(mo_energy[1])])
-
-    def driver(mo_energy_poles, **kw):
-        return g0w0_cd_unrestricted(mo_energy_poles=(mo_energy_poles[0], mo_energy_poles[1]), **kw)
+    inputs = _prepare_unrestricted(
+        mo_energy=mo_energy, mo_coeff=mo_coeff, nocc=nocc, df_factors=df_factors,
+        fock_matrix=fock_matrix, hcore_matrix=hcore_matrix, density_matrix=density_matrix,
+        nw=int(nw), orbs=orbs, max_memory=max_memory, reserved_bytes=reserved_bytes)
+    e0 = jnp.stack(inputs["mo_energy"])
+    if not update_w:
+        require_occupation_gap(e0, inputs["nocc"], "evGW0")
+        preparation = inputs["_preparation"]
+        preparation["projected"] = _screen_unrestricted(preparation, inputs["mo_energy"])
 
     result = _evgw_loop(
-        driver,
+        _run_ugw_numerics,
         e0,
-        mo_energy=mo_energy,
-        mo_coeff=mo_coeff,
-        nocc=(int(nocc[0]), int(nocc[1])),
-        df_factors=df_factors,
-        fock_matrix=fock_matrix,
-        hcore_matrix=hcore_matrix,
-        density_matrix=density_matrix,
-        nw=int(nw),
+        residual_driver=_run_ugw_residual,
+        **inputs,
         eta=float(eta),
-        orbs=orbs,
         diff_mode=diff_mode,
         max_iter=int(max_iter),
         tol=float(tol),
@@ -388,7 +392,7 @@ def evgw_cd_unrestricted(
         diis_space=diis_space,
         initial_guess=initial_guess,
         differentiation=differentiation,
-        screening_energy=None if update_w else mo_energy,
+        screening_energy=None if update_w else inputs["mo_energy"],
     )
 
     return replace(result, method="evgw" if update_w else "evgw0")

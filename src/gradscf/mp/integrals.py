@@ -196,8 +196,6 @@ def from_orbitals(coefficients, focks, nocc, reference_energy, *, frozen=None,
     if sum(x is not None for x in (eri, eri_pair_matrix, df_factors, direct_basis)) != 1:
         raise ValueError("Supply exactly one of eri, eri_pair_matrix, df_factors, direct_basis")
     host = isinstance(df_factors, HostRIFactors)
-    if host and unrestricted:
-        raise NotImplementedError("Host RI supports restricted MP2 only")
     eri, eri_pair_matrix, df_factors = (
         x if x is None or isinstance(x, HostRIFactors) else jnp.asarray(x)
         for x in (eri, eri_pair_matrix, df_factors))
@@ -259,19 +257,19 @@ def from_scf(source, *, frozen=None, frozen_gap_tol=1e-10, max_memory=None, rese
     This eager adapter validates the SCF source and occupations. The pure
     ``from_orbitals`` helper prepares selected correlation blocks, including
     exact native-direct inputs without a saved AO ERI tensor or pair matrix.
-    UKS already owns a solved reference payload; it is read directly without
-    invoking a reference builder. Legacy restricted JAX direct inputs retain
+    UHF reuses its solved alpha and beta Focks without constructing a response
+    reference. Legacy restricted JAX direct inputs retain
     their small-system packed AO reference path after a construction preflight.
-    Fixed RHF host factors stream through AO-to-MO on the orbital device.
-    The resulting occupied-virtual panel must fit the device budget.
+    Fixed RHF/UHF host factors stream through AO-to-MO on the orbital device.
+    All requested occupied-virtual panels must fit the device budget together.
     """
     max_memory = resolve_memory_mb(max_memory, source)
     reserved_bytes = validate_reserved_bytes(reserved_bytes)
     host = _host_table(source)
     context = jax.default_device(source.mo_coeff.device) if host is not None else nullcontext()
     with context:
-        data = prepare_scf_source(source, max_memory=max_memory, reserved_bytes=reserved_bytes,
-                                  allow_host_ri=host is not None)
+        options = dict(allow_host_ri=True) if host is not None else {}
+        data = prepare_scf_source(source, max_memory=max_memory, reserved_bytes=reserved_bytes, **options)
         caller = reserved_bytes+tree_storage_bytes(source, exclude=(data.coefficients, data.focks,
                                                                    data.reference_energy, data.ao_kwargs))
         result = from_orbitals(data.coefficients, data.focks, data.nocc, data.reference_energy,

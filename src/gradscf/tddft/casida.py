@@ -176,6 +176,7 @@ def solve_casida_from_tdhf_operator(
         max_iter=davidson_max_iter,
         max_subspace=davidson_max_subspace,
         initial_guess_count=davidson_initial_guess_count,
+        reuse_linear_action=getattr(tdhf_vind_rows, "reuse_linear_action", False),
         matrix_eps=matrix_eps,
     )
     return _finalize_casida_result(
@@ -229,17 +230,26 @@ class RestrictedCasidaTDDFT:
         resolved = _resolve_xc_functional(self.molecule, self.xc_functional, self.xc_params)
         with_grid = resolved is not None and not (
             isinstance(resolved, SemilocalResponseFunctional) and resolved.xc_spec == "hf")
+        batch_limit = 32
+        if (rpa and options.two_electron_mode in {"auto", "df"}
+                and getattr(self.molecule, "df_factors", None) is not None
+                and type(resolved) is SemilocalResponseFunctional):
+            batch_limit = max(roots, self.davidson_initial_guess_count or 0)
+        ri_batch = None
+        if options.two_electron_mode in {"auto", "df", "ris"}:
+            ri_batch = (gaps.shape[0], (2 if rpa else 1)*min(batch_limit, 32))
         return plan_response_memory(self.molecule.mo_coeff.shape[-2], dim, roots,
                                     gaps.dtype, options.max_memory,
-                                    max_subspace=self.davidson_max_subspace, rpa=rpa,
+                                    max_subspace=self.davidson_max_subspace, rpa=rpa, batch_limit=batch_limit,
                                     direct_basis=(getattr(self.molecule, "direct_basis", None)
                                                   if options.two_electron_mode in {"auto", "direct"} else None),
                                     integral_cache=("none" if getattr(resolved, "range_separated_coefficients", None) is not None
+                                                    and getattr(self.molecule, "direct_basis", None) is not None
                                                     else options.integral_cache),
                                     direct_workers=options.direct_workers,
                                     direct_tol=options.direct_tol,
                                     grid_block_size=options.grid_block_size if with_grid else 0,
-                                    **_response_memory_inputs(self.molecule, resolved))
+                                    **_response_memory_inputs(self.molecule, resolved, ri_batch=ri_batch))
 
     def _posthoc_correction(
         self,
@@ -372,6 +382,7 @@ class RestrictedCasidaTDDFT:
             xc_params=self.xc_params,
             occupation_tolerance=self.occupation_tolerance,
             response_kernel_options=self.response_kernel_options,
+            _memory_plan=memory,
         )
         delta_eps = getattr(vind_tdhf, "delta_eps", None)
         if delta_eps is None:

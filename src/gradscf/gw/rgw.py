@@ -37,17 +37,9 @@ def _use_cpu_resolvent(arrays, *, nmo, transitions, max_memory=DEFAULT_MAX_MEMOR
     """Reuse exact RPA factors only for bounded, explicitly CPU data."""
     if not (0 < transitions <= 256 and transitions*nmo*nmo <= 20_000_000):
         return False
-    default = jax.config.jax_default_device
-    if default is not None and getattr(default, "platform", None) != "cpu":
+    from ._memory import cpu_resolvent_inputs
+    if not cpu_resolvent_inputs(arrays, jax.config.jax_default_device):
         return False
-    for value in jax.tree.leaves(arrays):
-        # NumPy inputs can be moved by the caller's default JAX placement.
-        # Require actual array devices, including C/B/F/h/D as well as e.
-        if not isinstance(value, jax.Array):
-            return False
-        devices = value.devices()
-        if not devices or any(device.platform != "cpu" for device in devices):
-            return False
     from ._memory import full_gw_working_bytes, factor_promotion_bytes
     from .._memory import workspace_bytes, array_storage_bytes
     try:
@@ -174,6 +166,8 @@ class GW:
             result.hcore_matrix,
             result.density_matrix,
             getattr(inputs, "df_factors", None),
+            getattr(inputs, "df_factors_lr", None),
+            getattr(inputs, "df_omega", None),
             getattr(inputs, "eri_pair_matrix", None),
         ]
         for name in ("mo_energy", "mo_coeff", "mo_occ"):

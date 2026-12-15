@@ -395,7 +395,7 @@ def _action_layout(space, keys, max_input_rank=None, max_output_rank=None):
 _SMALL_MAP_BYTES = 1 << 20
 
 
-def _small_groups(topology, keys, dimensions):
+def _small_groups(topology, keys, dimensions, *, split_axes=False):
     """Group similarly sized contractions and forecast padding before allocation."""
     buckets = {}
     offsets = [0]
@@ -408,7 +408,8 @@ def _small_groups(topology, keys, dimensions):
         nr, nl, nt = (prod(comb(n, a) for n, a in zip(dimensions, group))
                       for group in (m, l, rest))
         # Bin both axes in powers of four to limit the number of XLA shapes.
-        bucket = ((max(nr, nl)-1).bit_length()//2, (nt-1).bit_length()//2)
+        axes = (nr, nl, nt) if split_axes else (max(nr, nl), nt)
+        bucket = tuple((n-1).bit_length()//2 for n in axes)
         buckets.setdefault(bucket, []).append((src, dst, m, l, rest, offsets[key], nr, nl, nt))
     edges = slots = 0
     groups = []
@@ -460,32 +461,32 @@ def _small_action(space, groups, size):
     return columns
 
 
-def _budgeted_columns(space, kernels, constant, vectors, block_size, max_memory,
-                       reserved_bytes, max_input_rank=None, max_output_rank=None):
-    """Select creator/spectator and RHS widths from one forward-array budget."""
-    if vectors.shape[1] == 0:
-        return jnp.zeros_like(vectors)
-    maximum_left,maximum_spectators,maximum_created,maps = _action_layout(
-        space,tuple(kernels),max_input_rank,max_output_rank)
-    dtype = jnp.result_type(vectors,constant,*kernels.values())
-    item = dtype.itemsize
-    resident = reserved_bytes+maps+array_storage_bytes(vectors,constant,*kernels.values())
-    resident += 6*space.size*vectors.shape[1]*item
-    available = workspace_bytes(max_memory,resident_bytes=resident,device=getattr(vectors,'device',None))
-    if (space.size <= 256 and kernels and max_input_rank is None and max_output_rank is None
+def _column_plan(space, kernels, block_size, max_input_rank, max_output_rank,
+                 item, nrhs, layout, available):
+    """Select a grouped or tiled action and its number of simultaneous RHS."""
+    maximum_left, maximum_spectators, maximum_created, _ = layout
+    bounded = available is not None
+    if not bounded:
+        # Retain the four-column limit for callers without a memory plan.
+        nrhs = min(nrhs, 4)
+        available = 32 << 20
+    if (kernels and max_input_rank is None and max_output_rank is None
             and max(maximum_created, maximum_spectators) <= block_size):
         topology = _topology(space)
-        groups, edges, slots = _small_groups(topology, tuple(kernels), tuple(map(len, topology.orbitals)))
-        size = 5*edges + 4*slots  # one int32 label and int8 phase per string
+        dimensions = tuple(map(len, topology.orbitals))
+        # Rectangular blocks can waste most of the map on padding. Try
+        # separate row and column bins before falling back to tiled loops.
+        for split in (False, True):
+            groups, edges, slots = _small_groups(topology, tuple(kernels), dimensions, split_axes=split)
+            size = 5*edges + 4*slots  # one int32 label and int8 phase per string
+            if size <= _SMALL_MAP_BYTES:
+                break
         fixed = 2*size + item*(2*slots + sum(k.size for k in kernels.values()))
-        batch = min(vectors.shape[1], (min(available, 32 << 20)-fixed)//max(1, 3*item*edges))
+        batch = min(nrhs, (min(available, 32 << 20)-fixed)//max(1, 3*item*edges))
         if groups and size <= _SMALL_MAP_BYTES and batch > 0:
-            columns = _small_action(space, groups, size)
-            values = tuple(kernels.values())
-            op = LinearOperator((space.size,)*2, dtype,
-                lambda x: columns(values, constant, x[:, None])[:, 0],
-                matmat=lambda x: columns(values, constant, x))
-            return apply_columns(op, vectors, int(batch))
+            return _small_action(space, groups, size), int(batch)
+    if not bounded:
+        return _action(space, block_size, tuple(kernels), max_input_rank, max_output_rank), nrhs
     best = None
     widths = [1]
     while widths[-1] < block_size:
@@ -494,21 +495,51 @@ def _budgeted_columns(space, kernels, constant, vectors, block_size, max_memory,
         tc,rc = min(width,maximum_spectators),min(width,maximum_created)
         fixed = (maximum_left*tc+rc*tc)*24+rc*maximum_left*item
         per_rhs = item*(2*maximum_left*tc+3*rc*tc)
-        batch = min(vectors.shape[1],(available-fixed)//max(1,per_rhs))
+        batch = min(nrhs,(available-fixed)//max(1,per_rhs))
         if batch >= 1:
             score = ((maximum_spectators+tc-1)//tc*(maximum_created+rc-1)//rc
-                     *((vectors.shape[1]+batch-1)//batch),-batch,-width)
+                     *((nrhs+batch-1)//batch),-batch,-width)
             if best is None or score < best[0]:
                 best = score,width,int(batch)
     if best is None:
         raise ValueError('Minimum direct CI string/RHS tile exceeds the working-memory budget')
     _,width,batch = best
-    columns = _action(space,width,tuple(kernels),max_input_rank,max_output_rank,True)
+    return _action(space,width,tuple(kernels),max_input_rank,max_output_rank,True), batch
+
+
+def _budgeted_columns(space, kernels, constant, vectors, block_size, max_memory,
+                       reserved_bytes, max_input_rank=None, max_output_rank=None):
+    """Apply the same bounded string-map policy to raw and prepared kernels."""
+    if vectors.shape[1] == 0:
+        return jnp.zeros_like(vectors)
+    layout = _action_layout(space, tuple(kernels), max_input_rank, max_output_rank)
+    dtype = jnp.result_type(vectors, constant, *kernels.values())
+    available = None
+    if max_memory is not None:
+        resident = reserved_bytes + layout[3] + array_storage_bytes(vectors, constant, *kernels.values())
+        resident += 6*space.size*vectors.shape[1]*dtype.itemsize
+        available = workspace_bytes(max_memory, resident_bytes=resident, device=getattr(vectors, 'device', None))
+    columns, batch = _column_plan(space, kernels, block_size, max_input_rank, max_output_rank,
+                                  dtype.itemsize, vectors.shape[1], layout, available)
     values = tuple(kernels.values())
     op = LinearOperator((space.size,)*2,dtype,
         lambda x: columns(values,constant,x[:,None])[:,0],
         matmat=lambda x: columns(values,constant,x))
     return apply_columns(op,vectors,batch)
+
+
+def _sigma_operator(space, kernels, constant, diagonal, block_size, max_memory,
+                    reserved_bytes, max_input_rank, max_output_rank):
+    def matmat(x):
+        return _budgeted_columns(space, kernels, constant, x, int(block_size),
+                                 max_memory, reserved_bytes, max_input_rank, max_output_rank)
+
+    def matvec(x):
+        return matmat(x[:, None])[:, 0]
+
+    dtype = jnp.result_type(constant, *kernels.values())
+    return LinearOperator((space.size,)*2, dtype, matvec, diagonal=diagonal,
+                          matmat=matmat, transpose_matvec=matvec)
 
 
 def _operator(hs, gs, space, block_size, block_diagonal=False,
@@ -532,29 +563,10 @@ def _operator(hs, gs, space, block_size, block_diagonal=False,
         focks, constant = tuple(cross), jnp.zeros_like(constant)
     kernels = _kernels(focks, gs, topology, block_diagonal, max_input_rank,
                        max_output_rank, cross_only=fluctuation)
-    columns = _action(space, int(block_size), tuple(kernels), max_input_rank, max_output_rank)
-    values = tuple(kernels.values())
-
-    def matvec(vector):
-        if max_memory is not None:
-            return _budgeted_columns(space,kernels,constant,vector[:,None],block_size,
-                max_memory,reserved_bytes,max_input_rank,max_output_rank)[:,0]
-        return columns(values, constant, vector[:, None])[:, 0]
-
-    def matmat(vectors):
-        if max_memory is not None:
-            return _budgeted_columns(space,kernels,constant,vectors,block_size,
-                max_memory,reserved_bytes,max_input_rank,max_output_rank)
-        if vectors.shape[1] == 0:
-            return jnp.zeros_like(vectors)
-        return apply_columns(unbatched, vectors, 4)
-
-    dtype = jnp.result_type(*focks)
-    unbatched = LinearOperator((space.size, space.size), dtype, matvec,
-        matmat=lambda vectors: columns(values, constant, vectors), transpose_matvec=matvec)
-    return replace(unbatched, matmat=matmat,
-        diagonal=_diagonal(focks, gs, constant, topology, space.size,
-                           max_input_rank, max_output_rank))
+    diagonal = _diagonal(focks, gs, constant, topology, space.size,
+                         max_input_rank, max_output_rank)
+    return _sigma_operator(space, kernels, constant, diagonal, block_size, max_memory,
+                           reserved_bytes, max_input_rank, max_output_rank)
 
 
 def from_prepared(integrals, space, *, block_size=128,max_memory=None,reserved_bytes=0,
@@ -588,20 +600,8 @@ def from_prepared(integrals, space, *, block_size=128,max_memory=None,reserved_b
         keep = ((ranks <= max_input_rank) if max_input_rank is not None else True)
         keep = keep & ((ranks <= max_output_rank) if max_output_rank is not None else True)
         diagonal = jnp.where(keep,diagonal,0.)
-    columns = _action(space,int(block_size),tuple(kernels),max_input_rank,max_output_rank)
-    values = tuple(kernels.values())
-    dtype = jnp.result_type(constant, *values)
-    def apply(x):
-        if max_memory is not None:
-            return _budgeted_columns(space,kernels,constant,x,block_size,
-                max_memory,reserved_bytes,max_input_rank,max_output_rank)
-        return columns(values,constant,x)
-    matvec = lambda x: apply(x[:,None])[:,0]
-    unbatched = LinearOperator((space.size,)*2, dtype, matvec,
-        diagonal=diagonal, matmat=lambda x: columns(values, constant, x),
-        transpose_matvec=matvec)
-    operator = replace(unbatched, matmat=apply if max_memory is not None else
-                       lambda x: apply_columns(unbatched, x, 4))
+    operator = _sigma_operator(space, kernels, constant, diagonal, block_size, max_memory,
+                               reserved_bytes, max_input_rank, max_output_rank)
     if max_input_rank is not None or max_output_rank is not None:
         return replace(operator,transpose_matvec=lambda x: from_prepared(integrals,space,
             block_size=block_size,max_memory=max_memory,reserved_bytes=reserved_bytes,part=part,

@@ -1,14 +1,25 @@
 """Eager FCI facades and PySCF-shaped active-space solver methods."""
+from functools import partial
+
 import numpy as np
 import jax
 import jax.numpy as jnp
-from gradscf._memory import DEFAULT_MAX_MEMORY_MB, resolve_memory_mb, tree_storage_bytes
+from gradscf._cache import static_controls
+from gradscf._memory import (DEFAULT_MAX_MEMORY_MB, array_device, compiled_memory_mb, resolve_memory_mb,
+                             tree_storage_bytes, validate_reserved_bytes)
 from ..solvers import EigenSolverConfig
 from ..scf.reference import _array_signature
 from .cistring import make_fci_space
 from .solver import _plan_fci_memory, solve_fci
 from .reference import FCIReference, orbital_selection, source_dimensions, source_signature, active_reference
 from . import hamiltonian, rdm
+
+
+@partial(jax.jit, static_argnames=("space", "config", "response", "max_workspace_elements",
+                                 "max_memory", "reserved_bytes"))
+def _prepared_davidson(h1, eri, space, **options):
+    """Keep the Hamiltonian, core energy and initial CI guesses dynamic."""
+    return solve_fci(h1, eri, space, **options)
 
 
 class FCISolver:
@@ -60,12 +71,22 @@ class FCISolver:
 
     def kernel(self,h1,eri,norb,nelec,ci0=None,ecore=0.,*,reserved_bytes=0):
         self._reset()
-        self.space = self._space(norb,nelec)
-        self._inputs = h1,eri,norb,self.space.nelec,ecore
-        self.result = solve_fci(h1,eri,self.space,ecore=ecore,config=self._config(),
-                                response=self.response,ci0=ci0,
+        return self._solve(h1, eri, self._space(norb, nelec), ci0, ecore, reserved_bytes)
+
+    def _solve(self, h1, eri, space, ci0, ecore, reserved_bytes):
+        self.space = space
+        self._inputs = h1, eri, space.norb, space.nelec, ecore
+        config = self._config()
+        solve, budget = solve_fci, self.max_memory
+        device = array_device(h1, eri) if isinstance(h1, jax.Array) else jax.config.jax_default_device
+        if (config.method == "davidson" and isinstance(h1, jax.Array)
+                and not isinstance(h1, jax.core.Tracer) and static_controls(config, self.response, self.max_workspace_elements)):
+            solve, budget = _prepared_davidson, compiled_memory_mb(budget, device)
+        with jax.default_device(device):
+            self.result = solve(h1, eri, space, ecore=ecore, config=config,
+                                response=self.response, ci0=ci0,
                                 max_workspace_elements=self.max_workspace_elements,
-                                max_memory=self.max_memory,reserved_bytes=reserved_bytes)
+                                max_memory=budget, reserved_bytes=validate_reserved_bytes(reserved_bytes))
         self.e_tot,self.ci = self.result.total_energies,self.result.coefficients
         self.converged = np.asarray(self.result.converged)
         if self.e_tot is not None and self.nroots == 1:
@@ -204,8 +225,7 @@ class _MolecularFCI(FCISolver):
         # Keep the source's full AO/MO arrays charged after producing the CAS.
         # Shared objects are counted once if an adapter returns an input array.
         source_bytes = tree_storage_bytes(self.source,exclude=(h,g,ecore))
-        return super().kernel(h,g,len(active),active_nelec,ci0=ci0,ecore=ecore,
-                               reserved_bytes=source_bytes)
+        return self._solve(h, g, space, ci0, ecore, source_bytes)
 
 
 def FCI(source=None,**kwargs):

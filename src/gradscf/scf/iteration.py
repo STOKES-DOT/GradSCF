@@ -6,11 +6,39 @@ conventions without maintaining another iteration or DIIS implementation.
 """
 from __future__ import annotations
 
+from functools import wraps
+
 import jax
 import jax.numpy as jnp
 
+from .._cache import static_controls
 from ..solvers.scf import SCFConfig, SCFState, orbital_gradient_norm, solve_scf
 from .core import _build_density_from_occ, _diagonalize_fock, _orthogonalizer
+
+
+def _spin_program(*controls):
+    """Reuse a numerical SCF program, keeping all physical arrays dynamic.
+
+    Opaque providers and external XC callbacks can own Python state. Run the
+    same numerical function directly for those and for unhashable controls.
+    """
+    def decorate(fn):
+        compiled = jax.jit(fn, static_argnames=controls)
+
+        @wraps(fn)
+        def run(**kwargs):
+            if kwargs.get("bound_xc") is not None or not static_controls(
+                *(kwargs[key] for key in controls)
+            ):
+                return fn(**kwargs)
+            providers = kwargs.get("direct_basis"), kwargs.get("grid_ao")
+            if any(not isinstance(x, jax.typing.ArrayLike)
+                   for x in jax.tree_util.tree_leaves(providers)):
+                return fn(**kwargs)
+            return compiled(**kwargs)
+
+        return run
+    return decorate
 
 
 def orthonormal_diis_error(fock, density, overlap, coefficients):

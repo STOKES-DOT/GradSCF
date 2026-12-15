@@ -23,7 +23,7 @@ struct CoefficientTables {
                     ffi::BufferR1<ffi::F64> environment,
                     ffi::BufferR1<ffi::F64> coefficients,
                     int operation, int cartesian, int split)
-      : t(atoms,basis,environment,operation==6 ? 4:operation,cartesian),
+      : t(atoms,basis,environment,operation==6 ? 4:operation,cartesian,operation==6),
         op(operation), cart(cartesian) {
     if (op!=5 && op!=6 && (op<0 || op>3))
       throw std::invalid_argument("Native coefficient products support operators 0..3, 5 and 6 only");

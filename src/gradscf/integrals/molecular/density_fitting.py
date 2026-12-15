@@ -13,7 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from gradscf.integrals.basis import BasisTopology, BasisParameters
-from gradscf.integrals.plan import make_plan
+from gradscf.integrals.plan import _validate_omega, make_plan
 
 
 def _ri_device(destination, plan=None):
@@ -25,6 +25,11 @@ def _ri_device(destination, plan=None):
         return destination
     if policy == "auto" and getattr(destination, "platform", None) == "gpu":
         from ..backends.native.density_fitting import cuda_ri_available, supports_cuda_ri
+        if getattr(plan, "omega", 0.):
+            plan._require_cuda()
+            if "rocm" in destination.client.platform_version.lower():
+                raise NotImplementedError("GPU RI with positive omega requires CUDA.")
+            return destination
         if plan is not None:
             top = plan.combined.topology
             if not supports_cuda_ri(top.angular_momenta, top.contraction_counts):
@@ -97,6 +102,80 @@ def _whiten_solve(lower, rhs):
         default=partial(solve_triangular, lower=True))
 
 
+def _metric_roundoff(values):
+    return 32 * jnp.finfo(values.dtype).eps * jnp.max(jnp.abs(values))
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(4,))
+def _range_maps(metric, values, vectors, cutoff, with_projector):
+    """Truncated inverse root F, its projector P and H = sqrt(A) P + I - P.
+
+    Only the symmetric metric is an independent input. Its stopped spectral
+    decomposition supplies a numerical basis for the primal and implicit solves.
+    """
+    del metric
+    keep = values > cutoff
+    root = jnp.sqrt(jnp.where(keep, values, 1.))
+
+    def matrix(diagonal):
+        return (vectors * diagonal) @ vectors.T
+
+    # Only derivative calls need two additional square matrices.
+    f = matrix(keep / root)
+    return (f, matrix(keep), matrix(root)) if with_projector else f
+
+
+@_range_maps.defjvp
+def _range_maps_jvp(with_projector, primals, tangents):
+    """Differentiate the whole retained subspace, including its rotations."""
+    metric, values, vectors, cutoff = primals
+    f, p, h = _range_maps(*primals, True)
+    resolved = jnp.min(jnp.abs(values - cutoff)) > _metric_roundoff(values)
+    if not isinstance(resolved, jax.core.Tracer) and not bool(resolved):
+        raise ValueError("RI derivative is undefined at an unresolved metric cutoff.")
+    da = tangents[0] * jnp.where(resolved, 1., jnp.nan)
+    keep = values > cutoff
+    identity = jnp.eye(len(values), dtype=values.dtype)
+    q = identity - p
+
+    def solve(action, rhs, denominators):
+        # Differentiate the operator in subsequent JVPs, never its eigenvectors.
+        def inverse(_, b):
+            return vectors @ ((vectors.T @ b @ vectors) / denominators) @ vectors.T
+        return jax.lax.custom_linear_solve(action, rhs, solve=inverse, symmetric=True)
+
+    # Differentiate AP = PA. Only cross-subspace gaps occur. The two
+    # diagonal blocks of dP vanish, so impose identity there even at ties.
+    def projector_action(x):
+        comm = metric @ x - x @ metric
+        return p @ comm @ q - q @ comm @ p + p @ x @ p + q @ x @ q
+
+    gaps = jnp.where(keep[:, None] != keep, jnp.abs(values[:, None] - values), 1.)
+    cross = p @ da @ q
+    dp = solve(projector_action, cross + cross.T, gaps)
+    # Within P, H dH + dH H = P dA P. Restore off-diagonal blocks of
+    # both spectral functions by differentiating the moving projector.
+    roots = jnp.sqrt(jnp.where(keep, values, 1.))
+    block = solve(lambda x: h @ x + x @ h, p @ da @ p, roots[:, None] + roots)
+    df = -f @ block @ f + f @ dp + dp @ f
+    if not with_projector:
+        return f, df
+    dh = block + (h - identity) @ dp + dp @ (h - identity)
+    return (f, p, h), (df, dp, dh)
+
+
+def _range_whitener(metric, lindep):
+    """Symmetric spectral whitening with a fixed array shape at any rank."""
+    metric = .5 * (metric + metric.T)
+    values, vectors = jnp.linalg.eigh(jax.lax.stop_gradient(metric))
+    valid = (jnp.all(jnp.isfinite(values)) & (values[-1] > lindep)
+             & (values[0] >= -_metric_roundoff(values)))
+    if not isinstance(valid, jax.core.Tracer) and not bool(valid):
+        raise ValueError("Long-range RI metric must be positive semidefinite with a retained mode.")
+    f = _range_maps(metric, values, vectors, lindep, False)
+    return f * jnp.where(valid, 1., jnp.nan)
+
+
 @dataclass(frozen=True)
 class AuxiliaryMetricFactor:
     """Host-only whitening cache bound to its auxiliary basis and geometry."""
@@ -156,16 +235,40 @@ class AuxiliaryPlan:
     auxiliary: BasisTopology
     combined: object
     integral_device: str = "auto"
+    omega: float = 0.
 
     def __post_init__(self):
         from ..backends.native.autodiff.common import validate_integral_device
 
+        object.__setattr__(self, "omega", _validate_omega(self.omega))
         if validate_integral_device(self.integral_device) == "gpu":
-            from ..backends.native.density_fitting import supports_cuda_ri
+            self._require_cuda()
 
-            top = self.combined.topology
-            if not supports_cuda_ri(top.angular_momenta, top.contraction_counts):
-                raise NotImplementedError("GPU RI requires s–g shells and at most 65535 Cartesian AOs.")
+    def _require_cuda(self):
+        from ..backends.native.density_fitting import require_ri_range, supports_cuda_ri
+
+        top = self.combined.topology
+        if not supports_cuda_ri(top.angular_momenta, top.contraction_counts):
+            raise NotImplementedError("GPU RI requires s–g shells and at most 65535 Cartesian AOs.")
+        if self.omega:
+            require_ri_range("gpu")
+
+    def _operator_env(self, env):
+        """Use one libcint PTR_RANGE_OMEGA for both the metric and vertices."""
+        if not self.omega:
+            return env
+        from gradscf._memory import array_device
+        from ..backends.native.density_fitting import require_ri_range
+
+        route = self.integral_device
+        if route == "auto":
+            device = array_device(env)
+            route = getattr(device, "platform", device) or jax.default_backend()
+            if route == "gpu":
+                self._require_cuda()
+        if route == "cpu":
+            require_ri_range("cpu")
+        return env.at[8].set(self.omega)
 
     def _pack(self, parameters, auxiliary_parameters):
         p, a = parameters, auxiliary_parameters
@@ -175,7 +278,8 @@ class AuxiliaryPlan:
             jnp.concatenate((p.centers, a.centers)),
             p.nuclear_coords,
         )
-        return self.combined.pack(combined)
+        atm, bas, env = self.combined.pack(combined)
+        return atm, bas, self._operator_env(env)
 
     def _three_center(self, parameters, auxiliary_parameters):
         from gradscf.integrals.backends.native.autodiff.evaluation import evaluate_differentiable
@@ -193,7 +297,7 @@ class AuxiliaryPlan:
         split = len(self.orbital.angular_momenta)
         atm, bas, env, coefficients, exponents = self.combined.coefficient_data(fixed,
             active_shells=split,separate_exponents=True)
-        return evaluate_differentiable("three_center", atm, bas, env, coefficients,
+        return evaluate_differentiable("three_center", atm, bas, self._operator_env(env), coefficients,
             coords, jnp.zeros(3, dtype=jnp.float64), self.combined.topology.nao,
             cart=self.orbital.cart, split=split, exponents=exponents,
             integral_device=self.integral_device)
@@ -212,6 +316,8 @@ class AuxiliaryPlan:
                 "auxiliary-parameter or geometry differentiation is not implemented.")
         digest = hashlib.sha256(repr(self.auxiliary).encode())
         digest.update(repr(self.orbital.nuclear_charges).encode())
+        if self.omega:
+            digest.update(self.omega.hex().encode())
 
         def add(value):
             array = np.ascontiguousarray(value, dtype=np.float64)
@@ -295,13 +401,13 @@ class AuxiliaryPlan:
     def geometry_factors(self, parameters, auxiliary_parameters, *, lindep=1e-12):
         """Whiten with live metric and 3c derivatives through second order.
 
-        Require a full-rank positive metric with squared Cholesky pivots
-        above lindep. Rank failure raises eagerly and produces NaNs under
-        tracing. Use factors() for a fixed-geometry rank-truncated fit.
+        Ordinary Coulomb requires full rank and squared Cholesky pivots
+        above lindep. Positive omega retains eigenmodes above lindep.
+        Derivatives require separation from the spectral cutoff.
         """
         _check_lindep(lindep)
         metric, three = self.evaluate_geometry(parameters, auxiliary_parameters)
-        return self._whiten_geometry(metric, three, lindep)
+        return self._whiten_geometry(metric, three, lindep, omega=self.omega)
 
     def geometry_mo_factors(self, parameters, auxiliary_parameters, left, right, *, lindep=1e-12):
         """Return whitened (Q,i,j) factors with joint MO and center response.
@@ -317,11 +423,14 @@ class AuxiliaryPlan:
             left, right = right, left
         metric, half = self._geometry_integrals(parameters, auxiliary_parameters, left)
         raw = jnp.einsum("Pij,jb->Pib", half, right, precision="highest")
-        result = self._whiten_geometry(metric, raw, lindep)
+        result = self._whiten_geometry(metric, raw, lindep, omega=self.omega)
         return result.swapaxes(1, 2) if swap else result
 
     @staticmethod
-    def _whiten_geometry(metric, three, lindep):
+    def _whiten_geometry(metric, three, lindep, *, omega=0.):
+        if omega:
+            flat = three.reshape(three.shape[0], -1)
+            return (_range_whitener(metric, lindep) @ flat).reshape(three.shape)
         lower = jnp.linalg.cholesky(metric)
         valid = jnp.all(jnp.isfinite(lower)) & jnp.all(jnp.diag(lower)**2 > lindep)
         if not isinstance(valid, jax.core.Tracer) and not bool(valid):
@@ -393,6 +502,8 @@ class AuxiliaryPlan:
         metric = evaluate(*tables, (m, m), layout=2,
                           cart=self.orbital.cart, split=len(self.orbital.angular_momenta),
                           integral_device=self.integral_device)
+        if self.omega:
+            return AuxiliaryMetricFactor(signature, lindep, "eigh", _range_whitener(metric, lindep))
         return self._factor_metric(metric, signature, lindep)
 
     @staticmethod
@@ -441,7 +552,9 @@ class AuxiliaryPlan:
     def factors(self, parameters, auxiliary_parameters, *, lindep=1e-12, metric_factor=None):
         """Whiten packed three-center integrals by the auxiliary Coulomb metric.
 
-        Strict GPU plans require full rank and use the live metric. Other plans
+        Positive omega uses the symmetric truncated inverse square root on
+        every device. Its output retains the original auxiliary dimension.
+        Ordinary strict GPU plans require full rank and use the live metric. Other plans
         factor the small metric on the host. With integral_device="cpu"
         a fixed fit is prepared entirely on CPU and only the packed result
         moves to the orbital centers' device. Under "auto" CUDA three-center
@@ -452,7 +565,8 @@ class AuxiliaryPlan:
         whitening is then performed in JAX. Auxiliary parameters and geometry
         must remain fixed, concrete values for cache signature validation.
         """
-        if metric_factor is None and self.integral_device == "gpu":
+        if metric_factor is None and (self.integral_device == "gpu" or
+                                      (self.omega and self.integral_device == "auto")):
             return self.geometry_factors(parameters, auxiliary_parameters, lindep=lindep)
         if metric_factor is None and self.integral_device == "cpu":
             packed = self.host_factors(parameters, auxiliary_parameters, lindep=lindep)
@@ -470,8 +584,12 @@ class AuxiliaryPlan:
         return metric_factor.whiten_differentiable(three)
 
 
-def make_auxiliary_plan(orbital, auxiliary, *, integral_device="auto"):
-    """Bind 2c/3c generation to automatic, CPU-only or strict GPU execution."""
+def make_auxiliary_plan(orbital, auxiliary, *, omega=0., integral_device="auto"):
+    """Bind the same interaction to the 2c metric and 3c vertices.
+
+    Static positive omega (inverse bohr) selects erf(omega*r12)/r12.
+    Zero selects ordinary Coulomb. Range-parameter AD is unsupported.
+    """
     if orbital.cart != auxiliary.cart:
         raise ValueError("Orbital and auxiliary angular representations must match.")
     top = BasisTopology(
@@ -481,7 +599,7 @@ def make_auxiliary_plan(orbital, auxiliary, *, integral_device="auto"):
         orbital.nuclear_charges,
         orbital.cart,
     )
-    return AuxiliaryPlan(orbital, auxiliary, make_plan(top), integral_device)
+    return AuxiliaryPlan(orbital, auxiliary, make_plan(top), integral_device, omega)
 
 
 @partial(jax.jit, static_argnames=("nao",))

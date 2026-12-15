@@ -31,6 +31,17 @@ class UnrestrictedReference:
     mo_energy: object = None
 
 
+def _check_integral_export(source, *, allow_host_ri=False):
+    """Reject integral layouts that cannot represent the requested post-SCF Hamiltonian."""
+    from ..integrals.molecular.host_ri import HostRIFactors
+
+    if getattr(source, "only_dfj", False):
+        raise NotImplementedError("RI-J/direct-K cannot export a single post-SCF integral representation.")
+    factors = getattr(getattr(source, "_scf_inputs", None), "df_factors", None)
+    if not allow_host_ri and isinstance(factors, HostRIFactors):
+        raise NotImplementedError("Host-resident RI cannot export a full reference. Use packed for response export.")
+
+
 def unrestricted_reference_from_source(source, *, max_memory=None, reserved_bytes=0):
     max_memory = resolve_memory_mb(max_memory, source)
     reserved_bytes = validate_reserved_bytes(reserved_bytes)
@@ -46,6 +57,7 @@ def unrestricted_reference_from_source(source, *, max_memory=None, reserved_byte
         raise RuntimeError("Run and converge the HF SCF before post-HF")
     if source._cached_scf_key != source._scf_signature():
         raise RuntimeError("SCF inputs changed; run SCF again before post-HF")
+    _check_integral_export(source)
     if isinstance(source, ROKS):
         inputs = source._scf_inputs
         if inputs is None or source.scf_result is None:
@@ -109,6 +121,7 @@ def reference_from_source(source, *, max_memory=None, reserved_bytes=0):
     # Detect stale molecular parameters using the facade's existing guard.
     if source._cached_scf_key != source._scf_signature():
         raise RuntimeError("SCF inputs changed; run SCF again before post-HF")
+    _check_integral_export(source)
     inputs = source._scf_inputs
     nocc = inputs.nelectron // 2
     c = source.mo_coeff
