@@ -380,6 +380,13 @@ coefficients and initial densities flow through dynamic inputs.
 | ROHF / ROKS | Same spin contractions as UHF / UKS, common coefficients and separate occupations | One Roothaan effective Fock with closed, open and virtual subspaces |
 | GHF / GKS | Spin trace for J, all four complex spinor blocks for K | A Hermitian spinor problem of dimension twice the spatial AO count |
 
+For RI exchange, GHF and global-hybrid GKS can project occupied spinors
+when twice the electron count fits within the spatial AO dimension.
+The SCF checks that the occupied spinors reproduce the trial density
+before taking this path. Complex off-diagonal spin blocks are retained.
+Damped or independent densities use the density contraction. Both routes
+differentiate the physical density and RI factors.
+
 HF omits grid XC. When the memory plan permits, real open-shell KS methods
 reuse grid AOs within a solve. Restricted open-shell occupations can be
 noncontiguous. The RI exchange contraction uses the density when an occupied
@@ -429,6 +436,19 @@ External periodic `dft.Functional` models may supply `q_energy_fn` to define a
 real per-cell energy for `D + Z_q + Z_q†`. `dfpt.DFPT(mf, q=q)` then derives the
 finite-q kernel by AD and retains model/reference derivatives. A diagonal-k
 energy alone is insufficient. See [the finite-q contract](src/gradscf/dfpt/FINITE_Q.md#external-energy-functionals).
+
+## Molecular Davidson controls
+
+`tdscf.TDA` and `tdscf.TDDFT` pass `davidson_initial_guess_count`
+through to both restricted and unrestricted solvers. For TDA,
+`davidson_max_trial_vectors` additionally controls expansion width.
+The configured memory budget and subspace size bound the working space.
+
+Unrestricted TDA keeps low-gap spin transitions in separate initial
+columns when space permits and uses the remaining columns to sample
+other directions. A small residual verifies an eigenpair. To check
+the ordering of nearby roots, compare wider searches or diagonalize
+the same response operator directly on a tractable system.
 
 ## Local full TDDFT energy derivatives
 

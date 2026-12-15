@@ -152,6 +152,50 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
     return j, _hermitian(exchange)
 
 
+def _spinor_df_jk(factors, density):
+    return generalized_jk(None, density, df_factors=factors)
+
+
+@jax.custom_jvp
+def _spinor_df_jk_with_hint(factors, density, occupied):
+    """Project a consistent spinor determinant in bounded auxiliary tiles."""
+    from ..integrals.molecular.jk import _packed_df_layout, _sum_df_tiles, _sum_packed_df
+
+    n = density.shape[0] // 2
+    orbital_density = occupied @ occupied.conj().T
+    tol = 64 * jnp.finfo(density.real.dtype).eps * jnp.maximum(1., jnp.max(jnp.abs(density)))
+    consistent = jnp.max(jnp.abs(density - orbital_density)) <= tol
+
+    def from_orbitals():
+        j, _ = generalized_jk(None, density, df_factors=factors, with_k=False)
+        c = occupied.reshape(2, n, -1)
+
+        def exchange(block):
+            # Z[s,p,Q,i] = sum_q B[Q,p,q] C[s,q,i]. One Gram matrix
+            # contains the diagonal and both complex spin-mixing blocks.
+            z = jnp.einsum("Qpq,sqi->spQi", block, c, precision=Precision.HIGHEST)
+            z = z.reshape(2*n, -1)
+            return jnp.matmul(z, z.conj().T, precision=Precision.HIGHEST)
+
+        start = jnp.zeros_like(density)
+        if factors.ndim == 2:
+            k = _sum_packed_df(factors, n, start, exchange)
+        else:
+            width, _ = _packed_df_layout(n, factors.shape[0], density.dtype.itemsize, True)
+            k = _sum_df_tiles(factors, width, start, exchange)
+        return j, _hermitian(k)
+
+    return jax.lax.cond(consistent, from_orbitals, lambda: _spinor_df_jk(factors, density))
+
+
+@_spinor_df_jk_with_hint.defjvp
+def _spinor_df_jk_with_hint_jvp(primals, tangents):
+    # A coincident density need not have the tangent of the orbital hint.
+    value = _spinor_df_jk_with_hint(*primals)
+    _, differential = jax.jvp(_spinor_df_jk, primals[:2], tangents[:2])
+    return value, differential
+
+
 def _scf_direct_spinor_jk(provider, density, *, cfg, df_factors=None,
                            coefficients=None, incremental=False):
     """One native batch per spatial operator, local to the SCF consumer.
@@ -376,7 +420,7 @@ def run_gks_from_integrals(
     dm0 = _spinor_density(c0, occ) if init_density is None else jnp.asarray(init_density, dtype=complex_dtype)
     _validate_hermitian(dm0, (2*n, 2*n), "init_density")
     final, converged, cycles, gradient = _run_gks_iterations(
-        h=h, s2=s2, x=x, occ=occ, dm0=dm0, c0=c0, eps0=eps0,
+        h=h, s2=s2, x=x, occ=occ, nocc=int(nelectron), dm0=dm0, c0=c0, eps0=eps0,
         eri=eri, eri_lr=eri_lr, df_factors=df_factors, direct_basis=direct_basis,
         ao=ao, deriv=deriv, weights=weights, grid_ao=grid_ao, cfg=cfg, kind=kind,
         nuclear_repulsion=nuclear_repulsion, dispersion_energy=dispersion_energy,
@@ -408,9 +452,9 @@ def _spinor_density(coeff, occ):
     return _hermitian((coeff * occ) @ coeff.conj().T)
 
 
-@_spin_program("cfg", "kind")
+@_spin_program("cfg", "kind", "nocc")
 def _run_gks_iterations(
-    *, h, s2, x, occ, dm0, c0, eps0, eri, eri_lr, df_factors, direct_basis,
+    *, h, s2, x, occ, nocc, dm0, c0, eps0, eri, eri_lr, df_factors, direct_basis,
     ao, deriv, weights, grid_ao, cfg, kind, nuclear_repulsion, dispersion_energy,
 ):
     from .rsh import rsh_preset
@@ -418,6 +462,9 @@ def _run_gks_iterations(
     coefficients = None if preset is None else preset.to_range_separated_hybrid_coefficients()
     incremental = direct_basis is not None and (cfg.jk_backend == "direct" or cfg.only_dfj)
 
+    # Bound the projected spinor tile by the existing single-spin B @ D size.
+    orbital_ri = (cfg.jk_backend == "df" and not cfg.only_dfj and nocc * 2 <= h.shape[0] // 2
+                  and coefficients is None and hybrid_coeff(cfg.xc_spec) != 0.)
     if incremental:
         from ..integrals.backends.native.jk import _prepare_direct_basis
         direct_basis = _prepare_direct_basis(direct_basis)
@@ -433,6 +480,8 @@ def _run_gks_iterations(
                 df_factors=df_factors, coefficients=coefficients, incremental=previous is not None)
             if previous is not None:
                 matrices = tuple(current+last for current, last in zip(matrices, previous.aux[1]))
+        elif orbital_ri:
+            matrices = _spinor_df_jk_with_hint(df_factors, dm, coeff[:, :nocc])
         energy, exc, fock = generalized_energy_and_fock(
             density=dm, hcore=h, eri=eri, nuclear_repulsion=nuclear_repulsion,
             ao=ao, ao_deriv1=deriv, grid_weights=weights, config=cfg,

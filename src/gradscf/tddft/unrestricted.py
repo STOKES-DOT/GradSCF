@@ -28,7 +28,7 @@ from .defaults import (
     TD_POSITIVE_EIG_THRESHOLD,
 )
 from ..solvers.eigen.davidson import (
-    _davidson_search_nroots, _solver_dtype,
+    _davidson_max_subspace, _davidson_search_nroots, _solver_dtype,
 )
 from ..solvers.eigen.response import (
     EigenGradientMode,
@@ -1011,6 +1011,21 @@ def _finalize_unrestricted_tda_result(
     )
 
 
+def _spin_tda_initial_vectors(gaps, config):
+    """Keep low-gap spin transitions intact and seed other sectors separately."""
+    # The spectral solver requests one additional boundary root for AD.
+    count = min(gaps.size, config.nroots + 1)
+    width = config.initial_guess_count or 2 * count
+    capacity = _davidson_max_subspace(count, gaps.size, config.max_subspace)
+    width = min(capacity, max(count, width))
+    if width == count:
+        return None  # Preserve the generic mixed seed in a minimal subspace.
+    units = jax.nn.one_hot(jnp.argsort(gaps)[:count], gaps.size, dtype=gaps.dtype).T
+    extra = jax.random.normal(jax.random.PRNGKey(config.seed),
+                              (gaps.size, width - count), dtype=gaps.dtype)
+    return jnp.concatenate((units, extra / jnp.sqrt(float(gaps.size))), axis=1)
+
+
 def solve_unrestricted_tda_from_operator(
     de_a: Array,
     de_b: Array,
@@ -1022,6 +1037,8 @@ def solve_unrestricted_tda_from_operator(
     davidson_tol: float = TD_DAVIDSON_TOL,
     davidson_max_iter: int = TD_DAVIDSON_MAX_CYCLE,
     davidson_max_subspace: int | None = None,
+    davidson_initial_guess_count: int | None = None,
+    davidson_max_trial_vectors: int | None = None,
     tda_gradient_mode: EigenGradientMode = "eigenvalue_only",
     eigenvector_adjoint_tol: float = 1e-6,
     eigenvector_adjoint_max_iter: int = 64,
@@ -1042,15 +1059,19 @@ def solve_unrestricted_tda_from_operator(
         diagonal=diag,
         matmat=matrix_action,
     )
+    config = EigenSolverConfig(
+        nroots=nroots,
+        atol=davidson_tol,
+        maxiter=davidson_max_iter,
+        max_subspace=davidson_max_subspace,
+        value_min=excitation_threshold,
+        initial_guess_count=davidson_initial_guess_count,
+        max_trial_vectors=davidson_max_trial_vectors,
+    )
     solved = solve_hermitian(
         operator,
-        config=EigenSolverConfig(
-            nroots=nroots,
-            atol=davidson_tol,
-            maxiter=davidson_max_iter,
-            max_subspace=davidson_max_subspace,
-            value_min=excitation_threshold,
-        ),
+        config=config,
+        initial_vectors=_spin_tda_initial_vectors(diag, config),
         response=EigenResponseConfig(
             target=(
                 "eigenpairs"
@@ -1130,6 +1151,7 @@ def solve_unrestricted_casida_from_tdhf_operator(
     davidson_tol: float = TD_DAVIDSON_TOL,
     davidson_max_iter: int = FULL_TDDFT_DAVIDSON_MAX_CYCLE,
     davidson_max_subspace: int | None = None,
+    davidson_initial_guess_count: int | None = None,
 ) -> UnrestrictedTDDFTResult:
     dim = int(jnp.asarray(de_a).size + jnp.asarray(de_b).size)
     nroots = dim if nstates is None else min(int(nstates), dim)
@@ -1149,6 +1171,7 @@ def solve_unrestricted_casida_from_tdhf_operator(
         tol=davidson_tol,
         max_iter=davidson_max_iter,
         max_subspace=davidson_max_subspace,
+        initial_guess_count=davidson_initial_guess_count,
         matrix_eps=matrix_eps,
     )
     return _finalize_unrestricted_casida_result(
@@ -1193,6 +1216,8 @@ class UnrestrictedTDA:
     eigenvector_adjoint_tol: float = 1e-6
     eigenvector_adjoint_max_iter: int = 64
     response_kernel_options: ResponseKernelOptions | dict[str, Any] | None = None
+    davidson_initial_guess_count: int | None = None
+    davidson_max_trial_vectors: int | None = None
 
     def gen_tda_vind(self):
         vind, _, _, _ = build_unrestricted_tda_operator(
@@ -1276,6 +1301,8 @@ class UnrestrictedTDA:
             davidson_tol=self.davidson_tol,
             davidson_max_iter=self.davidson_max_iter,
             davidson_max_subspace=memory.max_subspace,
+            davidson_initial_guess_count=self.davidson_initial_guess_count,
+            davidson_max_trial_vectors=self.davidson_max_trial_vectors,
             tda_gradient_mode=self.tda_gradient_mode,
             eigenvector_adjoint_tol=self.eigenvector_adjoint_tol,
             eigenvector_adjoint_max_iter=self.eigenvector_adjoint_max_iter,
@@ -1301,6 +1328,8 @@ class UnrestrictedCasidaTDDFT:
     eigenvector_adjoint_tol: float = 1e-6
     eigenvector_adjoint_max_iter: int = 64
     response_kernel_options: ResponseKernelOptions | dict[str, Any] | None = None
+    davidson_initial_guess_count: int | None = None
+    davidson_max_trial_vectors: int | None = None
 
     def tda(self, nstates: int | None = None) -> UnrestrictedTDAResult:
         from .execution import execute_response
@@ -1330,6 +1359,8 @@ class UnrestrictedCasidaTDDFT:
             davidson_tol=self.davidson_tol,
             davidson_max_iter=self.davidson_max_iter,
             davidson_max_subspace=memory.max_subspace,
+            davidson_initial_guess_count=self.davidson_initial_guess_count,
+            davidson_max_trial_vectors=self.davidson_max_trial_vectors,
             tda_gradient_mode=self.tda_gradient_mode,
             eigenvector_adjoint_tol=self.eigenvector_adjoint_tol,
             eigenvector_adjoint_max_iter=self.eigenvector_adjoint_max_iter,
@@ -1436,5 +1467,6 @@ class UnrestrictedCasidaTDDFT:
             davidson_tol=self.davidson_tol,
             davidson_max_iter=self.davidson_max_iter,
             davidson_max_subspace=memory.max_subspace,
+            davidson_initial_guess_count=self.davidson_initial_guess_count,
         )
         return self._apply_posthoc_correction(result, use_tda=False)
