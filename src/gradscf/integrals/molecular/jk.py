@@ -79,7 +79,7 @@ def _sum_packed_df(factors, nao, initial, contract, *, with_k=True):
     return _sum_df_tiles(factors, limit, initial, lambda tile: contract(unpack_factors(tile, nao)))
 
 
-def _sum_df_tiles(factors, limit, initial, contract):
+def _sum_df_tiles(factors, limit, initial, contract, *, companion=None):
     """Reduce contiguous auxiliary tiles, padding only the overlapping tail."""
     q = factors.shape[0]
     # Balance transfers. A nearly empty tail would fetch almost a second
@@ -93,10 +93,13 @@ def _sum_df_tiles(factors, limit, initial, contract):
         start = jnp.minimum(i*width, q-width)
         block = (factors.read(start, width) if isinstance(factors, HostRIFactors)
                  else jax.lax.dynamic_slice_in_dim(factors, start, width))
+        panels = (block,) if companion is None else (
+            block, jax.lax.dynamic_slice_in_dim(companion, start, width))
         if q % width:
             mask = jnp.arange(width)+start >= i*width
-            block = jnp.where(mask.reshape((width,) + (1,)*(block.ndim-1)), block, 0.)
-        return jax.tree.map(jnp.add, total, contract(block))
+            panels = tuple(jnp.where(mask.reshape((width,) + (1,)*(a.ndim-1)), a, 0.)
+                           for a in panels)
+        return jax.tree.map(jnp.add, total, contract(*panels))
 
     return jax.lax.fori_loop(0, blocks, jax.checkpoint(accumulate, prevent_cse=False), initial)
 

@@ -244,6 +244,7 @@ class RestrictedCasidaTDDFT:
                                     direct_basis=(getattr(self.molecule, "direct_basis", None)
                                                   if options.two_electron_mode in {"auto", "direct"} else None),
                                     integral_cache=("none" if getattr(resolved, "range_separated_coefficients", None) is not None
+                                                    and getattr(self.molecule, "direct_basis", None) is not None
                                                     else options.integral_cache),
                                     direct_workers=options.direct_workers,
                                     direct_tol=options.direct_tol,

@@ -805,6 +805,14 @@ def _j_from_full_eri(eri: Array, density: Array) -> Array:
     return jnp.einsum("pqrs,nrs->npq", eri, density, precision=Precision.HIGHEST)
 
 
+def _rsh_df_jk(factors, factors_lr, density, coefficients):
+    """Full J and sr K + (lr - sr) K_lr for ordered transition densities."""
+    from ..scf.rsh import _combine_df_jk
+    return _combine_df_jk(factors, factors_lr, coefficients,
+                          lambda b: _jk_from_df_factors(b, density),
+                          lambda b: _j_from_df_factors(b, density))
+
+
 def _jk_from_df_factors(df_factors: Array, density: Array) -> tuple[Array, Array]:
     if df_factors.ndim == 2:
         from ..integrals.molecular.jk import build_jk_from_df
@@ -847,6 +855,7 @@ def _restricted_df_mo_response_action(
     *,
     include_exchange: bool,
     dtype: Any,
+    cache_half: bool = False,
 ) -> Callable[..., Array]:
     return build_restricted_lowrank_mo_response_action(
         df_factors,
@@ -855,7 +864,7 @@ def _restricted_df_mo_response_action(
         orbv,
         hybrid_fraction,
         include_exchange=include_exchange,
-        dtype=dtype,
+        dtype=dtype, cache_half=cache_half,
     )
 
 
@@ -882,7 +891,7 @@ def _restricted_ao_response_action(
         _validate_restricted_rsh_mode(molecule, two_electron_mode)
         _, long_range, short_range = rsh
         alpha = jnp.asarray(short_range, dtype=dtype)
-        if not use_direct:
+        if not use_direct and getattr(molecule, "df_factors_lr", None) is None:
             eri_lr = jnp.asarray(molecule.eri_lr, dtype=dtype)
         include_exchange = True
     df_factors = getattr(molecule, "df_factors", None)
@@ -912,7 +921,12 @@ def _restricted_ao_response_action(
         j_fn = lambda density: jk_fn(density)[0]
     elif mode in {"auto", "df"} and df_factors is not None and int(jnp.asarray(df_factors).size) > 0:
         source = jnp.asarray(df_factors, dtype=dtype)
-        jk_fn = lambda density: _jk_from_df_factors(source, density)
+        if rsh is None:
+            jk_fn = lambda density: _jk_from_df_factors(source, density)
+        else:
+            lr = jnp.asarray(molecule.df_factors_lr, dtype=dtype)
+            jk_fn = lambda density: _rsh_df_jk(source, lr, density, rsh)
+            alpha = jnp.asarray(1., dtype=dtype)
         j_fn = lambda density: _j_from_df_factors(source, density)
     else:
         eri_pair_matrix = getattr(molecule, "eri_pair_matrix", None)
@@ -954,11 +968,15 @@ def _restricted_rsh_coefficients(molecule):
 
 
 def _validate_restricted_rsh_mode(molecule, two_electron_mode):
-    if str(two_electron_mode).lower() not in {"auto", "direct"}:
-        raise NotImplementedError("Range-separated response requires native direct J/K or full AO ERIs; DF/RIS is unsupported.")
-    factors = getattr(molecule, "df_factors", None)
-    if factors is not None and int(jnp.asarray(factors).size):
-        raise NotImplementedError("Range-separated response does not support DF factors.")
+    mode = str(two_electron_mode).lower()
+    if getattr(molecule, "df_factors_lr", None) is not None:
+        if mode not in {"auto", "df"}:
+            raise NotImplementedError("Paired range-separated RI requires auto or df response.")
+        if any(getattr(molecule, name, None) is not None
+               for name in ("response_df_factors_j", "response_df_factors_k")):
+            raise ValueError("Separate response fits cannot override a paired range-separated RI reference.")
+    elif mode not in {"auto", "direct"}:
+        raise NotImplementedError("Use native direct J/K or full AO ERIs, or provide paired RI factors.")
 
 
 def _unused_ao_response_action(_density: Array) -> Array:
@@ -981,12 +999,19 @@ def _restricted_lowrank_response_action_for_options(
     include_exchange: bool,
     need_b_terms: bool,
     dtype: Any,
+    cache_half: bool = False,
 ) -> Callable[..., Array] | None:
     mode = response_kernel_options.two_electron_mode
     if mode == "direct":
         return None
 
     df_factors = getattr(molecule, "df_factors", None)
+    factors_lr = getattr(molecule, "df_factors_lr", None)
+    if factors_lr is not None:
+        _, lr, sr = molecule.range_separated_coefficients
+        return build_restricted_lowrank_mo_response_action(
+            df_factors, df_factors, orbo, orbv, sr, include_exchange=sr != 0.,
+            dtype=dtype, cache_half=cache_half, lr_factors=factors_lr, lr_correction=lr-sr)
     if mode == "auto":
         if df_factors is None or int(jnp.asarray(df_factors).size) == 0:
             return None
@@ -996,7 +1021,7 @@ def _restricted_lowrank_response_action_for_options(
             orbv,
             hybrid_fraction,
             include_exchange=include_exchange,
-            dtype=dtype,
+            dtype=dtype, cache_half=cache_half,
         )
 
     if mode == "df":
@@ -1017,7 +1042,7 @@ def _restricted_lowrank_response_action_for_options(
             orbv,
             hybrid_fraction,
             include_exchange=include_exchange,
-            dtype=dtype,
+            dtype=dtype, cache_half=cache_half,
         )
 
     if mode == "ris":
@@ -1109,7 +1134,8 @@ def _build_restricted_response_operator_data(
         rpa=need_b_terms,
         direct_basis=(getattr(molecule, "direct_basis", None)
                       if response_options.two_electron_mode in {"auto", "direct"} else None),
-        integral_cache="none" if rsh is not None else response_options.integral_cache,
+        integral_cache="none" if rsh is not None and getattr(molecule, "direct_basis", None) is not None
+                       else response_options.integral_cache,
         direct_workers=response_options.direct_workers, direct_tol=response_options.direct_tol,
         grid_block_size=(response_options.grid_block_size
                          if resolved_xc is not None and not standard_hf else 0),
@@ -1239,7 +1265,8 @@ def _build_restricted_response_operator_data(
                 nonlocal_xc_b_action_fn = pair_nonlocal_b_action
 
     include_exchange = _needs_exchange_terms(hybrid_fraction)
-    ao_mo_response_action_fn = None if rsh is not None or not singlet else _restricted_lowrank_response_action_for_options(
+    use_ri = rsh is None or getattr(molecule, "df_factors_lr", None) is not None
+    ao_mo_response_action_fn = None if not use_ri or not singlet else _restricted_lowrank_response_action_for_options(
         molecule,
         orbo,
         orbv,
@@ -1248,6 +1275,7 @@ def _build_restricted_response_operator_data(
         include_exchange=include_exchange,
         need_b_terms=need_b_terms,
         dtype=response_dtype,
+        cache_half=bool(memory_plan.ri_half_cache_bytes),
     )
     if ao_mo_response_action_fn is None:
         ao_response_action_fn = _restricted_ao_response_action(

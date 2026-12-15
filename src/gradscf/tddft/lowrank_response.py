@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+import jax
 import jax.numpy as jnp
 from jax.lax import Precision
 from jaxtyping import Array
@@ -17,7 +18,7 @@ def packed_response_layout(naux, nao, nocc, nvec, itemsize):
     return min(limit, budget // row), min(limit * row, budget)
 
 
-def _packed_action(factors, co, cv, alpha, coulomb, exchange):
+def _packed_action(factors, co, cv, alpha, coulomb, exchange, cache_half):
     """Apply symmetric RI factors in a mixed occupied/AO representation.
 
     T = X Cv.T, L = B Co and O = Co.T L. The two exchange terms in AO
@@ -30,6 +31,15 @@ def _packed_action(factors, co, cv, alpha, coulomb, exchange):
     nao, no = co.shape
     q = factors.shape[0]
     precision = Precision.HIGHEST
+    cached = None
+    if cache_half and exchange and q:
+        # Local to this response and this metric. The checkpoint keeps
+        # both orbital and factor derivatives without storing dense AO tiles.
+        def project(row):
+            return jnp.matmul(unpack_factors(row[None], nao)[0], co, precision=precision)
+
+        width, _ = packed_response_layout(q, nao, no, 1, factors.dtype.itemsize)
+        cached = jax.lax.map(jax.checkpoint(project), factors, batch_size=width)
 
     def apply(x, bottom_density=False, bottom_projection=False, *, y=None):
         pair = y is not None
@@ -43,9 +53,10 @@ def _packed_action(factors, co, cv, alpha, coulomb, exchange):
         charge = t[:len(x)] + t[len(x):] if pair else t
         same = bottom_density == bottom_projection
 
-        def contract(tile):
+        def contract(tile, left=None):
             b = unpack_factors(tile, nao)
-            left = jnp.einsum("Qpq,qi->Qpi", b, co, precision=precision)
+            if left is None:
+                left = jnp.einsum("Qpq,qi->Qpi", b, co, precision=precision)
             result = jnp.zeros_like(t)
             if coulomb:
                 rho = jnp.einsum("Qpi,nip->nQ", left, charge, precision=precision)
@@ -64,7 +75,7 @@ def _packed_action(factors, co, cv, alpha, coulomb, exchange):
             return result
 
         width, _ = packed_response_layout(q, nao, no, len(t), t.dtype.itemsize)
-        ao = _sum_df_tiles(factors, width, jnp.zeros_like(t), contract)
+        ao = _sum_df_tiles(factors, width, jnp.zeros_like(t), contract, companion=cached)
         out = jnp.matmul(ao, cv, precision=precision)
         return (out[:len(x)], out[len(x):]) if pair else out
 
@@ -80,6 +91,9 @@ def build_restricted_lowrank_mo_response_action(
     *,
     include_exchange: bool,
     dtype: Any,
+    lr_factors: Array | None = None,
+    lr_correction: float = 0.,
+    cache_half: bool = False,
 ) -> Callable[..., Array]:
     """Build a restricted low-rank two-electron response action.
 
@@ -90,17 +104,17 @@ def build_restricted_lowrank_mo_response_action(
 
     if include_exchange and k_factors is None:
         raise ValueError("K low-rank factors are required for hybrid response.")
-    alpha = jnp.asarray(hybrid_fraction, dtype=dtype)
     orbo = jnp.asarray(orbo, dtype=dtype)
     orbv = jnp.asarray(orbv, dtype=dtype)
     nocc, nvir = orbo.shape[1], orbv.shape[1]
 
-    def prepare(factors, coulomb, exchange):
+    def prepare(factors, coulomb, exchange, fraction=hybrid_fraction):
+        alpha = jnp.asarray(fraction, dtype=dtype)
         source = jnp.asarray(factors, dtype=dtype)
         if source.ndim == 2:
             if source.shape[1] != orbo.shape[0] * (orbo.shape[0] + 1) // 2:
                 raise ValueError("Packed DF factors must match the AO dimension")
-            return _packed_action(source, orbo, orbv, alpha, coulomb, exchange)
+            return _packed_action(source, orbo, orbv, alpha, coulomb, exchange, cache_half)
 
         def panel(left, right):
             return jnp.einsum("Qpq,pi,qj->Qij", source, left, right, precision=Precision.HIGHEST)
@@ -129,7 +143,13 @@ def build_restricted_lowrank_mo_response_action(
 
     shared = include_exchange and j_factors is k_factors
     primary = prepare(j_factors, True, shared)
-    secondary = prepare(k_factors, False, True) if include_exchange and not shared else None
+    secondary = None
+    if lr_factors is not None and lr_correction != 0.:
+        if include_exchange and not shared:
+            raise ValueError("Range-separated exchange requires the full-range J/K table.")
+        secondary = prepare(lr_factors, False, True, lr_correction)
+    elif include_exchange and not shared:
+        secondary = prepare(k_factors, False, True)
 
     def action(values: Array, *, bottom_density: bool, bottom_projection: bool) -> Array:
         source = jnp.asarray(values, dtype=dtype)
@@ -139,7 +159,8 @@ def build_restricted_lowrank_mo_response_action(
             out = out + secondary(x, bottom_density, bottom_projection)
         return out.reshape(source.shape)
 
-    if jnp.ndim(j_factors) == 2 and (secondary is None or jnp.ndim(k_factors) == 2):
+    other = lr_factors if lr_factors is not None else k_factors
+    if jnp.ndim(j_factors) == 2 and (secondary is None or jnp.ndim(other) == 2):
         def pair(x, y):
             x, y = jnp.asarray(x, dtype=dtype), jnp.asarray(y, dtype=dtype)
             a, b = primary(x, y=y)

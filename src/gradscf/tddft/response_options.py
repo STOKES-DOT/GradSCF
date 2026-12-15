@@ -108,6 +108,7 @@ class _ResponseMemoryPlan(NamedTuple):
     orbital_grid_cache_bytes: int = 0
     packed_jk_workspace_bytes: int = 0
     native_private_output_bytes: int | None = None
+    ri_half_cache_bytes: int = 0
 
 
 def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=None):
@@ -121,7 +122,7 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=
 
     names = ("ao", "ao_deriv1", "ao_laplacian", "mo_coeff", "mo_occ", "mo_energy",
              "rdm1", "h1e", "overlap_matrix", "fock_matrix", "dipole_integrals",
-             "rep_tensor", "eri_pair_matrix", "eri_lr", "df_factors",
+             "rep_tensor", "eri_pair_matrix", "eri_lr", "df_factors", "df_factors_lr",
              "response_df_factors_j", "response_df_factors_k", "eri_ovov", "eri_ovvo",
              "eri_oovv", "hfx_local", "hfx_fxx", "hfx_nu", "pt2_local",
              "pt2_fock_response", "neural_xc_grid_payload", "direct_basis", "grid_ao")
@@ -165,6 +166,7 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=
     device = getattr(coefficients, "device", None)
     if callable(device):
         device = device()
+    ri_half_bytes = 0
     if ri_batch is not None:
         # Reserve the auxiliary tile independently of the Ritz basis and
         # cached orbital fields. A smaller runtime batch can use wider tiles.
@@ -172,9 +174,17 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=
 
         nocc, vectors = ri_batch
         peak_tile = 0
-        for key in ("df_factors", "response_df_factors_j", "response_df_factors_k"):
+        seen = set()
+        for key in ("df_factors", "df_factors_lr", "response_df_factors_j", "response_df_factors_k"):
             factors = getattr(molecule, key, None)
+            if factors is None or id(factors) in seen:
+                continue
+            seen.add(id(factors))
+            if getattr(factors, "ndim", 0) == 3 and getattr(molecule, "df_factors_lr", None) is not None:
+                # The two ordered dense MO projections can coexist.
+                resident += itemsize * factors.shape[0] * coefficients.shape[-1]**2
             if getattr(factors, "ndim", 0) == 2 and factors.shape[0]:
+                ri_half_bytes += itemsize * factors.shape[0] * coefficients.shape[-2] * nocc
                 # Different J and K sources are traversed sequentially.
                 _, scratch = packed_response_layout(
                     factors.shape[0], coefficients.shape[-2], nocc, vectors, itemsize)
@@ -194,7 +204,7 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=
                  and getattr(molecule, name).size for name in ('eri_pair_matrix', 'rep_tensor'))
     return dict(resident_bytes=resident, grid_vector_bytes=grid_vector,
                 packed_workspace_bytes=64_000_000 if packed else 0,
-                orbital_grid_bytes=orbital_grid_bytes,
+                orbital_grid_bytes=orbital_grid_bytes, ri_half_bytes=ri_half_bytes,
                 ao_point_bytes=ao_workspace, device=device)
 
 
@@ -203,7 +213,8 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
                          integral_cache="auto", direct_workers=8, direct_tol=0.,
                          grid_block_size=0, spin_channels=1, resident_bytes=0,
                          grid_vector_bytes=0, ao_point_bytes=0, device=None,
-                         orbital_grid_bytes=0, packed_workspace_bytes=0, batch_limit=32):
+                         orbital_grid_bytes=0, packed_workspace_bytes=0, batch_limit=32,
+                         ri_half_bytes=0):
     """Bound primary solver/AO work arrays; max_memory is decimal MB.
 
     The estimate reserves common AO state, output vectors, QR/Ritz work and
@@ -214,7 +225,7 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
     for name, value in (("resident_bytes", resident_bytes),
                         ("grid_vector_bytes", grid_vector_bytes), ("ao_point_bytes", ao_point_bytes),
                         ("orbital_grid_bytes", orbital_grid_bytes),
-                        ("packed_workspace_bytes", packed_workspace_bytes)):
+                        ("packed_workspace_bytes", packed_workspace_bytes), ("ri_half_bytes", ri_half_bytes)):
         if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
             raise ValueError(f"{name} must be a nonnegative integer.")
     if (isinstance(direct_tol, bool) or not isinstance(direct_tol, Real)
@@ -335,6 +346,11 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
         raise ValueError("Requested max_subspace exceeds the response memory budget.")
     while basis_bytes(width) > available:
         width -= 1
+    # Do not shrink the requested Ritz space or evict orbital grid fields.
+    # Allow a second copy during tiled construction and concatenation.
+    keep = (integral_cache == "auto" and not native and
+            2*ri_half_bytes <= available - basis_bytes(width))
+    half = ri_half_bytes if keep else 0
     return _ResponseMemoryPlan(
-        width, batch_size, cache_bytes, grid_width, fixed+action_budget, orbital_cache,
-        packed_workspace, native_private)
+        width, batch_size, cache_bytes, grid_width, fixed + action_budget + 2*half, orbital_cache,
+        packed_workspace, native_private, half)
