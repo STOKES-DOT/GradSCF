@@ -11,8 +11,9 @@ from .space import frozen_indices
 from .types import CIConfig, CIResult, CISResult, UCISResult
 from .space import make_uci_space
 from ..fci.cistring import excite
-from .._memory import (array_storage_bytes, tree_storage_bytes, resolve_memory_mb,
-                       validate_reserved_bytes, workspace_bytes)
+from .._cache import static_controls
+from .._memory import (array_device, array_storage_bytes, compiled_memory_mb, resolve_memory_mb,
+                       tree_storage_bytes, validate_reserved_bytes, workspace_bytes)
 from .direct import from_prepared, _action_layout
 from ..solvers.memory import plan_hermitian, apply_columns
 
@@ -118,6 +119,17 @@ def solve_ci_from_integrals(integrals, space, *, config=None, max_memory=None,
                              reserved_bytes=0, reference_index=0):
     """Selected-kernel CI with the same eigensolver and spectral AD owner."""
     config = CIConfig() if config is None else config
+    solve = _solve_prepared
+    device = array_device(integrals.diagonal)
+    if (config.solver == "davidson" and max_memory is not None
+            and not isinstance(integrals.diagonal, jax.core.Tracer) and static_controls(config, space)):
+        max_memory = compiled_memory_mb(max_memory, device)
+        solve = _prepared_davidson
+    with jax.default_device(device):
+        return solve(integrals, space, config, max_memory, reserved_bytes, reference_index)
+
+
+def _solve_prepared(integrals, space, config, max_memory, reserved_bytes, reference_index):
     resident = reserved_bytes+array_storage_bytes(*jax.tree.leaves(integrals))
     solver_config,solver_bytes = None,0
     if max_memory is not None:
@@ -136,6 +148,12 @@ def solve_ci_from_integrals(integrals, space, *, config=None, max_memory=None,
         solver_config=solver_config)
     reference = operator.diagonal[0]
     return CIResult(energies,energies-reference,reference,vectors,residuals,converged)
+
+
+# Share the Davidson loop across geometries. Only the numerical Hamiltonian
+# changes for a fixed determinant space, solver and working-memory plan.
+_prepared_davidson = jax.jit(_solve_prepared,
+    static_argnames=("space", "config", "max_memory", "reserved_bytes", "reference_index"))
 
 
 def restricted_fock(h1, eri, nocc):
@@ -164,9 +182,12 @@ def solve_ucis(h1, eri, *, nocc, frozen=None, config=None, max_determinants=1_00
         return solve_ucis_from_integrals(integrals, full, config=config,
             max_memory=max_memory, reserved_bytes=validate_reserved_bytes(reserved_bytes)+source)
     full_op = build_direct_hamiltonian(h1, eri, full)
-    space = replace(full, determinants=full.determinants[1:], ranks=full.ranks[1:])
-    op = build_direct_hamiltonian(h1, eri, space)
-    energies, vectors, norms, converged = _eigenpairs(op.apply, op.diagonal, config)
+
+    def singles_action(columns):
+        # Apply P_s H P_s using the same operator that supplies the reference.
+        return full_op.apply(jnp.pad(columns, ((1, 0), (0, 0))))[1:]
+
+    energies, vectors, norms, converged = _eigenpairs(singles_action, full_op.diagonal[1:], config)
     return UCISResult(energies-full_op.diagonal[0], _ucis_amplitudes(full, vectors), norms, converged,
                        config.gradient_mode == "implicit_eigenvector")
 

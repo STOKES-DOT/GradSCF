@@ -55,6 +55,7 @@ def test_eager_panels_are_reused_and_released(monkeypatch):
     provider = MOIntegralProvider(dict(o=o, v=v, a=a), df_factors=host)
     calls = []
     transform = df._project_pairs
+    df._transform_df_blocks.clear_cache()
 
     def record(block, cs, pairs):
         calls.append(pairs)
@@ -68,8 +69,11 @@ def test_eager_panels_are_reused_and_released(monkeypatch):
     np.testing.assert_allclose(ov, jnp.einsum("Lij,ip,jq->Lpq", b, o, v), atol=1e-12)
     np.testing.assert_allclose(g, jnp.einsum("Lpq,Lrs->pqrs", ov, oa), atol=1e-12)
     provider.clear()
-    provider.request("Qov")
-    assert len(calls) == 3
+    regenerated = provider.request("Qov")
+    assert regenerated is not ov
+    np.testing.assert_allclose(regenerated, ov, atol=1e-12)
+    # Clearing numerical data does not evict the compiled projection.
+    assert len(calls) == 2
     # A provider captured by a transformation never retains traced outputs.
     provider.clear()
     with jax.checking_leaks():

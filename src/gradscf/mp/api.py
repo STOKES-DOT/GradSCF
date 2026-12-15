@@ -65,8 +65,8 @@ class MP:
         if not explicit and not isinstance(self.mf, (RKS, UKS)):
             raise NotImplementedError("MP requires RHF/UHF or explicit MO references")
         if host is not None:
-            if self._unrestricted or series or cfg.order != 2:
-                raise NotImplementedError("Host RI supports restricted MP2 only")
+            if series or cfg.order != 2:
+                raise NotImplementedError("Host RI supports direct RHF/UHF MP2 only")
             self.mf._check_reference_source(allow_host_ri=True)
         elif not explicit:
             self.mf._check_reference_source()

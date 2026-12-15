@@ -149,3 +149,50 @@ def test_packed_pt2_keeps_precomputed_ovov_and_checks_workspace():
     result = cisd.TDAResult(jnp.ones(1), jnp.ones((1, 2, 2)))
     with pytest.raises(ValueError, match="workspace|budget|memory"):
         cisd.restricted_cisd_second_order_correction(ref, result)
+
+
+@pytest.mark.parametrize("packed,exchange,nbeta", [(True, .25, 1), (True, 0., 0), (False, .25, 1)])
+def test_unrestricted_xy_uses_one_ri_pass_and_matches_four_actions(
+        monkeypatch, packed, exchange, nbeta):
+    from gradscf.integrals.molecular import jk
+
+    p, _, c, _, _ = _case()
+    if not packed:
+        # Keep the two orientations distinct in the dense representation.
+        p = jnp.asarray(np.random.default_rng(55).normal(size=(7, 4, 4)))
+    trials = tuple(jnp.asarray(v) for v in np.random.default_rng(5).normal(
+        size=(2, 3, 4, 4)))
+    visits = []
+    original = jk._sum_packed_df
+
+    def visit(*args, **kwargs):
+        visits.append(None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(jk, "_sum_packed_df", visit)
+
+    def response(factors, x, y, *, joint):
+        action = unrestricted._unrestricted_df_mo_response_action(
+            factors, c[0, :, :2], c[0, :, 2:], c[1, :, :nbeta], c[1, :, nbeta:],
+            exchange, include_exchange=bool(exchange), dtype=p.dtype)
+        xa, xb = x[:, :2, 2:], x[:, :nbeta, nbeta:]
+        ya, yb = y[:, :2, 2:], y[:, :nbeta, nbeta:]
+        if joint:
+            return action(xa, xb, y=(ya, yb))
+        return tuple(jax.tree.map(
+            jnp.add,
+            action(xa, xb, bottom_density=False, bottom_projection=bottom),
+            action(ya, yb, bottom_density=True, bottom_projection=bottom),
+        ) for bottom in (False, True))
+
+    args = (p, *trials)
+    results = []
+    for joint in (False, True):
+        fn = lambda *a: response(*a, joint=joint)
+        visits.clear()
+        primal, tangent = jax.jvp(fn, args, tuple(.1 * v for v in args))
+        assert len(visits) == ((1 if joint else 4) if packed else 0)
+        pullback = jax.vjp(fn, *args)[1](primal)
+        results.append((primal, tangent, pullback))
+    for a, b in zip(*map(jax.tree.leaves, results)):
+        np.testing.assert_allclose(a, b, atol=3e-11, rtol=3e-11)

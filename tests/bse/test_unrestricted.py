@@ -143,3 +143,31 @@ def test_oh_ugw_to_bse_facade_and_stale_source(method):
     qp.eta *= 2
     with pytest.raises(RuntimeError, match='changed'):
         job.oscillator_strength()
+
+
+@pytest.mark.parametrize("tda", [True, False])
+def test_spin_dense_program_reuses_trace_with_fresh_spectra_and_vertices(monkeypatch, tda):
+    from gradscf.bse import api
+
+    traces = []
+
+    def solve(qp, screen, factors, space, **kwargs):
+        traces.append(None)
+        return bse.run_bse(qp, screen, factors, space, **kwargs)
+
+    monkeypatch.setattr(api, "_run_bse_numerics", jax.jit(
+        solve, static_argnames=("space", "screening_space", "config")))
+    e, l, d = model()
+    space = bse.make_bse_space(4, (2, 1))
+    options = dict(nroots=2, solver="dense", singlet=None, tda=tda)
+    values = []
+    for offset in (0., .04):
+        qp = e.at[1, 1].add(offset)
+        factors = l.at[0].multiply(1. + offset)
+        ref = bse.BSEReference(qp, e, factors, (2, 1), d)
+        result = bse.BSE(ref, **options).run()
+        oracle = bse.run_bse(qp, e, factors, space, config=bse.BSEConfig(**options))
+        np.testing.assert_allclose(result.e, oracle.excitation_energies, atol=2e-11, rtol=0.)
+        values.append(result.e)
+    assert not np.allclose(*values)
+    assert len(traces) == 1

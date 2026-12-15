@@ -1,4 +1,6 @@
 """MP2 with canonical streaming or an invariant occupied/virtual resolvent."""
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 
@@ -9,14 +11,15 @@ from .._memory import resolve_memory_mb, tree_storage_bytes, validate_reserved_b
 from ._memory import plan_mp2, preparation_bytes
 
 
+@partial(jax.jit, static_argnames=("no", "nj", "same_spin", "restricted", "with_t2"))
 def _channel(left_energy, right_energy, no, nj, *, block=None, factors=None,
-             same_spin=False, restricted=False, config):
+             same_spin=False, restricted=False, with_t2, denominator_tol):
     nv, nb = left_energy.size - no, right_energy.size - nj
     dtype = jnp.result_type(left_energy, right_energy)
-    amplitudes = jnp.zeros((no, nj, nv, nb), dtype) if config.with_t2 else None
+    amplitudes = jnp.zeros((no, nj, nv, nb), dtype) if with_t2 else None
     initial = (jnp.zeros((), dtype), jnp.zeros((), dtype),
                jnp.asarray(jnp.inf, dtype), amplitudes)
-    if no == 0 or nj == 0 or nv == 0 or nb == 0:
+    if min(no, nj, nv, nb) == 0 or (same_spin and (no < 2 or nv < 2)):
         return initial
     de = right_energy[:nj, None, None] - right_energy[None, None, nj:]
     def step(i, state):
@@ -30,7 +33,7 @@ def _channel(left_energy, right_energy, no, nj, *, block=None, factors=None,
             allowed = ((jnp.arange(nj)[:, None, None] != i)
                        & (jnp.arange(nv)[None, :, None] != jnp.arange(nb)[None, None, :]))
         minimum = jnp.minimum(minimum, jnp.min(jnp.where(allowed, jnp.abs(denominator), jnp.inf)))
-        safe = jnp.where(allowed & (jnp.abs(denominator) > config.denominator_tol), denominator, 1.)
+        safe = jnp.where(allowed & (jnp.abs(denominator) > denominator_tol), denominator, 1.)
         numerator = direct - direct.swapaxes(1, 2) if same_spin else direct
         t = jnp.where(allowed, numerator / safe, 0.)
         if restricted:
@@ -88,14 +91,15 @@ def evaluate_mp2(ints, config, *, max_memory=None, reserved_bytes=0):
     pairs = ((0, 0),) if restricted else ((0, 0), (0, 1), (1, 1))
     channels = []
     noncanonical = config.orbital_basis == "noncanonical"
-    options = dict(max_memory=maximum, reserved_bytes=resident) if noncanonical else {}
+    channel = _noncanonical_channel if noncanonical else _channel
+    data = ints.focks if noncanonical else ints.energies
+    options = (dict(config=config, max_memory=maximum, reserved_bytes=resident) if noncanonical
+               else dict(with_t2=config.with_t2, denominator_tol=config.denominator_tol))
     for k, (a, b) in enumerate(pairs):
-        channel = _noncanonical_channel if noncanonical else _channel
-        data = ints.focks if noncanonical else ints.energies
         channels.append(channel(data[a], data[b], ints.nocc[a], ints.nocc[b],
             block=ints.blocks[k] if ints.blocks is not None else None,
             factors=(ints.factors[a], ints.factors[b]) if ints.factors is not None else None,
-            same_spin=not restricted and a == b, restricted=restricted, config=config, **options))
+            same_spin=not restricted and a == b, restricted=restricted, **options))
     ss = sum(row[0] for row in channels)
     os = sum(row[1] for row in channels)
     minimum = jnp.min(jnp.stack([row[2] for row in channels]))

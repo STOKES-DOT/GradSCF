@@ -137,9 +137,11 @@ In explicit auxiliary RI, `integral_storage` controls the whitened factors.
 - `"packed"` retains triangular AO pairs and expands bounded auxiliary
   tiles during contractions.
 - `"host"` streams fixed packed factors from CPU memory for hybrid RHF/RKS,
-  UHF/UKS and ROHF/ROKS. GHF/GKS require device-resident factors. Restricted RI-MP2 can project occupied–virtual factors in
-  tiles. Its Qov output must fit on the device. General reference export,
-  moving-basis derivatives and unrestricted host-factor MP2 are unsupported.
+  UHF/UKS and ROHF/ROKS. GHF/GKS require device-resident factors. RI-MP2 from
+  RHF or UHF projects occupied–virtual factors in tiles. The complete Qov
+  output (both spin channels for UHF) must fit on the compute device.
+  General reference export, higher-order MP and moving-basis derivatives
+  remain unsupported with host factors.
 - `"auto"` checks the remaining workspace after SCF history, grid and
   direct-exchange reservations. Explicit GPU and hybrid plans prefer
   packed storage for RI-J when it fits and costs no more workspace than
