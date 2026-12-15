@@ -319,7 +319,7 @@ def _unrestricted_ao_response_action(
         _validate_restricted_rsh_mode(molecule, mode)
         _, long_range, short_range = rsh
         alpha = jnp.asarray(short_range, dtype=dtype)
-        if not use_direct:
+        if not use_direct and getattr(molecule, "df_factors_lr", None) is None:
             eri_lr = jnp.asarray(molecule.eri_lr, dtype=dtype)
         include_exchange = True
 
@@ -348,7 +348,13 @@ def _unrestricted_ao_response_action(
         j_fn = lambda density: jk_fn(density)[0]
     elif mode in {"auto", "df"} and has_df:
         source = jnp.asarray(factors, dtype=dtype)
-        jk_fn = lambda density: _jk_from_df_factors(source, density)
+        if rsh is None:
+            jk_fn = lambda density: _jk_from_df_factors(source, density)
+        else:
+            from .response import _rsh_df_jk
+            source_lr = jnp.asarray(molecule.df_factors_lr, dtype=dtype)
+            jk_fn = lambda density: _rsh_df_jk(source, source_lr, density, rsh)
+            alpha = jnp.asarray(1., dtype=dtype)
         j_fn = lambda density: _j_from_df_factors(source, density)
     else:
         source = getattr(molecule, "eri_pair_matrix", None)
@@ -389,6 +395,7 @@ def _unrestricted_df_mo_response_action(
     *,
     include_exchange: bool,
     dtype: Any,
+    include_coulomb: bool = True,
 ) -> Callable[..., tuple[Array, Array]]:
     alpha = jnp.asarray(hybrid_fraction, dtype=dtype)
     factors = jnp.asarray(df_factors, dtype=dtype)
@@ -448,18 +455,19 @@ def _unrestricted_df_mo_response_action(
         sources = ((x, bottom_density),) if y is None else ((x, False), (y, True))
 
         def apply(panels):
-            if factors.ndim == 2 and y is not None:
-                charge_sources = ((tuple(map(jnp.add, x, y)), False),)
-            else:
+            if include_coulomb:
                 charge_sources = sources
-            rho = sum(aux_projection(fac, v, bottom_density=bottom)
-                      for values, bottom in charge_sources
-                      for fac, v in zip(panels, values))
+                if factors.ndim == 2 and y is not None:
+                    charge_sources = ((tuple(map(jnp.add, x, y)), False),)
+                rho = sum(aux_projection(fac, v, bottom_density=bottom)
+                          for values, bottom in charge_sources
+                          for fac, v in zip(panels, values))
 
             def project_spin(spin, bottom):
                 fac = panels[spin]
                 shape = x[spin].shape
-                out = project_j(fac, rho, shape, bottom_projection=bottom)
+                out = (project_j(fac, rho, shape, bottom_projection=bottom)
+                       if include_coulomb else jnp.zeros(shape, dtype=dtype))
                 if include_exchange:
                     exchange = sum(exchange_projection(
                         fac, values[spin], bottom_density=source_bottom,
@@ -525,6 +533,29 @@ def _unrestricted_memory_plan(molecule, resolved_xc, de_a, de_b, options, *,
         resolved_xc = UnrestrictedSemilocalResponseFunctional(resolved_xc)
     standard_hf = (type(resolved_xc) is UnrestrictedSemilocalResponseFunctional
                    and resolved_xc.xc_spec == "hf")
+    memory = _response_memory_inputs(molecule, resolved_xc, spin_channels=2)
+    if getattr(molecule, "df_factors_lr", None) is not None:
+        from ..integrals.molecular.jk import _packed_df_layout
+
+        # The shared ledger already counts both AO tables. Dense MO factors
+        # persist, whereas packed tables only expand one auxiliary panel.
+        nao = molecule.mo_coeff.shape[-2]
+        item = max(8, jnp.result_type(de_a, de_b).itemsize)
+        _, lr, sr = molecule.range_separated_coefficients
+        for table, with_j, weight in ((molecule.df_factors, True, sr),
+                                      (molecule.df_factors_lr, False, lr-sr)):
+            exchange = _needs_exchange_terms(weight)
+            if not with_j and not exchange:
+                continue
+            width = table.shape[0]
+            if table.ndim == 2:
+                width, scratch = _packed_df_layout(nao, width, item, True)
+                memory["resident_bytes"] += scratch
+            fields = sum((o+v)**2 if exchange else 2*o*v for o, v in (de_a.shape, de_b.shape))
+            memory["resident_bytes"] += width * fields * item
+            # Charge the auxiliary-density and OV exchange intermediates per RHS.
+            vectors = (2 if rpa else 1)*(de_a.size + de_b.size) if exchange else 0
+            memory["grid_vector_bytes"] += width * item * (int(with_j) + vectors)
     return plan_response_memory(
         molecule.mo_coeff.shape[-2], de_a.size + de_b.size, nroots,
         jnp.result_type(de_a, de_b), options.max_memory,
@@ -535,7 +566,7 @@ def _unrestricted_memory_plan(molecule, resolved_xc, de_a, de_b, options, *,
                         else options.integral_cache), direct_workers=options.direct_workers,
         direct_tol=options.direct_tol,
         grid_block_size=options.grid_block_size if resolved_xc is not None and not standard_hf else 0,
-        **_response_memory_inputs(molecule, resolved_xc, spin_channels=2),
+        **memory,
     )
 
 
@@ -613,16 +644,23 @@ def _build_unrestricted_response_operator_data(
                   and getattr(molecule, "direct_basis", None) is not None)
     if (not use_direct and response_options.two_electron_mode in {"auto", "df"}
             and df_factors is not None and int(jnp.asarray(df_factors).size) > 0):
-        ao_mo_response_action_fn = _unrestricted_df_mo_response_action(
-            df_factors,
-            orbo_a,
-            orbv_a,
-            orbo_b,
-            orbv_b,
-            hybrid_fraction,
-            include_exchange=_needs_exchange_terms(hybrid_fraction),
-            dtype=jnp.result_type(de_a, de_b),
-        )
+        def projected(factors, weight, *, with_j):
+            return _unrestricted_df_mo_response_action(
+                factors, orbo_a, orbv_a, orbo_b, orbv_b, weight,
+                include_exchange=_needs_exchange_terms(weight), include_coulomb=with_j,
+                dtype=jnp.result_type(de_a, de_b),
+            )
+
+        full = projected(df_factors, hybrid_fraction if rsh is None else rsh[2], with_j=True)
+        if rsh is None or rsh[1] == rsh[2]:
+            ao_mo_response_action_fn = full
+        else:
+            # The LR metric contributes same-spin exchange only. Each table
+            # keeps its own auxiliary rank and its fused alpha/beta X/Y pass.
+            lr = projected(molecule.df_factors_lr, rsh[1] - rsh[2], with_j=False)
+
+            def ao_mo_response_action_fn(*args, **kwargs):
+                return jax.tree.map(jnp.add, full(*args, **kwargs), lr(*args, **kwargs))
     spin_grid_response_hvp = (
         None
         if resolved_xc is None

@@ -97,7 +97,7 @@ post = mp.MP2(mixed, with_t2=False).run()
 | Controls | Molecular integral evaluation | SCF computation |
 |---|---|---|
 | `execution_device="cpu"` | CPU | CPU. Set `JAX_PLATFORMS=cpu` before importing JAX for a CPU-only process. |
-| `execution_device="gpu", strict_gpu=True` | JAX device one-electron moments, native CUDA direct Coulomb or full-rank explicit RI | GPU. Unsupported SCF integral routes raise. |
+| `execution_device="gpu", strict_gpu=True` | JAX device one-electron moments, native CUDA direct Coulomb or explicit RI | GPU. Unsupported SCF integral routes raise. |
 | `execution_device="hybrid"` | CPU libcint including direct shell contraction. Fixed explicit RI is generated and whitened on CPU. | GPU, including the XC grid and matrix contractions. Live RI geometry AD uses CPU integral products and a device-side differentiable metric solve. |
 | Existing `"auto"` or `"gpu"` without strict mode | Preserve automatic routing and permitted CPU bridges | Follow the existing device preference. |
 
@@ -105,8 +105,9 @@ Strict routing covers molecular SCF integral evaluation, including s–g
 Cartesian and real spherical functions. Choose direct J/K or specify an
 auxiliary basis. Fixed positive range-separation parameters are supported
 for direct J/K on a [range-aware CUDA build](src/gradscf/integrals/_native/README.md#cuda-direct-jk).
-This includes the long-range exchange leg of direct RSH methods and explicit
-RI-J/direct-K combinations where the SCF solver supports them. Older builds
+Direct RSH and explicit RI-J/direct-K are available where supported by
+the SCF solver. Paired RI-K requires the separate range-aware two- and
+three-center capability in the rebuilt native library. Older builds
 report a missing capability in strict mode. Full ERI, the atomic UHF guess,
 local HFX features and external functional callbacks are outside this contract.
 The direct GPU path supports density and geometry response through second
@@ -449,6 +450,51 @@ columns when space permits and uses the remaining columns to sample
 other directions. A small residual verifies an eigenpair. To check
 the ordering of nearby roots, compare wider searches or diagonalize
 the same response operator directly on a tractable system.
+
+### Range-separated RI exchange
+
+Use `dft.RKS(mol, xc="cam-b3lyp", integral_storage="packed").density_fit("weigend")`
+and run the SCF calculation before calling `tdscf.TDA` or `tdscf.TDDFT`.
+The same interface supports UKS. The full Coulomb and long-range
+exchange fits have separate auxiliary metrics. The range is static.
+The [RSH guide](src/gradscf/scf/RSH.md) covers execution modes, coefficient
+conventions, derivative support and the GKS ground-state interface.
+
+### Restricted molecular RI response
+
+A real, closed-shell singlet with packed RI factors uses the following
+path automatically. For example, with a converged density-fitted `mf`,
+
+```python
+from gradscf import tdscf
+
+td = tdscf.TDDFT(
+    mf,
+    nstates=3,
+    davidson_tol=1e-7,
+    davidson_max_subspace=80,
+    response_kernel_options={"two_electron_mode": "df", "grid_block_size": 4096},
+)
+result = td.kernel()
+```
+
+The two TDHF rows share one traversal of each triangular RI table.
+With `integral_cache="auto"`, the restricted planner retains occupied
+half-transforms when both their construction and the requested Ritz
+space fit. Use `integral_cache="none"` to recompute them per action.
+The action projects onto occupied orbitals, contracts the trial
+vectors in AO columns and transforms the outputs back to virtual
+orbitals. The largest auxiliary intermediates are tiled. Separate
+Coulomb and exchange tables remain independent. Ordered dense factors
+retain both orientations.
+
+The default eigenvalue path can reuse basis actions for a fixed
+linear RI operator with a standard local functional. It verifies
+candidate roots against the actual operator and retains the final
+differentiable metric evaluation. Custom response callbacks use fresh
+actions. At tight tolerances the default independence threshold for
+preconditioned corrections accounts for the orbital-gap scale. The
+requested physical residual tolerance still determines convergence.
 
 ## Local full TDDFT energy derivatives
 

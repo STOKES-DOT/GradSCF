@@ -198,7 +198,16 @@ def energy_function(molecule, functional, *, layout='uks', nuclear_repulsion=Non
         return xc
     if component == 'xc' and getattr(molecule, 'dispersion_energy', None) is not None:
         raise NotImplementedError('Separate non-XC dispersion energy before constructing an XC teacher')
-    cfg = UKSConfig(xc_spec=functional.spec) if named else None
+    cfg = df_lr = None
+    if named:
+        from gradscf.scf.rsh import rsh_preset
+
+        preset = rsh_preset(functional.spec)
+        if preset is not None:
+            df_lr = getattr(molecule, 'df_factors_lr', None)
+            if df_lr is not None and getattr(molecule, 'df_omega', None) != preset.default_omega:
+                raise ValueError("The RI range must match the requested assessment functional.")
+        cfg = UKSConfig(xc_spec=functional.spec, jk_backend='df' if df_lr is not None else 'full')
     rep = getattr(molecule, 'eri_pair_matrix', None)
     if rep is None: rep = molecule.rep_tensor
     df = getattr(molecule, 'df_factors', None)
@@ -210,6 +219,7 @@ def energy_function(molecule, functional, *, layout='uks', nuclear_repulsion=Non
             value = _raw_fock_and_energy_for_state(density_a=spin[0], density_b=spin[1],
                 ao=state.ao, ao_deriv1=state.ao_deriv1, weights=state.grid.weights,
                 h=state.h1e, eri=rep, df_factors=df, enuc=enuc,
+                df_factors_lr=df_lr,
                 alpha=hybrid_coeff(functional.spec), cfg=cfg, xc_kind=xc_type(functional.spec),
                 direct_basis=direct, grid_ao=getattr(state, 'grid_ao', None),
                 eri_lr=getattr(state, 'eri_lr', None), dispersion_energy=getattr(state, 'dispersion_energy', None),

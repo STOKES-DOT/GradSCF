@@ -122,7 +122,8 @@ class _BaseTD:
 
         rsh_source = (rsh_preset(getattr(self.mf, "xc", None) or getattr(self.mf, "xc_spec", "")) is not None
                       or getattr(self.mf, "range_separated_coefficients", None) is not None
-                      or getattr(self.mf, "eri_lr", None) is not None)
+                      or getattr(self.mf, "eri_lr", None) is not None
+                      or getattr(self.mf, "df_factors_lr", None) is not None)
         if rsh_source:
             from ..scf.facade import RKS, UKS
             from ..scf.molecules import RestrictedMolecule, UnrestrictedMolecule

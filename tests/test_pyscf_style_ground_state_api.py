@@ -48,7 +48,7 @@ def test_rks_kernel_runs_ground_state_without_building_reference(monkeypatch):
             integral_backend="libcint",
             grid_ao_backend=kwargs["grid_ao_backend"],
             direct_basis=None,
-            as_rks_kwargs=lambda: {
+            as_rks_kwargs=lambda *, config: {
                 "overlap": "s",
                 "hcore": "h",
                 "eri": "eri",
@@ -184,7 +184,7 @@ def test_uks_kernel_forwards_spherical_default_without_building_reference(monkey
 
     def fake_inputs(**kwargs):
         captured.update(kwargs)
-        return types.SimpleNamespace(as_uks_kwargs=lambda: {})
+        return types.SimpleNamespace(as_uks_kwargs=lambda *, config: {})
 
     def fake_runner(**kwargs):
         assert kwargs["config"].xc_spec == "pbe"
@@ -237,7 +237,7 @@ def test_rks_run_and_backend_helpers(monkeypatch):
             geometry_is_traced=False,
             integral_backend="libcint",
             grid_ao_backend=kwargs["grid_ao_backend"],
-            as_rks_kwargs=lambda: {},
+            as_rks_kwargs=lambda *, config: {},
         ),
     )
     monkeypatch.setattr(

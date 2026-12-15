@@ -3,6 +3,10 @@
 #include "libintx_jk.h"
 #include "libintx_eri.cuh"
 
+// Older RI extensions ignore PTR_RANGE_OMEGA. Identify this implementation
+// separately from direct J/K, which acquired range support earlier.
+extern "C" __attribute__((visibility("default"))) int GradSCFLibintXRIRangeCUDA() { return 1; }
+
 namespace gradscf::libintx_ffi {
 namespace {
 
@@ -86,7 +90,7 @@ __device__ double metric(const BoysSeed& boys, const RI& w,
     single(left,a,i,w.env);
     for (int j=0;j<b.count;++j) {
       single(right,b,j,w.env);
-      add_primitive(boys,a,AO{},b,AO{},left,right,norm,value);
+      add_primitive(boys,a,AO{},b,AO{},left,right,norm,value,w.env[8]);
     }
   }
   return value;
@@ -112,15 +116,15 @@ __device__ double vertex(const BoysSeed& boys, const RI& w, size_t slot,
           u.power[x]+=2;
           v.power[x]+=2;
           left.expand(u,b);
-          add_primitive(boys,u,b,c,AO{},left,right,-norm,da);
+          add_primitive(boys,u,b,c,AO{},left,right,-norm,da,w.env[8]);
           left.expand(a,v);
-          add_primitive(boys,a,v,c,AO{},left,right,-norm,db);
+          add_primitive(boys,a,v,c,AO{},left,right,-norm,db,w.env[8]);
         }
         value+=w.product(slot,a.exponent+i,b.exponent+j,da,db);
       } else {
         double integral=0.;
         left.expand(a,b);
-        add_primitive(boys,a,b,c,AO{},left,right,norm,integral);
+        add_primitive(boys,a,b,c,AO{},left,right,norm,integral,w.env[8]);
         if constexpr (Derivative==1) {
           const int u=a.coefficient+i,v=b.coefficient+j;
           value+=w.product(slot,u,v,w.env[v]*integral,w.env[u]*integral);
@@ -145,10 +149,10 @@ __device__ void geometry(const BoysSeed& boys, const RI& w, Result& grad,
     for (int i=0;i<a.count;++i) {
       if constexpr (Metric) {
         single(left,a,i,w.env,w.tangent);
-        add_primitive(boys,a,AO{},b,AO{},left,right,norm,grad);
+        add_primitive(boys,a,AO{},b,AO{},left,right,norm,grad,w.env[8]);
       } else for (int j=0;j<b.count;++j) {
         left.build(a,b,i,j,w.env,w.tangent);
-        add_primitive(boys,a,b,c,AO{},left,right,norm,grad);
+        add_primitive(boys,a,b,c,AO{},left,right,norm,grad,w.env[8]);
       }
     }
   }

@@ -85,7 +85,38 @@ def _direct_rsh_jk(provider, density, coefficients, *, with_j=True, with_k=True,
     return coulomb, exchange
 
 
-def validate_rsh_inputs(xc_spec, eri, eri_lr, dispersion_energy, *, jk_backend="full", direct_basis=None):
+def _combine_df_jk(factors, factors_lr, coefficients, contract, coulomb):
+    """Use the ordinary full-range J/K path, plus LR exchange when needed."""
+    if coefficients is None:
+        return contract(factors)
+    _, lr, sr = coefficients
+    if sr:
+        j, k = contract(factors)
+        k = sr*k
+    else:
+        j = coulomb(factors)
+        k = jnp.zeros_like(j)
+    if lr != sr:
+        k = k + (lr-sr)*contract(factors_lr)[1]
+    return j, k
+
+
+def _validate_rsh_ri(df_factors, df_factors_lr, nao=None):
+    """The full and LR Coulomb metrics can retain different auxiliary ranks."""
+    for name, factors in (("df_factors", df_factors), ("df_factors_lr", df_factors_lr)):
+        if factors is None:
+            raise ValueError(f"Range-separated RI requires explicit {name}.")
+        shape = getattr(factors, "shape", ())
+        if nao is None and len(shape) in (2, 3):
+            nao = shape[1] if len(shape) == 3 else (math.isqrt(8*shape[1]+1)-1)//2
+        if (not nao or not shape or not shape[0]
+                or shape[1:] not in ((nao, nao), (nao*(nao+1)//2,))
+                or not jnp.issubdtype(factors.dtype, jnp.floating)):
+            raise ValueError(f"{name} must contain nonempty real dense or packed RI factors matching nao.")
+
+
+def validate_rsh_inputs(xc_spec, eri, eri_lr, dispersion_energy, *, jk_backend="full", direct_basis=None,
+                        df_factors=None, df_factors_lr=None, nao=None):
     """Reject missing physical contributions before exposing a complete name."""
     recipe = parse_recipe(xc_spec)
     if recipe.needs_laplacian:
@@ -98,6 +129,8 @@ def validate_rsh_inputs(xc_spec, eri, eri_lr, dispersion_energy, *, jk_backend="
     if dispersion_energy is not None and jnp.ndim(dispersion_energy) != 0:
         raise ValueError("dispersion_energy must be a scalar in Hartree.")
     preset = rsh_preset(xc_spec)
+    if df_factors_lr is not None and (preset is None or jk_backend != "df"):
+        raise ValueError("df_factors_lr requires range-separated RI exchange.")
     if preset is None:
         if recipe.exact_exchange.omega is not None:
             raise NotImplementedError("Molecular range-separated assembly requires a complete named XC recipe.")
@@ -108,6 +141,13 @@ def validate_rsh_inputs(xc_spec, eri, eri_lr, dispersion_energy, *, jk_backend="
         _require_direct_rsh_provider(direct_basis)
         if not _empty_eri(eri) or not _empty_eri(eri_lr):
             raise ValueError("Direct range-separated XC requires empty eri and eri_lr leaves.")
+        return preset
+    if jk_backend == "df":
+        if df_factors is None and df_factors_lr is None:
+            raise NotImplementedError("Range-separated RI requires explicit full and LR factors.")
+        _validate_rsh_ri(df_factors, df_factors_lr, nao)
+        if not _empty_eri(eri) or eri_lr is not None or direct_basis is not None:
+            raise ValueError("Range-separated RI cannot mix df_factors with eri, eri_lr or direct_basis.")
         return preset
     if jk_backend != "full":
         raise NotImplementedError("Range-separated XC requires full ERIs or canonical native direct J/K.")
@@ -128,7 +168,9 @@ def response_rsh_coefficients(source, *, xc_spec=None):
     """
     coefficients = getattr(source, "range_separated_coefficients", None)
     eri_lr = getattr(source, "eri_lr", None)
-    if coefficients is None and eri_lr is None:
+    df_factors = getattr(source, "df_factors", None)
+    df_factors_lr = getattr(source, "df_factors_lr", None)
+    if coefficients is None and eri_lr is None and df_factors_lr is None:
         return None
     if coefficients is None or len(coefficients) != 3:
         raise ValueError("Range-separated response requires (omega, long_range, short_range) coefficients.")
@@ -137,11 +179,23 @@ def response_rsh_coefficients(source, *, xc_spec=None):
         raise ValueError("Range-separated response requires finite coefficients and positive omega.")
     eri = getattr(source, "rep_tensor", None)
     direct_basis = getattr(source, "direct_basis", None)
-    if direct_basis is not None:
+    if df_factors is not None or df_factors_lr is not None:
+        backend = "df"
+        coeff = getattr(source, "mo_coeff", None)
+        _validate_rsh_ri(df_factors, df_factors_lr, None if coeff is None else coeff.shape[-2])
+        if (not _empty_eri(eri) or not _empty_eri(getattr(source, "eri_pair_matrix", None))
+                or eri_lr is not None or direct_basis is not None):
+            raise ValueError("Range-separated response cannot mix RI factors with eri, eri_lr or direct_basis.")
+        df_omega = getattr(source, "df_omega", None)
+        if df_omega is not None and df_omega != coefficients[0]:
+            raise ValueError("RI df_omega differs from the response range-separation coefficient.")
+    elif direct_basis is not None:
+        backend = "direct"
         _require_direct_rsh_provider(direct_basis)
         if not _empty_eri(eri) or not _empty_eri(eri_lr):
             raise ValueError("Direct range-separated response requires empty eri and eri_lr leaves.")
     else:
+        backend = "full"
         if _empty_eri(eri) or jnp.ndim(eri) != 4 or len(set(jnp.shape(eri))) != 1:
             raise ValueError("Range-separated response requires full AO ERIs or a canonical native provider.")
         if eri_lr is None or jnp.shape(eri_lr) != jnp.shape(eri):
@@ -153,7 +207,8 @@ def response_rsh_coefficients(source, *, xc_spec=None):
         xc_spec = "wb97xd"
     if xc_spec is not None:
         preset = validate_rsh_inputs(xc_spec, eri, eri_lr, dispersion,
-            jk_backend="direct" if direct_basis is not None else "full", direct_basis=direct_basis)
+            jk_backend=backend, direct_basis=direct_basis,
+            df_factors=df_factors, df_factors_lr=df_factors_lr)
         if preset is None or preset.to_range_separated_hybrid_coefficients() != coefficients:
             raise ValueError("RSH reference and complete response functional must have matching coefficients.")
     elif dispersion is not None and jnp.ndim(dispersion) != 0:
@@ -165,7 +220,8 @@ def reject_rsh_response(source):
     """Keep single-exchange response consumers outside the new SCF boundary."""
     if (rsh_preset(getattr(source, "xc", "")) is not None
             or getattr(source, "range_separated_coefficients", None) is not None
-            or getattr(source, "eri_lr", None) is not None):
+            or getattr(source, "eri_lr", None) is not None
+            or getattr(source, "df_factors_lr", None) is not None):
         raise NotImplementedError(
             "General range-separated reference response is not supported by this consumer; "
             "use a dedicated molecular TD/GW adapter or explicit integral inputs "

@@ -31,7 +31,7 @@ struct ExponentTables {
 
   ExponentTables(ffi::BufferR2<ffi::S32> atoms,ffi::BufferR2<ffi::S32> basis,
                  ffi::BufferR1<ffi::F64> env,int operation,int representation,int split)
-      :t(atoms,basis,env,operation==6 ? 4:operation,representation),op(operation),cart(representation) {
+      :t(atoms,basis,env,operation==6 ? 4:operation,representation,operation==6),op(operation),cart(representation) {
     if (op!=5 && op!=6 && (op<0 || op>3)) throw std::invalid_argument("Unsupported exponent integral operator");
     if (op==6 ? split<1 || split>=t.nbas : split!=0)
       throw std::invalid_argument("Invalid exponent orbital/auxiliary split");

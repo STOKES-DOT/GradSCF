@@ -259,7 +259,10 @@ def _spin_jk_matrices(
     only_dfj: bool = False,
     rsh_coefficients: tuple[float, float, float] | None = None,
     screen_density: Array | None = None,
+    df_factors_lr: Array | None = None,
 ) -> tuple[Array, Array, Array, Array]:
+    if df_factors_lr is not None and (only_dfj or rsh_coefficients is None or df_factors is None):
+        raise ValueError("df_factors_lr requires range-separated RI exchange.")
     density_tot = density_a + density_b
     if only_dfj and df_factors is None:
         raise ValueError("RI-J/direct-K requires explicit df_factors.")
@@ -288,17 +291,37 @@ def _spin_jk_matrices(
             return .5 * (k_mat + k_mat.T)
 
         if not only_dfj:
-            def contract(block):
-                j = build_j_from_df(block, density_tot)
+            def exchange(block):
                 ka = _k_from_density_or_orbitals(block, density_a, mo_coeff_a, mo_occ_a, nocc_a)
                 kb = _k_from_density_or_orbitals(block, density_b, mo_coeff_b, mo_occ_b, nocc_b)
-                return j, ka, kb
+                return ka, kb
 
-            if factors.ndim == 2:
-                # Unpack once per tile for both independent spin contractions.
-                zero = jnp.zeros_like(density_tot, dtype=jnp.result_type(factors.dtype, density_tot))
-                return density_tot, *_sum_packed_df(factors, len(density_tot), (zero,)*3, contract)
-            return density_tot, *contract(factors)
+            def contract(table, with_j):
+                def panel(block):
+                    k = exchange(block)
+                    return (build_j_from_df(block, density_tot), *k) if with_j else k
+
+                if table.ndim == 3:
+                    return panel(table)
+                # Unpack each auxiliary panel once for both spin contractions.
+                zero = jnp.zeros_like(density_tot, dtype=jnp.result_type(table.dtype, density_tot))
+                return _sum_packed_df(table, len(density_tot), (zero,)*(3 if with_j else 2), panel)
+
+            if rsh_coefficients is None:
+                return density_tot, *contract(factors, True)
+            from .rsh import _validate_rsh_ri
+            _validate_rsh_ri(factors, df_factors_lr, len(density_tot))
+            _, lr, sr = rsh_coefficients
+            if sr:
+                j, ka, kb = contract(factors, True)
+                ka, kb = sr*ka, sr*kb
+            else:
+                j = build_j_from_df(factors, density_tot)
+                ka = kb = jnp.zeros_like(j)
+            if lr != sr:
+                la, lb = contract(as_df_factors(df_factors_lr), False)
+                ka, kb = ka + (lr-sr)*la, kb + (lr-sr)*lb
+            return density_tot, j, ka, kb
     if only_dfj and direct_basis is None:
         raise ValueError("RI-J/direct-K requires a direct exchange provider.")
     if direct_basis is not None:
@@ -446,6 +469,7 @@ def _raw_fock_and_energy_for_state(
     bound_xc: Any | None = None,
     molecule_template: Any | None = None,
     eri_lr: Array | None = None,
+    df_factors_lr: Array | None = None,
     dispersion_energy: Array | None = None,
     compute_potential: bool = True,
     direct_basis: Any | None = None,
@@ -459,21 +483,22 @@ def _raw_fock_and_energy_for_state(
         raise NotImplementedError("Energy-only evaluation is limited to the classic orbital objective.")
     rsh = validate_rsh_inputs(cfg.xc_spec, eri, eri_lr, dispersion_energy,
                               jk_backend="direct" if cfg.only_dfj else cfg.jk_backend,
-                              direct_basis=direct_basis)
+                              direct_basis=direct_basis, df_factors=df_factors,
+                              df_factors_lr=df_factors_lr, nao=jnp.shape(h)[0])
     if rsh is not None and bound_xc is not None:
         raise NotImplementedError("Range-separated XC does not support bound_xc overrides.")
     if jk_matrices is None:
         direct = direct_basis is not None and (cfg.jk_backend == "direct" or cfg.only_dfj)
         _, j_tot, k_a, k_b = _spin_jk_matrices(
-            eri, density_a, density_b, df_factors=df_factors,
+            eri, density_a, density_b, df_factors=df_factors, df_factors_lr=df_factors_lr,
             mo_coeff_a=mo_coeff_a, mo_coeff_b=mo_coeff_b,
             mo_occ_a=mo_occ_a, mo_occ_b=mo_occ_b, nocc_a=nocc_a, nocc_b=nocc_b,
             with_k=(bound_xc is not None or rsh is not None
                     or abs(float(hybrid_coeff(cfg.xc_spec))) > 1e-14),
             direct_basis=direct_basis, direct_scf_tol=cfg.direct_scf_tol,
             direct_scf_workers=cfg.direct_scf_workers, only_dfj=cfg.only_dfj,
-            rsh_coefficients=rsh.to_range_separated_hybrid_coefficients() if direct and rsh is not None else None)
-        if rsh is not None and not direct:
+            rsh_coefficients=rsh.to_range_separated_hybrid_coefficients() if rsh is not None else None)
+        if rsh is not None and not direct and df_factors_lr is None:
             sr, delta = rsh.default_sr_hf_fraction, rsh.default_lr_hf_fraction-rsh.default_sr_hf_fraction
             _, long_range = _build_jk(eri_lr, jnp.stack([density_a, density_b]), with_j=False)
             k_a = sr*k_a + delta*long_range[0]
@@ -596,7 +621,7 @@ def _spin_diis_error(fock_spin: Array, density_spin: Array, overlap: Array, cort
 
 
 def _prepare_spin_grid(grid, cfg, kind, h, direct_basis, arrays, *,
-                       with_k, density_dtype, df_factors=None):
+                       with_k, density_dtype, df_factors=None, df_factors_lr=None):
     """Share a solve-local AO cache across real spin channels when it fits."""
     if grid is None or kind not in {"LDA", "GGA", "MGGA"}:
         return grid
@@ -604,19 +629,19 @@ def _prepare_spin_grid(grid, cfg, kind, h, direct_basis, arrays, *,
     from .inputs.grid import _scf_operator_reservation, prepare_scf_grid
 
     reservation = _scf_operator_reservation(
-        df_factors, direct_basis, with_k=with_k, only_dfj=cfg.only_dfj,
+        df_factors, direct_basis, with_k=with_k, only_dfj=cfg.only_dfj, df_factors_lr=df_factors_lr,
         density_dtype=density_dtype, workers=cfg.direct_scf_workers, cutoff=cfg.direct_scf_tol)
     if reservation is None:
         return grid
     device_work, host_work = reservation
     if df_factors is not None and with_k and not cfg.only_dfj:
         # Both spin channels can have a live exchange product.
-        if df_factors.ndim == 2:
+        if df_factors_lr is not None or df_factors.ndim == 2:
             device_work *= 2
         else:
             device_work += df_factors.size * jnp.result_type(df_factors, density_dtype).itemsize
-    resident = tree_storage_bytes(h, *arrays, df_factors,
-        exclude=(df_factors,) if isinstance(df_factors, HostRIFactors) else ())
+    resident = tree_storage_bytes(h, *arrays, df_factors, df_factors_lr,
+        exclude=tuple(f for f in (df_factors, df_factors_lr) if isinstance(f, HostRIFactors)))
     resident += 64 * h.size * max(8, h.dtype.itemsize)
     return prepare_scf_grid(grid, max_memory=cfg.max_memory,
         resident_bytes=resident + device_work, host_workspace_bytes=host_work,
@@ -648,6 +673,7 @@ def run_uks_from_integrals(
     bound_xc: Any | None = None,
     molecule_template: Any | None = None,
     eri_lr: Array | None = None,
+    df_factors_lr: Array | None = None,
     dispersion_energy: Array | None = None,
     direct_basis: Any | None = None,
 ) -> UKSResult:
@@ -656,7 +682,8 @@ def run_uks_from_integrals(
     cfg = UKSConfig() if config is None else config
     rsh = validate_rsh_inputs(cfg.xc_spec, eri, eri_lr, dispersion_energy,
                               jk_backend="direct" if cfg.only_dfj else cfg.jk_backend,
-                              direct_basis=direct_basis)
+                              direct_basis=direct_basis, df_factors=df_factors,
+                              df_factors_lr=df_factors_lr, nao=jnp.shape(overlap)[0])
     xc_kind = None
     if bound_xc is None:
         parse_xc(local_xc_spec(cfg.xc_spec))
@@ -733,13 +760,14 @@ def run_uks_from_integrals(
         grid_ao = _prepare_spin_grid(
             grid_ao, cfg, xc_kind, h, direct_basis,
             (s, eri, eri_lr, ao, ao_deriv1, density_a, density_b, mo_coeff_a, mo_coeff_b),
-            df_factors=df_factors_arr, density_dtype=density_a.dtype,
+            df_factors=df_factors_arr, df_factors_lr=df_factors_lr, density_dtype=density_a.dtype,
             with_k=rsh is not None or abs(alpha_scalar) > 1e-14,
         )
 
     (density_spin, coeff_spin, energy_spin, fock_a, fock_b, energy, xc_energy,
      converged_arr, cycles_arr) = _run_uks_iterations(
         s=s, h=h, x=x, eri=eri, eri_lr=eri_lr, df_factors_arr=df_factors_arr,
+        df_factors_lr=df_factors_lr,
         direct_basis=direct_basis, enuc=enuc, alpha=alpha, cfg=cfg, xc_kind=xc_kind,
         ao=ao, ao_deriv1=ao_deriv1, weights=weights, grid_ao=grid_ao, rsh=rsh,
         nalpha=nalpha, nbeta=nbeta, dispersion_energy=dispersion_energy,
@@ -783,7 +811,7 @@ def run_uks_from_integrals(
 
 @_spin_program("cfg", "xc_kind", "rsh", "nalpha", "nbeta")
 def _run_uks_iterations(
-    *, s, h, x, eri, eri_lr, df_factors_arr, direct_basis, enuc, alpha, cfg,
+    *, s, h, x, eri, eri_lr, df_factors_arr, df_factors_lr, direct_basis, enuc, alpha, cfg,
     xc_kind, ao, ao_deriv1, weights, grid_ao, rsh, nalpha, nbeta, dispersion_energy,
     density_spin, mo_coeff_spin, mo_energy_spin, mo_occ_spin, bound_xc, molecule_template,
 ):
@@ -815,7 +843,7 @@ def _run_uks_iterations(
             weights=weights,
             h=h,
             eri=eri,
-            df_factors=df_factors_arr if cfg.jk_backend == "df" else None,
+            df_factors=df_factors_arr if cfg.jk_backend == "df" else None, df_factors_lr=df_factors_lr,
             enuc=enuc,
             alpha=alpha,
             cfg=cfg,

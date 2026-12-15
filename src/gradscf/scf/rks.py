@@ -40,7 +40,7 @@ from .core import (
     _validate_density_matrix,
 )
 from ._pytree import pytree_dataclass
-from .rsh import local_xc_spec, validate_rsh_inputs
+from .rsh import _combine_df_jk, local_xc_spec, validate_rsh_inputs
 from .execution import ExecutionPlan
 from .energy import XCContribution, restricted_energy, restricted_fock
 from .iteration import run_restricted_scf
@@ -169,6 +169,7 @@ def _make_jk_builder(
     *,
     eri_pair_matrix: Array | None = None,
     df_factors: Array | None = None,
+    df_factors_lr: Array | None = None,
     direct_basis: CartesianBasis | None = None,
     with_k: bool = True,
     nocc: int | None = None,
@@ -185,8 +186,16 @@ def _make_jk_builder(
                 raise ValueError("Range-separated XC requires full eri and eri_lr.")
             exchange_eri = (rsh.default_sr_hf_fraction * jnp.asarray(eri)
                             + (rsh.default_lr_hf_fraction-rsh.default_sr_hf_fraction) * jnp.asarray(eri_lr))
+        elif cfg.jk_backend == "df":
+            if eri_pair_matrix is not None or eri_lr is not None or (eri is not None and jnp.size(eri)):
+                raise ValueError("Range-separated RI cannot mix RI factors with eri, eri_lr or packed ERIs.")
+            from .rsh import _validate_rsh_ri
+            _validate_rsh_ri(df_factors, df_factors_lr)
         else:
-            raise NotImplementedError("Range-separated XC requires full ERIs or canonical native direct J/K.")
+            raise NotImplementedError("Range-separated XC requires full ERIs, RI or canonical native direct J/K.")
+    if df_factors_lr is not None and (rsh is None or cfg.only_dfj or cfg.jk_backend != "df"):
+        raise ValueError("df_factors_lr requires range-separated RI exchange.")
+
     def _direct_builder(*, with_j=True) -> JKBuilder:
         if direct_basis is None:
             raise ValueError("jk_backend='direct' requires direct_basis.")
@@ -302,7 +311,7 @@ def _make_jk_builder(
 
             return _df_j
 
-        use_orbital_k = nocc is not None and jnp.finfo(factors.dtype).bits >= 64
+        factors_lr = None if df_factors_lr is None else as_df_factors(df_factors_lr)
 
         def _df_jk(
             density: Array,
@@ -313,11 +322,15 @@ def _make_jk_builder(
             k_last: Array | None = None,
         ):
             del density_last, j_last, k_last
-            if use_orbital_k and mo_coeff is not None and mo_occ is not None:
-                # Density-only guesses and density damping need K[D], not
-                # K from orbitals that describe a different density.
-                return _df_jk_with_orbital_hint(factors, density, mo_coeff, mo_occ, int(nocc))
-            return build_jk_from_df(factors, density)
+            def contract(table):
+                if (nocc is not None and jnp.finfo(table.dtype).bits >= 64
+                        and mo_coeff is not None and mo_occ is not None):
+                    return _df_jk_with_orbital_hint(table, density, mo_coeff, mo_occ, int(nocc))
+                return build_jk_from_df(table, density)
+
+            coefficients = None if rsh is None else rsh.to_range_separated_hybrid_coefficients()
+            return _combine_df_jk(factors, factors_lr, coefficients, contract,
+                                  lambda table: build_j_from_df(table, density))
 
         return _df_jk
     if cfg.jk_backend == "direct":
@@ -634,7 +647,7 @@ def _energy_and_raw_fock_for_density(
     "cfg", "xc_kind", "nocc", "with_k", "skip_first_fock_damping",
 ))
 def _run_rks_iterations(
-    *, h, s, x, eri, eri_pair_matrix, df_factors, direct_basis,
+    *, h, s, x, eri, eri_pair_matrix, df_factors, df_factors_lr, direct_basis,
     ao, ao_deriv1, weights, grid_ao, enuc, alpha, cfg, xc_kind, nocc,
     with_k, skip_first_fock_damping, density, mo_coeff, mo_occ, mo_energy, eri_lr,
 ):
@@ -644,7 +657,7 @@ def _run_rks_iterations(
     Fock and the scan share its prepared data, including full RSH exchange ERIs.
     """
     jk_builder = _make_jk_builder(
-        eri, cfg, eri_pair_matrix=eri_pair_matrix, df_factors=df_factors,
+        eri, cfg, eri_pair_matrix=eri_pair_matrix, df_factors=df_factors, df_factors_lr=df_factors_lr,
         direct_basis=direct_basis, with_k=with_k, nocc=nocc, eri_lr=eri_lr,
     )
     def prepare_xc(dm, coeff, energies):
@@ -687,6 +700,7 @@ def _run_rks_from_integrals_shared(
     grid_weights: Array,
     grid_ao: Any | None = None,
     df_factors: Array | None = None,
+    df_factors_lr: Array | None = None,
     direct_basis: CartesianBasis | None = None,
     init_density: Array | None = None,
     init_mo_coeff: Array | None = None,
@@ -699,7 +713,8 @@ def _run_rks_from_integrals_shared(
     cfg = RKSConfig() if config is None else config
     rsh = validate_rsh_inputs(cfg.xc_spec, eri, eri_lr, dispersion_energy,
         jk_backend="direct" if cfg.only_dfj and cfg.jk_backend == "df" else cfg.jk_backend,
-        direct_basis=direct_basis)
+        direct_basis=direct_basis, df_factors=df_factors, df_factors_lr=df_factors_lr,
+        nao=jnp.shape(overlap)[0])
     parse_xc(local_xc_spec(cfg.xc_spec))
     xc_kind = xc_type(local_xc_spec(cfg.xc_spec))
 
@@ -767,11 +782,12 @@ def _run_rks_from_integrals_shared(
         from .inputs.grid import prepare_scf_grid, _scf_operator_reservation
 
         resident = tree_storage_bytes(s, h, eri_arr, eri_pair_arr, eri_lr,
-                                      df_factors, ao, ao_deriv1, density, mo_coeff,
-                                      exclude=(df_factors,) if isinstance(df_factors, HostRIFactors) else ())
+                                      df_factors, df_factors_lr, ao, ao_deriv1, density, mo_coeff,
+                                      exclude=tuple(f for f in (df_factors, df_factors_lr)
+                                                    if isinstance(f, HostRIFactors)))
         # Built-in forward SCF keeps DIIS/state matrices, not max_cycle copies.
         resident += 32 * s.size * max(8, h.dtype.itemsize)
-        operator = _scf_operator_reservation(df_factors, direct_basis,
+        operator = _scf_operator_reservation(df_factors, direct_basis, df_factors_lr=df_factors_lr,
             with_k=abs(alpha_scalar) > 1e-14, only_dfj=cfg.only_dfj,
             density_dtype=density.dtype, workers=cfg.direct_scf_workers, cutoff=cfg.direct_scf_tol)
         if operator is not None:
@@ -791,7 +807,7 @@ def _run_rks_from_integrals_shared(
         *_,
     ) = _run_rks_iterations(
         h=h, s=s, x=x, eri=eri_arr, eri_pair_matrix=eri_pair_arr,
-        df_factors=df_factors,
+        df_factors=df_factors, df_factors_lr=df_factors_lr,
         direct_basis=(direct_basis if cfg.jk_backend == "direct" or cfg.only_dfj or
                       (cfg.jk_backend == "full" and eri_arr is None and eri_pair_arr is None)
                       else None),
@@ -840,6 +856,7 @@ def run_rks_from_integrals(
     grid_weights: Array,
     grid_ao: Any | None = None,
     df_factors: Array | None = None,
+    df_factors_lr: Array | None = None,
     direct_basis: CartesianBasis | None = None,
     init_density: Array | None = None,
     init_mo_coeff: Array | None = None,
@@ -861,7 +878,7 @@ def run_rks_from_integrals(
         ao_deriv1=ao_deriv1,
         grid_weights=grid_weights,
         grid_ao=grid_ao,
-        df_factors=df_factors,
+        df_factors=df_factors, df_factors_lr=df_factors_lr,
         direct_basis=direct_basis,
         init_density=init_density,
         init_mo_coeff=init_mo_coeff,
@@ -897,6 +914,7 @@ def run_rks_from_integrals_traceable(
     grid_weights: Array,
     grid_ao: Any | None = None,
     df_factors: Array | None = None,
+    df_factors_lr: Array | None = None,
     direct_basis: CartesianBasis | None = None,
     init_density: Array | None = None,
     init_mo_coeff: Array | None = None,
@@ -918,7 +936,7 @@ def run_rks_from_integrals_traceable(
         ao_deriv1=ao_deriv1,
         grid_weights=grid_weights,
         grid_ao=grid_ao,
-        df_factors=df_factors,
+        df_factors=df_factors, df_factors_lr=df_factors_lr,
         direct_basis=direct_basis,
         init_density=init_density,
         init_mo_coeff=init_mo_coeff,
