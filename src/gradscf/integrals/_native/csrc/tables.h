@@ -62,7 +62,7 @@ struct IntegralTables {
       throw std::invalid_argument("omega exceeds the safe float64 squared range");
     if (env[PTR_RANGE_OMEGA] != 0. &&
         (!allow_long_range || op != 4 || env[PTR_RANGE_OMEGA] < 0.))
-      throw std::invalid_argument("Range-separated integrals require the full ERI path and nonnegative omega");
+      throw std::invalid_argument("Range-separated integrals require a supported Coulomb operator and nonnegative omega");
     auto inside = [&](int ptr, int64_t count) {
       return ptr >= PTR_ENV_START && count > 0 && int64_t(ptr)+count <= int64_t(env.size());
     };

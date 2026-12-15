@@ -16,6 +16,18 @@ def cuda_ri_available():
     return hasattr(register_integrals(), "GradSCFLibintXRICUDA")
 
 
+def cuda_ri_range_available():
+    """A range-aware J/K library can still have Coulomb-only RI kernels."""
+    return cuda_ri_available() and hasattr(register_integrals(), "GradSCFLibintXRIRangeCUDA")
+
+
+def require_ri_range(integral_device):
+    if integral_device != "gpu" and not hasattr(register_integrals(), "GradSCFRIRange"):
+        raise RuntimeError("Rebuild the native CPU extension for RI with positive omega.")
+    if integral_device == "gpu" and not cuda_ri_range_available():
+        raise NotImplementedError("GPU RI with positive omega requires the range-aware CUDA extension.")
+
+
 def cuda_projection_available():
     return hasattr(register_integrals(), "GradSCFLibintXRIProjectCUDA")
 
@@ -126,7 +138,10 @@ def cuda_ri_rule(atm, bas, cart, split, layout, shape, *, derivative=0, suffix="
                 raise NotImplementedError("GPU RI requires s–g shells and at most 65535 Cartesian AOs.")
             return host()
         rows, indices, order, weights, exponents, n = _metadata(atoms, basis, cart or lift, split)
-        valid = (env[8] == 0.) & jnp.all(jnp.isfinite(env)) & jnp.all(env[exponents] > 0.)
+        # Do not send a positive range to an older kernel that ignores it.
+        max_omega = np.sqrt(np.finfo(np.float64).max)/2 if cuda_ri_range_available() else 0.
+        valid = ((env[8] >= 0.) & (env[8] <= max_omega)
+                 & jnp.all(jnp.isfinite(env)) & jnp.all(env[exponents] > 0.))
         for arg in args:
             valid &= jnp.all(jnp.isfinite(arg))
 
