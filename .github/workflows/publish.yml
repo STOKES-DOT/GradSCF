@@ -1,0 +1,106 @@
+name: Publish stable GradSCF packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release to resume (vMAJOR.MINOR.PATCH)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  prepare:
+    if: >-
+      github.repository == 'STOKES-DOT/GradSCF' &&
+      ((github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.packages.outputs.commit }}
+      tools: ${{ steps.packages.outputs.tools }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install build setuptools==80.9.0 wheel twine
+      - id: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ github.event_name == 'release' && github.sha || '' }}
+        run: |
+          python tools/release.py prepare "$TAG" "$EXPECTED"
+          python -m twine check bundle/packages/*.tar.gz
+          echo "commit=$(cat release-commit)" >> "$GITHUB_OUTPUT"
+          echo "tools=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-packages
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 7
+
+  attach:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.tools }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-packages
+          path: bundle
+      - name: Verify release again and attach missing files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ needs.prepare.outputs.commit }}
+        run: python3 tools/release.py upload "$TAG" "$EXPECTED"
+
+  pypi:
+    needs: [prepare, attach]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.tools }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-packages
+          path: bundle
+      - name: Recheck the live release and any existing PyPI files after approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ needs.prepare.outputs.commit }}
+        run: python3 tools/release.py verify "$TAG" "$EXPECTED"
+      - name: Publish only the two verified GradSCF source distributions
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: bundle/packages/
+          skip-existing: true

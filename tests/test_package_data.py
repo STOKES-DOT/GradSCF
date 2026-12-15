@@ -39,11 +39,18 @@ def test_install_requirements_separate_models_and_select_compatible_xc_wheels():
     assert {req.name for req in map(Requirement, extras["model"])} == {"flax"}
     assert not any(req.url for dependencies in (metadata["dependencies"], *extras.values())
                    for req in map(Requirement, dependencies))
-    xc = main["jax-xc"].marker
-    linux = {"sys_platform": "linux", "platform_machine": "x86_64", "python_version": "3.12"}
-    assert xc.evaluate(linux)
-    assert not xc.evaluate({**linux, "platform_machine": "aarch64"})
-    assert not xc.evaluate({**linux, "python_version": "3.13"})
+
+    def xc_requirements(system, machine, python="3.12"):
+        env = {"sys_platform": system, "platform_machine": machine, "python_version": python}
+        return [str(req.specifier) for req in map(Requirement, metadata["dependencies"])
+                if req.name == "jax-xc" and req.marker.evaluate(env)]
+
+    assert xc_requirements("linux", "x86_64") == [">=0.0.9"]
+    assert xc_requirements("darwin", "x86_64") == [">=0.0.10"]
+    assert not xc_requirements("linux", "aarch64")
+    assert not xc_requirements("darwin", "arm64")
+    for system in ("linux", "darwin"):
+        assert not xc_requirements(system, "x86_64", "3.13")
 
 
 def test_native_build_uses_headers_at_each_runtime_floor():

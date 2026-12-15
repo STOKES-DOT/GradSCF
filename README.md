@@ -231,12 +231,34 @@ recorded example is not a claim of validation for every current configuration.
 
 ## Installation
 
-Install GradSCF from PyPI.
+Install the [stable v1.0.0 release](https://github.com/STOKES-DOT/GradSCF/releases/tag/v1.0.0)
+using **one** command for your environment. Each requirements file pins the
+release downloads by SHA-256. pip resolves other dependencies from your index.
 
 ```sh
-pip install gradscf
-pip install 'gradscf[model]'
+# Linux x86-64, CPython 3.11, CPU or CUDA 12
+python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/install-linux-cpu.txt
+python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/install-linux-cuda12.txt
+
+# Apple silicon, native CPython 3.12, including conventional XC
+python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/install-macos-arm64.txt
+
+# CPU source distribution, with or without the model extra
+python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/install-cpu.txt
+python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/install-model.txt
 ```
+
+For versions available on PyPI, use `python -m pip install gradscf` or
+`python -m pip install 'gradscf[model]'`. The [publishing workflow](.github/RELEASING.md)
+uses the same two source distributions for GitHub and PyPI.
+
+The Apple silicon command pairs the GradSCF CPU wheel with JAX 0.8.1 and a
+community build of [JAX-XC 0.0.11](https://github.com/sail-sg/jax_xc/tree/v0.0.11)
+using native Libxc 6.0.0. The [build script](https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/build_jax_xc_arm64.py)
+pins its inputs. Use GradSCF's DFT interface for conventional functionals.
+Importing `jax_xc` directly can fail in the experimental AutoFD module with
+this JAX version. Intel macOS checkouts select the [upstream x86-64 XC wheel](https://pypi.org/project/jax-xc/0.0.11/#files)
+on CPython 3.10–3.12 and require a compatible JAX/JAXLIB installation.
 
 The base package builds the native CPU integral backend without detecting
 a GPU or invoking a CUDA compiler. Prebuilt wheels need no compiler. On glibc Linux
