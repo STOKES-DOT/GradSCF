@@ -6,7 +6,7 @@ import jax.numpy as jnp
 from gradscf._memory import (array_storage_bytes, resolve_memory_mb, tree_storage_bytes, workspace_bytes)
 from gradscf.ao2mo import validate_integrals, transform_integrals
 from gradscf.ao2mo.active import orbital_selection, read_ao_representation, transform_active
-from ..scf.reference import _array_signature, reference_state_signature
+from ..scf.reference import _array_signature, _check_integral_export, reference_state_signature
 from .cistring import unpack_nelec
 
 
@@ -96,6 +96,7 @@ def active_reference(source, core, active, *, max_memory=None):
         if required > available:
             raise ValueError("Explicit FCI core-folding arrays exceed the working-memory budget")
         return fold_core(source.h1,source.eri,core=core,active=active,ecore=source.ecore)
+    _check_integral_export(source)
     inputs = source._scf_inputs
     coefficients = jnp.asarray(source.mo_coeff)
     overlap = np.asarray(inputs.overlap)

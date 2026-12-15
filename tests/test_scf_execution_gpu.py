@@ -108,3 +108,41 @@ def test_molecular_hf_directional_response(device):
     for ref, array in zip(jax.tree.leaves(expected), jax.tree.leaves(actual)):
         assert array.device.platform == "gpu"
         np.testing.assert_allclose(array, ref, atol=2e-8, rtol=2e-8)
+
+
+@pytest.mark.parametrize("factory", [scf.ROHF, dft.ROKS])
+@pytest.mark.parametrize("only_dfj", [False, True])
+def test_common_orbital_ri_placement(factory, only_dfj):
+    """Match CPU, device and streamed fits without relying on the JAX default."""
+    options = {}
+    if factory is dft.ROKS:
+        pytest.importorskip("jax_xc")
+        options = dict(xc="b3lyp", grids_level=0)
+
+    def solve(mode, storage):
+        mol = gto.M(atom="Li 0 0 0; H 0 0 3", unit="Bohr", charge=1, spin=1,
+                    cart=False, basis="sto-3g")
+        mf = factory(mol, execution_device=mode, strict_gpu=mode == "gpu",
+                     integral_storage=storage, **options)
+        mf.density_fit("weigend", only_dfj=only_dfj).run()
+        assert mf.converged
+        target = "cpu" if mode == "cpu" else "gpu"
+        assert mf.mo_coeff.device.platform == target
+        inputs = mf._scf_inputs
+        if storage == "host":
+            assert isinstance(inputs.df_factors, HostRIFactors)
+        else:
+            assert inputs.df_factors.device.platform == target
+            assert inputs.df_factors.ndim == (2 if storage == "packed" else 3)
+        if only_dfj:
+            assert inputs.direct_basis.integral_device == ("gpu" if mode == "gpu" else "cpu")
+        else:
+            assert inputs.direct_basis is None
+        return mf
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        ref = solve("cpu", "device")
+        for mode, storage in (("gpu", "packed"), ("hybrid", "packed"), ("hybrid", "host")):
+            actual = solve(mode, storage)
+            np.testing.assert_allclose(actual.e_tot, ref.e_tot, rtol=0., atol=2e-9)
+            np.testing.assert_allclose(actual.make_rdm1(), ref.make_rdm1(), rtol=0., atol=2e-7)

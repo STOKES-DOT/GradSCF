@@ -136,8 +136,8 @@ In explicit auxiliary RI, `integral_storage` controls the whitened factors.
 - `"device"` keeps the full three-index array on the compute device.
 - `"packed"` retains triangular AO pairs and expands bounded auxiliary
   tiles during contractions.
-- `"host"` streams fixed packed factors from CPU memory for hybrid RHF/RKS
-  or UHF/UKS. Restricted RI-MP2 can project occupied–virtual factors in
+- `"host"` streams fixed packed factors from CPU memory for hybrid RHF/RKS,
+  UHF/UKS and ROHF/ROKS. GHF/GKS require device-resident factors. Restricted RI-MP2 can project occupied–virtual factors in
   tiles. Its Qov output must fit on the device. General reference export,
   moving-basis derivatives and unrestricted host-factor MP2 are unsupported.
 - `"auto"` checks the remaining workspace after SCF history, grid and
@@ -283,7 +283,7 @@ mf = scf.RHF(mol, execution_device="gpu").density_fit("def2-universal-jkfit").ru
 ```
 
 With the [optional CUDA build](src/gradscf/integrals/_native/README.md#cuda-auxiliary-ri),
-explicit auxiliary fits in RHF/RKS, UHF/UKS and GHF/GKS can generate
+explicit auxiliary fits in RHF/RKS, UHF/UKS, ROHF/ROKS and GHF/GKS can generate
 two- and three-center Coulomb integrals on the GPU. Use
 `.density_fit("def2-universal-jkfit", only_dfj=True)` for fitted J and
 direct exact exchange. The metric rank decision and factorization stay
@@ -327,12 +327,14 @@ Each provider belongs to one orbital frame. See the
 [AO2MO guide](src/gradscf/ao2mo/README.md#named-integral-requests)
 for supported representations and cache lifetimes.
 
-## Direct restricted open-shell SCF
+## Restricted open-shell SCF
 
 ROHF and high-spin ROKS use a common set of real spatial orbitals. The
 default is `jk_backend="full"`. Set `jk_backend="direct"` or call
 `.direct_scf()` before running to use shell-direct J/K without storing
-a full or packed AO ERI tensor.
+a full or packed AO ERI tensor. Calling `.density_fit(auxbasis)` selects
+RI-JK. With `only_dfj=True`, the direct provider supplies the exact exchange
+part of the chosen functional.
 
 ```python
 from gradscf import dft, gto, scf
@@ -340,13 +342,46 @@ from gradscf import dft, gto, scf
 mol = gto.M(atom="Li 0 0 0; H 0 0 3", unit="Bohr", charge=1, spin=1, basis="sto-3g")
 hf = scf.ROHF(mol, jk_backend="direct", direct_scf_workers=4).run()
 ks = dft.ROKS(mol, xc="b3lyp", direct_scf_tol=1e-12).direct_scf().run()
+
+plans = (
+    dict(execution_device="cpu"),
+    dict(execution_device="gpu", strict_gpu=True),
+    dict(execution_device="hybrid"),
+)
+for plan in plans:  # The last two plans require a CUDA-capable installation.
+    fitted = scf.ROHF(mol, integral_storage="packed", **plan).density_fit("weigend").run()
+    split = dft.ROKS(mol, xc="b3lyp", **plan).density_fit("weigend", only_dfj=True).run()
 ```
 
 The direct build uses the current spin densities in each iteration.
 ROHF and global hybrids batch both spin blocks. Semilocal ROKS requests
 only Coulomb for the total density. The screening threshold defaults to
-zero. The restricted open-shell solver does not support RI, range-separated
-exchange or the closed-shell excited-state response interface.
+zero. The low-level `run_rohf_from_integrals` and `run_roks_from_integrals`
+interfaces accept real, whitened `df_factors` in dense or triangular pair
+layout with `jk_backend="df"`. Supply `direct_basis` for RI-J/direct-K.
+Post-SCF consumers that require a single integral representation reject
+RI-J/direct-K. Restricted open-shell range-separated exchange and the
+closed-shell excited-state response interface remain unsupported.
+
+### How the molecular SCF paths compare
+
+All eight facades share device, memory, fitting and convergence controls.
+They prepare new numerical inputs for every fresh solve. For built-in
+functionals the JIT program can be reused at the same shapes, topology and
+static settings. Changes to integrals, geometry-dependent grid data, orbital
+coefficients and initial densities flow through dynamic inputs.
+
+| Family | Density and exchange | SCF update |
+| --- | --- | --- |
+| RHF / RKS | One spatial density, occupied-orbital exchange where eligible | Restricted Fock and one orbital frame |
+| UHF / UKS | J from the spin sum, K for each spin | Two independent orbital frames |
+| ROHF / ROKS | Same spin contractions as UHF / UKS, common coefficients and separate occupations | One Roothaan effective Fock with closed, open and virtual subspaces |
+| GHF / GKS | Spin trace for J, all four complex spinor blocks for K | A Hermitian spinor problem of dimension twice the spatial AO count |
+
+HF omits grid XC. When the memory plan permits, real open-shell KS methods
+reuse grid AOs within a solve. Restricted open-shell occupations can be
+noncontiguous. The RI exchange contraction uses the density when an occupied
+prefix would omit a nonzero occupation.
 
 ## Solved references
 

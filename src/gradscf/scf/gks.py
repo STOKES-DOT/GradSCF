@@ -14,6 +14,7 @@ from jaxtyping import Array
 from ..dft.xc import grid_energy, grid_value_and_grad, hybrid_coeff, parse_recipe, xc_type
 from .core import _contains_jax_tracer, _host_float_unless_traced
 from .facade import _BaseKS
+from .iteration import _spin_program
 from gradscf.scf.inputs.assembly import build_uks_integral_inputs
 from ..solvers.scf import SCFConfig, SCFState, orbital_gradient_norm, orbital_orthogonalizer, solve_scf
 from .rks import RKSResult
@@ -371,13 +372,47 @@ def run_gks_from_integrals(
                 resident_bytes=resident + device_work, host_workspace_bytes=host_work,
                 deriv=0 if xc_type(cfg.xc_spec) == "LDA" else 1, screen_tol=cfg.grid_screen_tol)
 
-    def diagonalize(fock):
-        values, c = jnp.linalg.eigh(_hermitian(x.conj().T @ fock @ x))
-        return values, x @ c
+    eps0, c0 = _spinor_diagonalize(h, x)
+    dm0 = _spinor_density(c0, occ) if init_density is None else jnp.asarray(init_density, dtype=complex_dtype)
+    _validate_hermitian(dm0, (2*n, 2*n), "init_density")
+    final, converged, cycles, gradient = _run_gks_iterations(
+        h=h, s2=s2, x=x, occ=occ, dm0=dm0, c0=c0, eps0=eps0,
+        eri=eri, eri_lr=eri_lr, df_factors=df_factors, direct_basis=direct_basis,
+        ao=ao, deriv=deriv, weights=weights, grid_ao=grid_ao, cfg=cfg, kind=kind,
+        nuclear_repulsion=nuclear_repulsion, dispersion_energy=dispersion_energy,
+    )
+    traced = _contains_jax_tracer((converged, cycles))
+    return GKSResult(
+        converged=converged if traced else bool(converged),
+        cycles=cycles if traced else int(cycles),
+        total_energy=_host_float_unless_traced(final.energy),
+        electronic_energy=_host_float_unless_traced(final.energy - nuclear_repulsion),
+        nuclear_repulsion=_host_float_unless_traced(nuclear_repulsion),
+        xc_energy=_host_float_unless_traced(final.aux[0]),
+        exact_exchange_fraction=float(hybrid_coeff(cfg.xc_spec)),
+        mo_energy=jnp.diag(final.mo_coeff.conj().T @ final.fock @ final.mo_coeff).real,
+        mo_coeff=final.mo_coeff, mo_occ=occ, density_matrix=final.density,
+        fock_matrix=final.fock, overlap_matrix=s2, hcore_matrix=h,
+        orbital_gradient_norm=_host_float_unless_traced(gradient),
+        range_separated_coefficients=parse_recipe(cfg.xc_spec).to_range_separated_hybrid_coefficients(),
+        dispersion_energy=dispersion_energy,
+    )
 
-    def density_from(coeff):
-        return _hermitian((coeff * occ) @ coeff.conj().T)
 
+def _spinor_diagonalize(fock, x):
+    values, c = jnp.linalg.eigh(_hermitian(x.conj().T @ fock @ x))
+    return values, x @ c
+
+
+def _spinor_density(coeff, occ):
+    return _hermitian((coeff * occ) @ coeff.conj().T)
+
+
+@_spin_program("cfg", "kind")
+def _run_gks_iterations(
+    *, h, s2, x, occ, dm0, c0, eps0, eri, eri_lr, df_factors, direct_basis,
+    ao, deriv, weights, grid_ao, cfg, kind, nuclear_repulsion, dispersion_energy,
+):
     from .rsh import rsh_preset
     preset = rsh_preset(cfg.xc_spec)
     coefficients = None if preset is None else preset.to_range_separated_hybrid_coefficients()
@@ -407,12 +442,10 @@ def run_gks_from_integrals(
         )
         return energy, fock, (exc, () if matrices is None else matrices, jnp.asarray(previous is None or not incremental))
 
-    eps0, c0 = diagonalize(h)
-    dm0 = density_from(c0) if init_density is None else jnp.asarray(init_density, dtype=complex_dtype)
-    _validate_hermitian(dm0, (2*n, 2*n), "init_density")
     e0, f0, aux0 = evaluate(dm0, c0, eps0, None)
     result = solve_scf(SCFState(dm0, c0, eps0, e0, f0, aux0),
-        evaluate=evaluate, diagonalize=diagonalize, density_from_coeff=density_from,
+        evaluate=evaluate, diagonalize=lambda f: _spinor_diagonalize(f, x),
+        density_from_coeff=lambda c: _spinor_density(c, occ),
         prepare=prepare_xc if incremental else None,
         diis_error=lambda f, state: x.conj().T @ (
             f @ state.density @ s2 - s2 @ state.density @ f) @ x,
@@ -423,23 +456,7 @@ def run_gks_from_integrals(
             conv_tol_density=cfg.conv_tol_density, conv_tol_grad=cfg.conv_tol_grad,
             damping=cfg.damping, fock_damping_cycles=2,
             energy_only=cfg.convergence_metric == "energy", refresh_on_convergence=incremental))
-    final = result.state
-    traced = _contains_jax_tracer(result)
-    return GKSResult(
-        converged=result.converged if traced else bool(result.converged),
-        cycles=result.cycles if traced else int(result.cycles),
-        total_energy=_host_float_unless_traced(final.energy),
-        electronic_energy=_host_float_unless_traced(final.energy - nuclear_repulsion),
-        nuclear_repulsion=_host_float_unless_traced(nuclear_repulsion),
-        xc_energy=_host_float_unless_traced(final.aux[0]),
-        exact_exchange_fraction=float(hybrid_coeff(cfg.xc_spec)),
-        mo_energy=jnp.diag(final.mo_coeff.conj().T @ final.fock @ final.mo_coeff).real,
-        mo_coeff=final.mo_coeff, mo_occ=occ, density_matrix=final.density,
-        fock_matrix=final.fock, overlap_matrix=s2, hcore_matrix=h,
-        orbital_gradient_norm=_host_float_unless_traced(result.metrics.gradient),
-        range_separated_coefficients=parse_recipe(cfg.xc_spec).to_range_separated_hybrid_coefficients(),
-        dispersion_energy=dispersion_energy,
-    )
+    return result.state, result.converged, result.cycles, result.metrics.gradient
 
 
 @dataclass
@@ -458,16 +475,8 @@ class GKS(_BaseKS):
     scf_result: GKSResult | None = None
 
     def _config(self) -> GKSConfig:
-        return GKSConfig(xc_spec=self.xc, collinear=self.collinear, max_cycle=self.max_cycle,
-                         conv_tol=self.conv_tol, conv_tol_density=self.conv_tol_density,
-                         conv_tol_grad=self.conv_tol_grad, damping=self.damp, level_shift=self.level_shift,
-                         max_memory=self.execution_plan.compute_memory, execution_plan=self.execution_plan,
-                         jk_backend=self.jk_backend,
-                         auxbasis=self.auxbasis, only_dfj=self.only_dfj, df_tol=self.df_tol,
-                         df_max_rank=self.df_max_rank, direct_scf_tol=self.direct_scf_tol,
-                         direct_scf_workers=self.direct_scf_workers,
-                         grid_block_size=self.grid_block_size, grid_max_memory=self.grid_max_memory,
-                         grid_screen_tol=self.grid_screen_tol)
+        return GKSConfig(xc_spec=self.xc, collinear=self.collinear,
+                         df_max_rank=self.df_max_rank, **self._molecular_controls())
 
     def kernel(self, dm0: Array | None = None) -> Any:
         cfg = self._config()
@@ -523,14 +532,3 @@ class GKS(_BaseKS):
 
     def TDDFT(self, **kwargs: Any) -> Any:
         return self._ensure_reference()
-
-    def density_fit(self, auxbasis: str | None = None, *, only_dfj: bool = False) -> "GKS":
-        self.jk_backend = "df"
-        self.auxbasis = auxbasis or "def2-universal-jkfit"
-        self.only_dfj = bool(only_dfj)
-        return self
-
-    def direct_scf(self) -> "GKS":
-        self.jk_backend = "direct"
-        self.only_dfj = False
-        return self

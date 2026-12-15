@@ -152,9 +152,9 @@ def test_unknown_or_projected_native_reservation_stays_conservative(projected):
     assert _reservation(direct_basis=provider, with_k=True) is None
 
 
-@pytest.mark.parametrize("spin", ["restricted", "unrestricted", "generalized"])
+@pytest.mark.parametrize("spin", ["restricted", "unrestricted", "generalized", "restricted_open"])
 def test_scf_consumers_forward_host_ownership_before_grid_admission(raw_grid, monkeypatch, spin):
-    from gradscf.scf import rks, uks, gks
+    from gradscf.scf import rks, uks, gks, roks
     provider = _native_provider(nao=1)
     monkeypatch.setattr(jk, "native_jk_workspace_bytes", lambda *args: 3_000)
     class ReachedGrid(Exception):
@@ -176,6 +176,9 @@ def test_scf_consumers_forward_host_ownership_before_grid_admission(raw_grid, mo
         elif spin == "unrestricted":
             uks.run_uks_from_integrals(**common, nalpha=1, nbeta=1,
                 config=uks.UKSConfig(xc_spec="pbe", jk_backend="direct", max_cycle=2))
+        elif spin == "restricted_open":
+            roks.run_roks_from_integrals(**common, nalpha=1, nbeta=0,
+                config=roks.ROKSConfig(xc_spec="pbe", jk_backend="direct", max_cycle=2))
         else:
             gks.run_gks_from_integrals(**common, nelectron=2,
                 config=gks.GKSConfig(xc_spec="pbe", jk_backend="direct", max_cycle=2))
