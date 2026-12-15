@@ -645,6 +645,7 @@ def g0w0_cd_unrestricted(
     screening_config=None,
     v_mf_matrix=None,
     reserved_bytes: int = 0,
+    resolvent_expansion: bool = False,
 ) -> GWResult:
     """Spin-unrestricted G0W0 with contour deformation.
 
@@ -665,14 +666,28 @@ def g0w0_cd_unrestricted(
     supplies independent alpha/beta spectra for W (evGW0); G still uses
     ``mo_energy_poles``. Both spin channels currently require occupied and
     virtual orbitals for the spin-resolved contour Fermi estimates.
+    The optional resolvent_expansion requests a bounded shared retarded
+    RPA model for complete ordered spin frames. Direct CD is the default.
     """
     inputs = _prepare_unrestricted(
         mo_energy=mo_energy, mo_coeff=mo_coeff, nocc=nocc, df_factors=df_factors,
         fock_matrix=fock_matrix, hcore_matrix=hcore_matrix, density_matrix=density_matrix,
         nw=nw, orbs=orbs, max_memory=max_memory, reserved_bytes=reserved_bytes,
         screening_config=screening_config, v_mf_matrix=v_mf_matrix)
+    if resolvent_expansion:
+        from ._memory import cpu_resolvent_inputs, spin_resolvent_fits
+
+        nmo = inputs["mo_energy"][0].size
+        transitions = sum(no*(nmo-no) for no in inputs["nocc"])
+        plan = inputs["_preparation"]["plan"]
+        arrays = (mo_energy, mo_coeff, df_factors, fock_matrix, hcore_matrix, density_matrix,
+                  v_mf_matrix, mo_energy_poles, screening_energy, eta if isinstance(eta, jax.Array) else None)
+        resolvent_expansion = (
+            plan is not None and screening_config is None and inputs["orbs"] == tuple(range(nmo))
+            and cpu_resolvent_inputs(arrays, jax.config.jax_default_device, allow_traced=True)
+            and spin_resolvent_fits(plan, nmo, df_factors.shape[0], transitions))
     return _run_ugw_numerics(
-        **inputs, eta=eta, diff_mode=diff_mode, qp_solver=qp_solver,
+        **inputs, resolvent_expansion=resolvent_expansion, eta=eta, diff_mode=diff_mode, qp_solver=qp_solver,
         mo_energy_poles=mo_energy_poles, screening_energy=screening_energy,
         linearized=linearized, evaluate_only=evaluate_only)
 
@@ -774,7 +789,8 @@ def _screen_unrestricted(preparation, spectra):
 
 def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
                   diff_mode, qp_solver="secant", mo_energy_poles=None,
-                  screening_energy=None, linearized=False, evaluate_only=False):
+                  screening_energy=None, linearized=False, evaluate_only=False,
+                  resolvent_expansion=False):
     """Apply the coupled two-spin CD model to dynamic G and W spectra."""
     from .outer_response import require_occupation_gap
 
@@ -802,7 +818,7 @@ def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
     if plan is not None and projected is None:
         projected = _screen_unrestricted(_preparation, spectra)
 
-    def solve_spin(spin):
+    def solve_spin(spin, model):
         v, energy, occupied = vertices[spin], poles[spin], nocc[spin]
         ef = 0.5 * (jnp.max(energy[:occupied]) + jnp.min(energy[occupied:]))
         if plan is not None:
@@ -822,11 +838,20 @@ def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
             wmn=wmn, freqs=freqs, wts=wts, ef=ef, eta=eta,
             delta_v=_preparation["delta_v"][spin], nocc=occupied, orbs=orbs,
             diff_mode=diff_mode, qp_solver=qp_solver, wmn_static=static,
-            prepared=prepared, execution_plan=plan, e_mf=mo_energy[spin],
+            prepared=prepared, execution_plan=plan, e_mf=mo_energy[spin], resolvent_data=model,
             linearized=linearized, evaluate_only=evaluate_only, return_diagnostics=True)
 
-    qp, sigma, mask, converged, residual, weight, diagnostics = jax.tree.map(
-        lambda a, b: jnp.stack((a, b)), solve_spin(0), solve_spin(1))
+    def solve_pair(models=(None, None)):
+        return jax.tree.map(lambda a, b: jnp.stack((a, b)),
+                            solve_spin(0, models[0]), solve_spin(1, models[1]))
+
+    if resolvent_expansion:
+        from .poles import spin_retarded_resolvent
+        valid, models = spin_retarded_resolvent(channels, vertices, eta)
+        values = jax.lax.cond(valid, lambda: solve_pair(models), solve_pair)
+    else:
+        values = solve_pair()
+    qp, sigma, mask, converged, residual, weight, diagnostics = values
     return GWResult(
         mo_energy=qp, mo_coeff=jnp.stack(mo_coeff), converged=jnp.all(converged),
         sigma_qp=sigma, converged_mask=mask, nw=nw, qp_residual=residual,
@@ -834,7 +859,8 @@ def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
         screening_energy=jnp.stack(spectra), qp_weight=weight, method="g0w0", **diagnostics)
 
 
-_UGW_STATIC_ARGS = ("nocc", "nw", "orbs", "diff_mode", "qp_solver", "linearized", "evaluate_only")
+_UGW_STATIC_ARGS = ("nocc", "nw", "orbs", "diff_mode", "qp_solver", "linearized",
+                    "evaluate_only", "resolvent_expansion")
 _run_ugw_numerics = jax.jit(_ugw_numerics, static_argnames=_UGW_STATIC_ARGS)
 
 

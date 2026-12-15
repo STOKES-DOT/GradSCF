@@ -35,11 +35,19 @@ def build_tda_operator(
     if singlet:
         lov = l[:, oi[:, None], va[None, :]]
         diagonal = diagonal + 2.0 * jnp.sum(lov**2, axis=0)
+    # With a small occupied space, move the symmetric inverse dielectric
+    # to the occupied side once. Keep one Qoo panel and no screened Qvv.
+    screen_occupied = screening.cholesky is not None and no <= min(nv, block_size)
+    if screen_occupied:
+        loo = apply_static_screening(screening, loo)
+    diag_oo = jnp.diagonal(loo, axis1=1, axis2=2)
     for start in range(0, nv, block_size):
         vb = va[start : start + block_size]
-        screened = apply_static_screening(screening, l[:, vb, vb])
+        pairs = l[:, vb, vb]
+        if not screen_occupied:
+            pairs = apply_static_screening(screening, pairs)
         diagonal = diagonal.at[:, start : start + block_size].add(
-            -jnp.einsum("Pi,Pa->ia", jnp.diagonal(loo, axis1=1, axis2=2), screened)
+            -jnp.einsum("Pi,Pa->ia", diag_oo, pairs)
         )
 
     # Spectral closure conversion lifts inexact leaves, not boolean tracers.
@@ -53,11 +61,13 @@ def build_tda_operator(
         # (naux,nvir,nvir). Rematerialize these temporaries in reverse mode.
         if no * x.shape[-1] <= nv:
             rhs = jnp.einsum("Pab,jbk->Pjak", virtual_pairs, x)
-            screened = solve_static_screening(state, rhs).solution
-            return jnp.einsum("Pij,Pjak->iak", loo, screened)
+            if not screen_occupied:
+                rhs = solve_static_screening(state, rhs).solution
+            return jnp.einsum("Pij,Pjak->iak", loo, rhs)
         # Wide Davidson blocks use fewer RHS by screening a bare pair slab.
         # Auxiliary blocking also bounds the subsequent trial-vector workspace.
-        screened = apply_static_screening(state, virtual_pairs)
+        screened = (virtual_pairs if screen_occupied else
+                    apply_static_screening(state, virtual_pairs))
         out = jnp.zeros((no, virtual_pairs.shape[1], x.shape[-1]), dtype=x.dtype)
         for start in range(0, l.shape[0], block_size):
             partial = jnp.einsum("Pab,jbk->Pjak", screened[start:start+block_size], x)
@@ -87,7 +97,7 @@ def build_tda_operator(
 def build_bse_operators(
     qp_energy, mo_factors, space, screening, *, singlet=True, block_size=16
 ):
-    """Return A/B actions; screened pair factors are never cached.
+    """Return A/B actions with bounded occupied-side screening.
 
     B[ia,jb] = kappa (ia|jb) - W[ib,aj]. Screening is applied after
     contraction with the trial vectors, in bounded occupied-index blocks.

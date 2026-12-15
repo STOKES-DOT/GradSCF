@@ -18,7 +18,7 @@ import numpy as np
 from gradscf.integrals.molecular.factorization import eri_pair_matrix_to_df_factors
 from .._memory import array_device, tree_storage_bytes, workspace_bytes
 from ..scf.reference import as_reference, reference_state_signature, _array_signature
-from .g0w0 import g0w0_cd_unrestricted, _mo_factors
+from .g0w0 import g0w0_cd_unrestricted, _mo_factors, _requested_orbitals
 
 
 class UGW:
@@ -236,6 +236,17 @@ class UGW:
             v_mf_matrix=potential) if self.method == "g0w0" else dict(
             max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
             update_w=self.method == "evgw", max_memory=self.max_memory, reserved_bytes=extra)
+        if self.method == "g0w0":
+            from ._memory import cpu_resolvent_inputs
+
+            nmo = mo_energy.shape[1]
+            orbs = _requested_orbitals(orbs, nmo)
+            controls["resolvent_expansion"] = (
+                self.screening_config is None and self.eta > 0 and nmo >= 8
+                and orbs == tuple(range(nmo)) and df_factors.shape[0] >= 16
+                and not jnp.iscomplexobj(df_factors)
+                and cpu_resolvent_inputs((mo_energy, mo_coeff, df_factors, fock,
+                    reference.h1e, rdm1, potential), jax.config.jax_default_device))
         with jax.default_device(array_device(reference.mo_energy)):
             res = driver(
                 mo_energy=(jnp.asarray(mo_energy[0]), jnp.asarray(mo_energy[1])),

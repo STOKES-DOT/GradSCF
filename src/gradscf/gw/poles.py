@@ -85,6 +85,51 @@ def screened_w_imag_resolvent(model, frequencies):
     return _screened_w_resolvent(model, -jnp.asarray(frequencies)**2)
 
 
+def spin_retarded_resolvent(channels, vertices, eta):
+    """Share one retarded RPA factorization across two real spin frames.
+
+    Per spin, Pi = -T (diag(d²) - z² I)^-1 T.T with T=B sqrt(2d),
+    d=gap-i*eta and z=omega+i*eta. The pair vertices may be ordered.
+    The spectral frame V is a stopped numerical coordinate system. Keep
+    V^-1 M V live so implicit response includes the full off-diagonal dM
+    even at repeated eigenvalues, without differentiating eigenvectors.
+    """
+    gaps, panels = [], []
+    for energy, ov, _ in channels:
+        no = ov.shape[1]
+        gaps.append((energy[None, no:]-energy[:no, None]).reshape(-1))
+        panels.append(ov.reshape(ov.shape[0], -1))
+    d = jnp.concatenate(gaps) - 1j*eta
+    t = jnp.concatenate(panels, axis=1)*jnp.sqrt(2*d)
+    state = factor_shifted(jnp.diag(d**2) + t.T @ t)
+    inverse, vectors = state.inverse_vectors, state.vectors
+    matrix = inverse @ state.matrix @ vectors
+    left, right = vectors.T @ t.T, inverse @ t.T
+
+    def project(v):
+        return dict(projected_matrix=matrix, values=state.values, eta=eta,
+                    dual=left @ v["b_pm"].reshape(t.shape[0], -1),
+                    coupling=right @ v["b_mp"].reshape(t.shape[0], -1))
+
+    return state.spectral_valid, tuple(project(v) for v in vertices)
+
+
+def _spin_resolvent_pairs(model, shifts, pairs):
+    # One shift per intermediate G orbital. The transformed primal action
+    # is diagonal. Its JVP and transpose use the original matrix equation.
+    def action(x):
+        return model["projected_matrix"] @ x - shifts*x
+
+    def solve(_, rhs):
+        return rhs / (model["values"][:, None]-shifts)
+
+    x = jax.lax.custom_linear_solve(action, model["coupling"][:, pairs],
+                                   solve=solve, transpose_solve=solve)
+    return -jnp.sum(model["dual"][:, pairs]*x, axis=0)
+
+
 def screened_w_real_resolvent(model, frequencies, *, pairs=None):
-    return _screened_w_resolvent(model['retarded'],
-        (jnp.asarray(frequencies)+1j*model['eta'])**2, pairs)
+    shifts = (jnp.asarray(frequencies)+1j*model['eta'])**2
+    if "projected_matrix" in model:
+        return _spin_resolvent_pairs(model, shifts, pairs)
+    return _screened_w_resolvent(model['retarded'], shifts, pairs)
