@@ -54,6 +54,7 @@ class _RestrictedResponseOperatorData:
     fock_virtual: Array | None = None
     memory_plan: Any | None = None
     linear_xc_response: bool = False
+    reuse_linear_action: bool = False
 
 
 def _assert_finite(values: Array, *, label: str) -> None:
@@ -394,13 +395,22 @@ def _project_restricted_transition_to_grid(
     factors: _RestrictedResponseFactors,
     values: Array,
 ) -> Array:
+    # _orbital_factor_channels puts the undifferentiated virtual field
+    # first in each GGA channel. Reuse X @ V0.T for rho and all three
+    # derivatives, including when the cached fields were sliced separately.
+    common = None
     projected = []
     for channel in factors.channels:
         total = None
-        for coefficient, left, right in channel:
-            contracted = jnp.einsum(
-                "nia,ga->ngi", values, right, precision=Precision.HIGHEST,
-            )
+        for index, (coefficient, left, right) in enumerate(channel):
+            shared = factors.feature_kind == "GGA" and index == 0
+            contracted = common if shared else None
+            if contracted is None:
+                contracted = jnp.einsum(
+                    "nia,ga->ngi", values, right, precision=Precision.HIGHEST,
+                )
+                if shared:
+                    common = contracted
             term = coefficient * jnp.einsum(
                 "gi,ngi->ng",
                 left,
@@ -422,18 +432,26 @@ def _project_grid_response_to_restricted_transition(
         (int(weighted.shape[0]), int(first_left.shape[1]), int(first_right.shape[1])),
         dtype=weighted.dtype,
     )
+    common = None
     for channel_idx, channel in enumerate(factors.channels):
         channel_weight = weighted[:, channel_idx, :]
-        for coefficient, left, right in channel:
+        for index, (coefficient, left, right) in enumerate(channel):
             scaled = jnp.einsum(
                 "gi,ng->ngi", left, channel_weight, precision=Precision.HIGHEST,
             )
+            if factors.feature_kind == "GGA" and index == 0:
+                # Transpose the shared projection after summing w_k O_k.
+                term = coefficient * scaled
+                common = term if common is None else common + term
+                continue
             out = out + coefficient * jnp.einsum(
                 "ngi,ga->nia",
                 scaled,
                 right,
                 precision=Precision.HIGHEST,
             )
+    if common is not None:
+        out = out + jnp.einsum("ngi,ga->nia", common, first_right, precision=Precision.HIGHEST)
     return out
 
 def _restricted_grid_xc_response(
@@ -1042,6 +1060,7 @@ def _build_restricted_response_operator_data(
     need_b_terms: bool = True,
     response_kernel_options: ResponseKernelOptions | dict[str, Any] | None = None,
     singlet: bool = True,
+    _memory_plan=None,
 ) -> _RestrictedResponseOperatorData:
     response_options = normalize_response_kernel_options(
         response_kernel_options,
@@ -1085,7 +1104,7 @@ def _build_restricted_response_operator_data(
     from ._semilocal_response import SemilocalResponseFunctional
     standard_hf = isinstance(resolved_xc, SemilocalResponseFunctional) and resolved_xc.xc_spec == "hf"
     response_dtype = jnp.result_type(delta_eps, weights)
-    memory_plan = plan_response_memory(
+    memory_plan = _memory_plan or plan_response_memory(
         orbo.shape[0], delta_eps.size, 1, response_dtype, response_options.max_memory,
         rpa=need_b_terms,
         direct_basis=(getattr(molecule, "direct_basis", None)
@@ -1094,7 +1113,9 @@ def _build_restricted_response_operator_data(
         direct_workers=response_options.direct_workers, direct_tol=response_options.direct_tol,
         grid_block_size=(response_options.grid_block_size
                          if resolved_xc is not None and not standard_hf else 0),
-        **_response_memory_inputs(molecule, resolved_xc),
+        **_response_memory_inputs(
+            molecule, resolved_xc, ri_batch=(orbo.shape[1], 64 if need_b_terms else 32)
+            if response_options.two_electron_mode in {"auto", "df", "ris"} else None),
     )
     molecule = _response_grid_view(molecule, memory_plan.grid_block_size,
         native_private_output_bytes=memory_plan.native_private_output_bytes)
@@ -1259,6 +1280,12 @@ def _build_restricted_response_operator_data(
         fock_virtual=fock_virtual,
         memory_plan=memory_plan,
         linear_xc_response=linear_xc_response,
+        reuse_linear_action=(
+            ao_mo_response_action_fn is not None
+            and (resolved_xc is None or type(resolved_xc) is SemilocalResponseFunctional)
+            and (xc_response_action_fn is None or linear_xc_response)
+            and nonlocal_xc_a_action_fn is None and nonlocal_xc_b_action_fn is None
+        ),
     )
 
 
@@ -1345,6 +1372,12 @@ def _restricted_tdhf_action(
     xc_response = (_restricted_xc_action(data, x + y)
                    if data.linear_xc_response else
                    _restricted_xc_action(data, x) + _restricted_xc_action(data, y))
+    pair = getattr(data.ao_mo_response_action_fn, "pair", None)
+    if (pair is not None and data.nonlocal_xc_a_action_fn is None
+            and data.nonlocal_xc_b_action_fn is None):
+        upper, lower = pair(x, y)
+        return (_restricted_fock_action(data, x) + upper + xc_response,
+                _restricted_fock_action(data, y) + lower + xc_response)
     if (data.ao_mo_response_action_fn is None
             and data.nonlocal_xc_a_action_fn is None
             and data.nonlocal_xc_b_action_fn is None):
@@ -1421,6 +1454,7 @@ def build_restricted_tdhf_operator(
     xc_params: Any | None = None,
     occupation_tolerance: float = 1e-8,
     response_kernel_options: ResponseKernelOptions | dict[str, Any] | None = None,
+    _memory_plan=None,
 ):
     data = _build_restricted_response_operator_data(
         molecule,
@@ -1428,6 +1462,7 @@ def build_restricted_tdhf_operator(
         xc_params=xc_params,
         occupation_tolerance=occupation_tolerance,
         response_kernel_options=response_kernel_options,
+        _memory_plan=_memory_plan,
     )
     delta_eps = data.delta_eps
     nocc, nvir = delta_eps.shape
@@ -1450,6 +1485,7 @@ def build_restricted_tdhf_operator(
 
     vind.memory_plan = plan
     vind.delta_eps = delta_eps
+    vind.reuse_linear_action = data.reuse_linear_action
     return vind
 
 
@@ -1478,6 +1514,7 @@ def gen_tdhf_vind(
     xc_params: Any | None = None,
     occupation_tolerance: float = 1e-8,
     response_kernel_options: ResponseKernelOptions | dict[str, Any] | None = None,
+    _memory_plan=None,
 ):
     return build_restricted_tdhf_operator(
         molecule,
@@ -1485,4 +1522,5 @@ def gen_tdhf_vind(
         xc_params=xc_params,
         occupation_tolerance=occupation_tolerance,
         response_kernel_options=response_kernel_options,
+        _memory_plan=_memory_plan,
     )

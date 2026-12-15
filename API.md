@@ -450,6 +450,39 @@ other directions. A small residual verifies an eigenpair. To check
 the ordering of nearby roots, compare wider searches or diagonalize
 the same response operator directly on a tractable system.
 
+### Restricted molecular RI response
+
+A real, closed-shell singlet with packed RI factors uses the following
+path automatically. For example, with a converged density-fitted `mf`,
+
+```python
+from gradscf import tdscf
+
+td = tdscf.TDDFT(
+    mf,
+    nstates=3,
+    davidson_tol=1e-7,
+    davidson_max_subspace=80,
+    response_kernel_options={"two_electron_mode": "df", "grid_block_size": 4096},
+)
+result = td.kernel()
+```
+
+The two TDHF rows share one traversal of each triangular RI table.
+The action projects onto occupied orbitals, contracts the trial
+vectors in AO columns and transforms the outputs back to virtual
+orbitals. The largest auxiliary intermediates are tiled. Separate
+Coulomb and exchange tables remain independent. Ordered dense factors
+retain both orientations.
+
+The default eigenvalue path can reuse basis actions for a fixed
+linear RI operator with a standard local functional. It verifies
+candidate roots against the actual operator and retains the final
+differentiable metric evaluation. Custom response callbacks use fresh
+actions. At tight tolerances the default independence threshold for
+preconditioned corrections accounts for the orbital-gap scale. The
+requested physical residual tolerance still determines convergence.
+
 ## Local full TDDFT energy derivatives
 
 For a converged, real, closed-shell RHF or RKS calculation, use the bounded

@@ -110,7 +110,7 @@ class _ResponseMemoryPlan(NamedTuple):
     native_private_output_bytes: int | None = None
 
 
-def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1):
+def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=None):
     """Count resident arrays and unavoidable complete-grid callback fields.
 
     Only shapes and metadata are inspected; no array is copied to the host.
@@ -165,6 +165,21 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1):
     device = getattr(coefficients, "device", None)
     if callable(device):
         device = device()
+    if ri_batch is not None:
+        # Reserve the auxiliary tile independently of the Ritz basis and
+        # cached orbital fields. A smaller runtime batch can use wider tiles.
+        from .lowrank_response import packed_response_layout
+
+        nocc, vectors = ri_batch
+        peak_tile = 0
+        for key in ("df_factors", "response_df_factors_j", "response_df_factors_k"):
+            factors = getattr(molecule, key, None)
+            if getattr(factors, "ndim", 0) == 2 and factors.shape[0]:
+                # Different J and K sources are traversed sequentially.
+                _, scratch = packed_response_layout(
+                    factors.shape[0], coefficients.shape[-2], nocc, vectors, itemsize)
+                peak_tile = max(peak_tile, scratch)
+        resident += peak_tile
     orbital_grid_bytes = 0
     # Local restricted kernels can retain budgeted MO fields. Streamed AO
     # production remains block-local; global HVP callbacks retain their own
@@ -188,7 +203,7 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
                          integral_cache="auto", direct_workers=8, direct_tol=0.,
                          grid_block_size=0, spin_channels=1, resident_bytes=0,
                          grid_vector_bytes=0, ao_point_bytes=0, device=None,
-                         orbital_grid_bytes=0, packed_workspace_bytes=0):
+                         orbital_grid_bytes=0, packed_workspace_bytes=0, batch_limit=32):
     """Bound primary solver/AO work arrays; max_memory is decimal MB.
 
     The estimate reserves common AO state, output vectors, QR/Ritz work and
@@ -211,6 +226,9 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
     if (isinstance(spin_channels, bool) or not isinstance(spin_channels, Integral)
             or spin_channels not in (1, 2)):
         raise ValueError("spin_channels must be 1 or 2.")
+    if isinstance(batch_limit, bool) or not isinstance(batch_limit, Integral) or batch_limit < 1:
+        raise ValueError("batch_limit must be a positive integer.")
+    batch_limit = min(32, int(batch_limit))
     if min(nao, dim, nroots) < 1 or nroots > dim:
         raise ValueError("Invalid response dimensions or requested root count.")
     if max_subspace is not None and (isinstance(max_subspace, bool)
@@ -272,10 +290,13 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
     # batches. Reserve it once, then plan those consumers from the remainder.
     packed_workspace = min(int(packed_workspace_bytes), action_available // 8)
     action_available -= packed_workspace
-    # Charge cached MO values/derivatives within the existing action share,
-    # retaining at least half of it for vector and grid contraction workspace.
+    # A known small Davidson batch can leave more than half the action
+    # budget free for MO fields. Keep room for its vectors and a grid tile.
+    cache_limit = action_available // 2
+    if batch_limit < 32 and not native:
+        cache_limit = max(cache_limit, action_available - batch_limit*per_vector - grid_point_bytes)
     orbital_cache = (int(orbital_grid_bytes) if grid_block_size
-                     and 0 < orbital_grid_bytes <= action_available // 2 else 0)
+                     and 0 < orbital_grid_bytes <= cache_limit else 0)
     action_available -= orbital_cache
     cache_bytes = 0
     if integral_cache not in {"auto", "none"}:
@@ -295,15 +316,15 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
                 cache_bytes, per_vector = candidate, cached_vector
     action_available -= 2 * cache_bytes
     if not grid_point_bytes:
-        batch_size = min(32, action_available // per_vector)
+        batch_size = min(batch_limit, action_available // per_vector)
         grid_width = 0
     else:
-        if 32 * per_vector + grid_point_bytes <= action_available:
-            batch_size = 32
+        if batch_limit * per_vector + grid_point_bytes <= action_available:
+            batch_size = batch_limit
         else:
             grid_share = min(action_available - per_vector,
                              max(grid_point_bytes, action_available // 2))
-            batch_size = min(32, (action_available - grid_share) // per_vector)
+            batch_size = min(batch_limit, (action_available - grid_share) // per_vector)
         grid_width = min(grid_block_size,
                          (action_available - batch_size * per_vector) // grid_point_bytes)
     required = fixed + action_budget + basis_bytes(minimum)
