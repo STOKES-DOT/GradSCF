@@ -166,6 +166,8 @@ class GW:
             result.hcore_matrix,
             result.density_matrix,
             getattr(inputs, "df_factors", None),
+            getattr(inputs, "df_factors_lr", None),
+            getattr(inputs, "df_omega", None),
             getattr(inputs, "eri_pair_matrix", None),
         ]
         for name in ("mo_energy", "mo_coeff", "mo_occ"):

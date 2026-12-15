@@ -18,6 +18,7 @@ from .iteration import _spin_program
 from gradscf.scf.inputs.assembly import build_uks_integral_inputs
 from ..solvers.scf import SCFConfig, SCFState, orbital_gradient_norm, orbital_orthogonalizer, solve_scf
 from .rks import RKSResult
+from .rsh import _combine_df_jk, _validate_rsh_ri
 from .uks import UKSConfig
 from .uks import _unrestricted_vxc_matrices, _unrestricted_xc_energy_and_potential_on_grid
 
@@ -72,23 +73,29 @@ def _validate_mode(config: GKSConfig) -> str:
         raise ValueError("Generalized SCF requires full, df, or direct J/K.")
     if config.only_dfj and config.jk_backend != "df":
         raise ValueError("only_dfj requires jk_backend='df'.")
-    if recipe.exact_exchange.omega is not None and config.jk_backend == "df" and not config.only_dfj:
-        raise NotImplementedError("Generalized RSH supports RI-J/direct-K, not RI exchange.")
     return kind
+
+
+def _spinor_ri_factors(factors):
+    from ..integrals.molecular.host_ri import HostRIFactors
+    if isinstance(factors, HostRIFactors):
+        raise NotImplementedError("Generalized RI requires device factors.")
+    return None if factors is None else jnp.asarray(factors)
 
 
 def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
                    df_factors: Array | None = None, direct_basis: Any | None = None,
                    only_dfj: bool = False, direct_scf_tol: float = 0.,
                    direct_scf_workers: int = 1, eri_lr: Array | None = None,
-                   range_separated_coefficients=None) -> tuple[Array, Array]:
+                   range_separated_coefficients=None, df_factors_lr: Array | None = None) -> tuple[Array, Array]:
     """Spin-diagonal J and four complex K blocks from one spatial operator.
 
     DF consumes explicit spatial factors. ``only_dfj`` uses them only for J,
     retaining native direct K. RSH K includes its complete SR/LR coefficients.
     No individual spin block is symmetrized or replaced by a collinear density.
     """
-    from gradscf.integrals.molecular.jk import _density_exchange, build_jk_from_packed, exchange_matrix
+    from gradscf.integrals.molecular.jk import (_density_exchange, _sum_packed_df,
+        build_jk_from_packed, exchange_matrix)
     from gradscf.integrals.backends.native.jk import _selected_jk
 
     density = jnp.asarray(density)
@@ -98,10 +105,17 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
     total = density[:n, :n] + density[n:, n:]
     blocks = density.reshape(2, n, 2, n).transpose(0, 2, 1, 3)
     source = None if eri is None else jnp.asarray(eri)
-    factors = None if df_factors is None else jnp.asarray(df_factors)
+    factors = _spinor_ri_factors(df_factors)
+    factors_lr = _spinor_ri_factors(df_factors_lr)
+    if factors_lr is not None and (only_dfj or range_separated_coefficients is None or factors is None):
+        raise ValueError("df_factors_lr requires range-separated RI exchange.")
+    if range_separated_coefficients is not None and factors is not None and not only_dfj:
+        _validate_rsh_ri(factors, factors_lr, n)
+        if direct_basis is not None or eri_lr is not None or (source is not None and source.size):
+            raise ValueError("Generalized RSH cannot mix RI factors with eri, eri_lr or direct_basis.")
     controls = dict(screening_threshold=direct_scf_tol, workers=direct_scf_workers)
     if factors is not None and factors.ndim == 2:
-        from gradscf.integrals.molecular.jk import build_j_from_df, build_jk_from_df
+        from gradscf.integrals.molecular.jk import build_j_from_df
         if factors.shape[1] != n*(n+1)//2 or jnp.iscomplexobj(factors):
             raise ValueError("Generalized packed RI requires real triangular AO factors")
         coulomb = build_j_from_df(factors, total.T)
@@ -123,9 +137,24 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
         return j, jnp.zeros_like(density)
     if only_dfj and (factors is None or direct_basis is None):
         raise ValueError("RI-J/direct-K requires both df_factors and direct_basis.")
-    if range_separated_coefficients is not None:
-        if factors is not None and not only_dfj:
-            raise NotImplementedError("Generalized RSH does not implement RI exchange.")
+    if factors is not None and not only_dfj:
+        def exchange_for(table):
+            def exchange_block(block):
+                if table.ndim == 2:
+                    zero = jnp.zeros_like(block, dtype=jnp.result_type(table, block))
+                    return _sum_packed_df(table, n, zero,
+                        lambda panel: _density_exchange(panel, block, panel=True))
+                return _density_exchange(table, block)
+            return jax.lax.map(jax.checkpoint(exchange_block), blocks.reshape(4, n, n)).reshape(2, 2, n, n)
+
+        if range_separated_coefficients is None:
+            exchange = exchange_for(factors)
+        else:
+            _, lr, sr = range_separated_coefficients
+            exchange = sr*exchange_for(factors) if sr else jnp.zeros_like(blocks)
+            if lr != sr:
+                exchange += (lr-sr)*exchange_for(factors_lr)
+    elif range_separated_coefficients is not None:
         if direct_basis is not None:
             from .rsh import _direct_rsh_jk
             _, exchange = _direct_rsh_jk(direct_basis, blocks, range_separated_coefficients,
@@ -138,12 +167,6 @@ def generalized_jk(eri: Array | None, density: Array, *, with_k=True,
             exchange += (long_range-short_range)*exchange_matrix(jnp.asarray(eri_lr), blocks)
     elif direct_basis is not None and (factors is None or only_dfj):
         _, exchange = _selected_jk(direct_basis, blocks, with_j=False, with_k=True, **controls)
-    elif factors is not None:
-        def exchange_block(block):
-            if factors.ndim == 2:
-                return build_jk_from_df(factors, block, symmetrize=False)[1]
-            return _density_exchange(factors, block)
-        exchange = jax.lax.map(jax.checkpoint(exchange_block), blocks.reshape(4, n, n)).reshape(2, 2, n, n)
     elif source.ndim in (1, 2):
         _, exchange = build_jk_from_packed(source, blocks, with_j=False)
     else:
@@ -299,6 +322,7 @@ def generalized_energy_and_fock(
     *, density: Array, hcore: Array, eri: Array | None, nuclear_repulsion: float | Array,
     ao: Array, ao_deriv1: Array, grid_weights: Array, config: GKSConfig,
     compute_potential: bool = True, df_factors: Array | None = None,
+    df_factors_lr: Array | None = None,
     direct_basis: Any | None = None, grid_ao: Any | None = None,
     eri_lr: Array | None = None, dispersion_energy: Array | float | None = None,
     jk_matrices: tuple[Array, Array] | None = None, _prepared_xc=None,
@@ -313,11 +337,12 @@ def generalized_energy_and_fock(
     preset = validate_rsh_inputs(config.xc_spec, eri=eri, eri_lr=eri_lr,
         dispersion_energy=dispersion_energy,
         jk_backend="direct" if config.only_dfj else config.jk_backend,
-        direct_basis=direct_basis)
+        direct_basis=direct_basis, df_factors=df_factors, df_factors_lr=df_factors_lr,
+        nao=density.shape[0]//2)
     coefficients = None if preset is None else preset.to_range_separated_hybrid_coefficients()
     alpha = hybrid_coeff(config.xc_spec) if preset is None else 1.
     if jk_matrices is None:
-        j, k = generalized_jk(eri, density, with_k=alpha != 0., df_factors=df_factors,
+        j, k = generalized_jk(eri, density, with_k=alpha != 0., df_factors=df_factors, df_factors_lr=df_factors_lr,
             direct_basis=direct_basis, only_dfj=config.only_dfj,
             direct_scf_tol=config.direct_scf_tol, direct_scf_workers=config.direct_scf_workers,
             eri_lr=eri_lr, range_separated_coefficients=coefficients)
@@ -342,6 +367,7 @@ def run_gks_from_integrals(
     nuclear_repulsion: float | Array, ao: Array, ao_deriv1: Array, grid_weights: Array,
     init_density: Array | None = None, config: GKSConfig | None = None,
     df_factors: Array | None = None, direct_basis: Any | None = None,
+    df_factors_lr: Array | None = None,
     grid_ao: Any | None = None, eri_lr: Array | None = None,
     dispersion_energy: Array | float | None = None,
 ) -> GKSResult:
@@ -355,8 +381,14 @@ def run_gks_from_integrals(
     kind = _validate_mode(cfg)
     s, h = map(jnp.asarray, (overlap, hcore))
     eri = None if eri is None else jnp.asarray(eri)
-    df_factors = None if df_factors is None else jnp.asarray(df_factors)
+    df_factors = _spinor_ri_factors(df_factors)
+    df_factors_lr = _spinor_ri_factors(df_factors_lr)
     n = s.shape[0]
+    if df_factors_lr is not None or (cfg.jk_backend == "df" and not cfg.only_dfj):
+        from .rsh import validate_rsh_inputs
+        validate_rsh_inputs(cfg.xc_spec, eri, eri_lr, dispersion_energy,
+            jk_backend="direct" if cfg.only_dfj else cfg.jk_backend, direct_basis=direct_basis,
+            df_factors=df_factors, df_factors_lr=df_factors_lr, nao=n)
     from gradscf.integrals.molecular.eri import packed_eri_shape
     if s.shape != (n, n):
         raise ValueError("Generalized SCF requires square spatial overlap.")
@@ -367,7 +399,7 @@ def run_gks_from_integrals(
         raise ValueError("Generalized RI requires nonempty df_factors.")
     if (cfg.jk_backend == "direct" or cfg.only_dfj) and direct_basis is None:
         raise ValueError("Generalized direct exchange requires direct_basis.")
-    if any(jnp.iscomplexobj(a) for a in (s, eri, df_factors, eri_lr, ao, ao_deriv1) if a is not None):
+    if any(jnp.iscomplexobj(a) for a in (s, eri, df_factors, df_factors_lr, eri_lr, ao, ao_deriv1) if a is not None):
         raise ValueError("Generalized SCF currently requires real spatial AOs and integrals.")
     if not isinstance(nelectron, Integral) or not 0 < nelectron <= 2*n:
         raise ValueError("Invalid total electron count for generalized SCF.")
@@ -377,13 +409,14 @@ def run_gks_from_integrals(
         raise ValueError("Generalized SCF requires energy_and_residual or energy convergence.")
     ao, deriv, weights = map(jnp.asarray, (ao, ao_deriv1, grid_weights))
     real_dtype = jnp.result_type(s, h.real, ao, deriv, weights, nuclear_repulsion,
-        *(a for a in (eri, df_factors, eri_lr) if a is not None), jnp.float32)
+        *(a for a in (eri, df_factors, df_factors_lr, eri_lr) if a is not None), jnp.float32)
     if init_density is not None:
         real_dtype = jnp.result_type(real_dtype, jnp.asarray(init_density).real)
     complex_dtype = jnp.result_type(real_dtype, jnp.complex64)
     s, h = s.astype(real_dtype), h.astype(complex_dtype)
     eri = None if eri is None else eri.astype(real_dtype)
     df_factors = None if df_factors is None else df_factors.astype(real_dtype)
+    df_factors_lr = None if df_factors_lr is None else df_factors_lr.astype(real_dtype)
     eri_lr = None if eri_lr is None else jnp.asarray(eri_lr, dtype=real_dtype)
     ao, deriv, weights = (a.astype(real_dtype) for a in (ao, deriv, weights))
     _validate_hermitian(s, (n, n), "overlap")
@@ -403,10 +436,10 @@ def run_gks_from_integrals(
         from gradscf._memory import tree_storage_bytes
         from .inputs.grid import prepare_scf_grid, _scf_operator_reservation
 
-        resident = tree_storage_bytes(s, h, eri, eri_lr, df_factors, ao, deriv, init_density)
+        resident = tree_storage_bytes(s, h, eri, eri_lr, df_factors, df_factors_lr, ao, deriv, init_density)
         resident += 32 * h.size * h.dtype.itemsize
         exchange = parse_recipe(cfg.xc_spec).exact_exchange
-        operator = _scf_operator_reservation(df_factors, direct_basis,
+        operator = _scf_operator_reservation(df_factors, direct_basis, df_factors_lr=df_factors_lr,
             with_k=exchange.omega is not None or float(hybrid_coeff(cfg.xc_spec)) != 0.,
             only_dfj=cfg.only_dfj, density_dtype=h.dtype,
             workers=cfg.direct_scf_workers, cutoff=cfg.direct_scf_tol)
@@ -421,7 +454,7 @@ def run_gks_from_integrals(
     _validate_hermitian(dm0, (2*n, 2*n), "init_density")
     final, converged, cycles, gradient = _run_gks_iterations(
         h=h, s2=s2, x=x, occ=occ, nocc=int(nelectron), dm0=dm0, c0=c0, eps0=eps0,
-        eri=eri, eri_lr=eri_lr, df_factors=df_factors, direct_basis=direct_basis,
+        eri=eri, eri_lr=eri_lr, df_factors=df_factors, df_factors_lr=df_factors_lr, direct_basis=direct_basis,
         ao=ao, deriv=deriv, weights=weights, grid_ao=grid_ao, cfg=cfg, kind=kind,
         nuclear_repulsion=nuclear_repulsion, dispersion_energy=dispersion_energy,
     )
@@ -454,7 +487,7 @@ def _spinor_density(coeff, occ):
 
 @_spin_program("cfg", "kind", "nocc")
 def _run_gks_iterations(
-    *, h, s2, x, occ, nocc, dm0, c0, eps0, eri, eri_lr, df_factors, direct_basis,
+    *, h, s2, x, occ, nocc, dm0, c0, eps0, eri, eri_lr, df_factors, df_factors_lr, direct_basis,
     ao, deriv, weights, grid_ao, cfg, kind, nuclear_repulsion, dispersion_energy,
 ):
     from .rsh import rsh_preset
@@ -464,7 +497,7 @@ def _run_gks_iterations(
 
     # Bound the projected spinor tile by the existing single-spin B @ D size.
     orbital_ri = (cfg.jk_backend == "df" and not cfg.only_dfj and nocc * 2 <= h.shape[0] // 2
-                  and coefficients is None and hybrid_coeff(cfg.xc_spec) != 0.)
+                  and (coefficients is not None or hybrid_coeff(cfg.xc_spec) != 0.))
     if incremental:
         from ..integrals.backends.native.jk import _prepare_direct_basis
         direct_basis = _prepare_direct_basis(direct_basis)
@@ -481,11 +514,13 @@ def _run_gks_iterations(
             if previous is not None:
                 matrices = tuple(current+last for current, last in zip(matrices, previous.aux[1]))
         elif orbital_ri:
-            matrices = _spinor_df_jk_with_hint(df_factors, dm, coeff[:, :nocc])
+            matrices = _combine_df_jk(df_factors, df_factors_lr, coefficients,
+                lambda table: _spinor_df_jk_with_hint(table, dm, coeff[:, :nocc]),
+                lambda table: generalized_jk(None, dm, df_factors=table, with_k=False)[0])
         energy, exc, fock = generalized_energy_and_fock(
             density=dm, hcore=h, eri=eri, nuclear_repulsion=nuclear_repulsion,
             ao=ao, ao_deriv1=deriv, grid_weights=weights, config=cfg,
-            df_factors=df_factors, direct_basis=direct_basis, grid_ao=grid_ao,
+            df_factors=df_factors, df_factors_lr=df_factors_lr, direct_basis=direct_basis, grid_ao=grid_ao,
             eri_lr=eri_lr, dispersion_energy=dispersion_energy, jk_matrices=matrices,
             _prepared_xc=prepared_xc,
         )
@@ -545,6 +580,8 @@ class GKS(_BaseKS):
                 init_guess_chkfile_project=self.init_guess_chkfile_project, verbose=mol.verbose,
                 scf_history_matrices=48,
             )
+        from .inputs.types import validate_df_omega
+        validate_df_omega(inputs, cfg)
         if supplied is None and inputs.init_density_alpha is not None:
             a, b = inputs.init_density_alpha, inputs.init_density_beta
             zero = jnp.zeros_like(a)
@@ -552,7 +589,8 @@ class GKS(_BaseKS):
         kwargs = dict(overlap=inputs.overlap, hcore=inputs.hcore, eri=inputs.eri,
                       nuclear_repulsion=inputs.nuclear_repulsion, ao=inputs.ao,
                       ao_deriv1=inputs.ao_deriv1, grid_weights=inputs.grid_weights, init_density=supplied,
-                      df_factors=inputs.df_factors, direct_basis=inputs.direct_basis,
+                      df_factors=inputs.df_factors, df_factors_lr=inputs.df_factors_lr,
+                      direct_basis=inputs.direct_basis,
                       grid_ao=inputs.grid_ao, eri_lr=inputs.eri_lr, dispersion_energy=inputs.dispersion_energy)
         device = self._response_device()
         if device is not None:

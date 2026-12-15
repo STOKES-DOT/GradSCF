@@ -73,7 +73,7 @@ class UGW:
             if value != _array_signature(getattr(mf, name)):
                 raise RuntimeError("SCF orbitals changed; run SCF and GW again")
             arrays.append(value)
-        for name in ("rdm1", "h1e", "fock_matrix", "df_factors", "rep_tensor", "dipole_integrals"):
+        for name in ("rdm1", "h1e", "fock_matrix", "df_factors", "df_factors_lr", "df_omega", "rep_tensor", "dipole_integrals"):
             value = getattr(reference, name, None)
             arrays.append(None if value is None else _array_signature(value))
         return (self.nw, self.eta, self.qp_solver, self.method, self.max_cycle,

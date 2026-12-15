@@ -176,13 +176,22 @@ def _streamed_grid(basis, coords, weights, *, needs_ao_laplacian,
 
 
 def _scf_operator_reservation(df_factors=None, direct_basis=None, with_k=False,
-                              only_dfj=False, density_dtype=None, workers=1, cutoff=0):
+                              only_dfj=False, density_dtype=None, workers=1, cutoff=0,
+                              df_factors_lr=None):
     """Return (device, host) working bytes; None disables optional AO reuse.
 
     RI products follow their JAX consumer's device. Libcint work remains on
     the host, including the GPU callback path and three-call allowance.
     Opaque/projected providers retain their original streamed execution.
     """
+    if df_factors_lr is not None:
+        if df_factors is None or only_dfj:
+            return None
+        # The two metrics can have different retained ranks. Charge each
+        # exchange panel independently, including packed or host transfers.
+        full = _scf_operator_reservation(df_factors, with_k=with_k, density_dtype=density_dtype)
+        lr = _scf_operator_reservation(df_factors_lr, with_k=True, density_dtype=density_dtype)
+        return None if full is None or lr is None else (full[0]+lr[0], full[1]+lr[1])
     reserve = 0
     if df_factors is not None:
         try:
@@ -227,10 +236,11 @@ def _scf_operator_reservation(df_factors=None, direct_basis=None, with_k=False,
 
 
 def scf_operator_workspace_bytes(df_factors=None, direct_basis=None, with_k=False,
-                                 only_dfj=False, density_dtype=None, workers=1, cutoff=0):
+                                 only_dfj=False, density_dtype=None, workers=1, cutoff=0,
+                                 df_factors_lr=None):
     """Total method reservation, retaining the existing scalar estimate API."""
     reservation = _scf_operator_reservation(df_factors, direct_basis, with_k,
-        only_dfj, density_dtype, workers, cutoff)
+        only_dfj, density_dtype, workers, cutoff, df_factors_lr)
     return None if reservation is None else sum(reservation)
 
 

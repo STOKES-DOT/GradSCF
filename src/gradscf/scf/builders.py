@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from gradscf.scf.inputs.types import GeometryGradPolicy
+from gradscf.scf.inputs.types import GeometryGradPolicy, validate_df_omega
 from ..data.molecule import MoleculeSpec, parse_molecule_spec
 from ..dft.xc import hybrid_coeff, parse_xc, xc_type
 from ..integrals.basis.cartesian import DEFAULT_GRID_MAX_L
@@ -118,7 +118,7 @@ def complete_restricted_response_inputs(inputs, spec, basis, *, cart=True,
             else:
                 topology, parameters = prepare_basis(spec, basis, cart=False)
             ao_transform = cartesian_to_spherical(topology)
-        names = ("overlap", "hcore", "eri", "eri_pair_matrix", "df_factors",
+        names = ("overlap", "hcore", "eri", "eri_pair_matrix", "df_factors", "df_factors_lr",
                  "direct_basis", "dipole_integrals", "init_density",
                  "init_density_alpha", "init_density_beta", "init_mo_coeff",
                  "init_mo_coeff_alpha", "init_mo_coeff_beta")
@@ -276,9 +276,11 @@ def _build_restricted_reference(
             "Use implicit differential SCF instead."
         )
     nelectron = scf_inputs.nelectron
+    if scf_result is not None and hasattr(scf_inputs, "df_omega"):
+        validate_df_omega(scf_inputs, cfg)
     rks = scf_result
     if rks is None:
-        rks = run_rks_from_integrals(**scf_inputs.as_rks_kwargs(), config=cfg)
+        rks = run_rks_from_integrals(**scf_inputs.as_rks_kwargs(config=cfg), config=cfg)
     if not rks.converged:
         if not (
             jnp.all(jnp.isfinite(rks.mo_coeff))
@@ -410,6 +412,8 @@ def _build_restricted_reference(
         scf_converged=bool(rks.converged),
         scf_cycles=int(rks.cycles),
         eri_lr=getattr(scf_inputs, "eri_lr", None),
+        df_factors_lr=getattr(scf_inputs, "df_factors_lr", None),
+        df_omega=getattr(scf_inputs, "df_omega", None),
         dispersion_energy=getattr(scf_inputs, "dispersion_energy", None),
         range_separated_coefficients=getattr(rks, "range_separated_coefficients", None),
         xc_density_floor=cfg.density_floor,
@@ -526,7 +530,7 @@ def build_restricted_scf_result_from_facade(
         include_ao_laplacian=False,
         verbose=mol.verbose,
     )
-    result = run_rks_fn(**scf_inputs.as_rks_kwargs(), config=rks_config)
+    result = run_rks_fn(**scf_inputs.as_rks_kwargs(config=rks_config), config=rks_config)
     return (result, scf_inputs) if return_inputs else result
 
 
@@ -631,9 +635,11 @@ def _build_unrestricted_reference(
     ao_laplacian = scf_inputs.ao_laplacian
     dipole_integrals = scf_inputs.dipole_integrals
 
+    if scf_result is not None and hasattr(scf_inputs, "df_omega"):
+        validate_df_omega(scf_inputs, cfg)
     uks = scf_result
     if uks is None:
-        uks = run_uks_from_integrals(**scf_inputs.as_uks_kwargs(), config=cfg)
+        uks = run_uks_from_integrals(**scf_inputs.as_uks_kwargs(config=cfg), config=cfg)
     uks_is_traceable = _validate_unrestricted_reference_result(uks)
 
     if orbital_arrays is None:
@@ -723,6 +729,8 @@ def _build_unrestricted_reference(
         scf_converged=bool(uks.converged) if not uks_is_traceable else None,
         scf_cycles=int(uks.cycles) if not uks_is_traceable else None,
         eri_lr=getattr(scf_inputs, "eri_lr", None),
+        df_factors_lr=getattr(scf_inputs, "df_factors_lr", None),
+        df_omega=getattr(scf_inputs, "df_omega", None),
         dispersion_energy=getattr(scf_inputs, "dispersion_energy", None),
         range_separated_coefficients=getattr(uks, "range_separated_coefficients", None),
         xc_spec=xc_spec_resolved,
@@ -814,7 +822,7 @@ def build_unrestricted_scf_result_from_facade(
         init_guess=init_guess, chkfile=chkfile, init_guess_sap_basis=sap_basis,
         init_guess_chkfile_project=init_guess_chkfile_project, verbose=mol.verbose,
         include_dipole_integrals=False, include_ao_laplacian=False)
-    result = run_uks_from_integrals(**scf_inputs.as_uks_kwargs(), config=uks_config)
+    result = run_uks_from_integrals(**scf_inputs.as_uks_kwargs(config=uks_config), config=uks_config)
     return (result, scf_inputs) if return_inputs else result
 
 

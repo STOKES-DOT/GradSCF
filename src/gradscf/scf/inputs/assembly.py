@@ -131,12 +131,17 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
     if recipe.needs_laplacian:
         raise NotImplementedError("This molecular XC assembly requires an implemented density-Laplacian operator.")
     only_dfj = bool(getattr(cfg, "only_dfj", False))
+    auxiliary = getattr(cfg, "auxbasis", None)
     if only_dfj and cfg.jk_backend != "df":
         raise ValueError("only_dfj requires jk_backend='df'.")
-    if only_dfj and getattr(cfg, "auxbasis", None) is None:
+    if only_dfj and auxiliary is None:
         raise ValueError("RI-J/direct-K requires an explicit auxiliary basis.")
-    if rsh is not None and cfg.jk_backend not in {"full", "direct"} and not only_dfj:
-        raise NotImplementedError("Range-separated XC supports native full/direct or explicit RI-J/direct-K.")
+    df_omega = None
+    if rsh is not None and cfg.jk_backend == "df" and not only_dfj:
+        if auxiliary is None or (isinstance(auxiliary, str) and not auxiliary.strip()):
+            raise NotImplementedError(
+                "Range-separated RI exchange requires an explicit auxiliary basis or full/direct J/K.")
+        df_omega = float(rsh.default_omega)
     if grid_ao_backend != "jax":
         raise ValueError("Only grid_ao_backend='jax' is supported")
     if geometry_grad_policy not in {"analytic", "error"}:
@@ -150,7 +155,6 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
     laplacian = xc_kind == "MGGA" if include_ao_laplacian is None else include_ao_laplacian
     needs_grid = xc_kind != "HF"
     fixed_workspace = 0
-    auxiliary = getattr(cfg, "auxbasis", None)
     # Forecast native/RI storage before committing the remaining budget to grids.
     top, params = prepare_basis(spec, basis, cart=cart)
     plan = make_plan(top)
@@ -168,8 +172,11 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
     # Plan the grid and RI together. A large AO cache must not crowd out
     # device-resident RI factors or force an avoidable transfer per SCF step.
     layout = "device"
+    if df_omega is not None and policy is None:
+        from ..execution import ExecutionPlan
+        policy = ExecutionPlan(max_memory=cfg.max_memory, integral_storage=layout)
     managed_ri = auxiliary_nao is not None and policy is not None and (
-        policy.compute_device == "gpu" or policy.integral_storage != "auto")
+        df_omega is not None or policy.compute_device == "gpu" or policy.integral_storage != "auto")
     if integral_device == "gpu":
         from gradscf.integrals._native import register_integrals
         if max(top.angular_momenta) > 4:
@@ -189,15 +196,21 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         channels = 2 if scf_history_matrices > 2 and not spinor else 1
         if policy.mode == "hybrid":
             host_available = workspace_bytes(policy.max_memory, device="cpu")
+            pairs = top.nao*(top.nao+1)//2
+            if df_omega is not None:
+                # The first packed table can still be live on the host while
+                # preparing the second (or transferring the first to GPU).
+                host_available -= 8*auxiliary_nao*pairs
             if geometry_is_traced:
-                pairs = top.nao*(top.nao+1)//2
                 if 8*(3*auxiliary_nao**2 + 3*auxiliary_nao*pairs) > host_available:
                     raise ValueError("CPU RI preparation exceeds the host max_memory budget")
             else:
                 from gradscf.integrals.molecular.host_ri import host_ri_rows
                 host_rows = host_ri_rows(top.nao, aux_top, host_available)
         ri_options = dict(allow_host=allow_host, itemsize=itemsize, spin_channels=channels,
-                          with_k=not only_dfj and abs(recipe.exact_exchange.full_range) > 1.e-14)
+                          range_separated=df_omega is not None,
+                          with_k=not only_dfj and (df_omega is not None or
+                                                   abs(recipe.exact_exchange.full_range) > 1.e-14))
         costs = policy.ri_costs(top.nao, auxiliary_nao, **ri_options)
     elif cfg.jk_backend == "df":
         fixed_workspace = _eri_workspace_bytes(top.nao, cfg, mode=mode, rsh=rsh,
@@ -270,27 +283,34 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         )
     h = kinetic + nuclear
     del kinetic, nuclear
-    full_eri = pair = factors = None
+    full_eri = pair = factors = factors_lr = None
     if cfg.jk_backend == 'df' and auxiliary is not None:
         from gradscf.integrals.molecular.density_fitting import make_auxiliary_plan, unpack_factors
-        ri = (make_auxiliary_plan(top, aux_top) if integral_device == "auto" else
-              make_auxiliary_plan(top, aux_top, integral_device=integral_device))
         if layout == "host" and host_rows is None:
             raise NotImplementedError("Host RI requires fixed hybrid inputs")
-        if host_rows is not None:
-            from gradscf.integrals.molecular.host_ri import HostRIFactors
-            packed = ri.host_factors(params, aux_params, lindep=cfg.df_tol, max_rows=host_rows)
-            factors = (HostRIFactors(packed, top.nao, _owned=True) if layout == "host"
-                       else jax.device_put(packed, s.device))
-            del packed
-        else:
-            fit = ri.geometry_factors if geometry_is_traced else ri.factors
-            factors = fit(params, aux_params, lindep=cfg.df_tol)
-        if layout == "device":
-            factors = unpack_factors(factors, top.nao)
-        if (layout != "host" and policy is not None and policy.mode != "auto"
-                and not isinstance(factors, jax.core.Tracer)):
-            factors = jax.device_put(factors, factors.device)
+
+        def fit(ri):
+            if host_rows is not None:
+                from gradscf.integrals.molecular.host_ri import HostRIFactors
+                packed = ri.host_factors(params, aux_params, lindep=cfg.df_tol, max_rows=host_rows)
+                if layout == "host":
+                    return HostRIFactors(packed, top.nao, _owned=True)
+                table = jax.device_put(packed, s.device)
+            else:
+                evaluate = ri.geometry_factors if geometry_is_traced else ri.factors
+                table = evaluate(params, aux_params, lindep=cfg.df_tol)
+            if layout == "device":
+                table = unpack_factors(table, top.nao)
+            if policy is not None and policy.mode != "auto" and not isinstance(table, jax.core.Tracer):
+                table = jax.device_put(table, table.device)
+            return table
+
+        placement = {} if integral_device == "auto" else dict(integral_device=integral_device)
+        lr_plan = (None if df_omega is None else
+                   make_auxiliary_plan(top, aux_top, omega=df_omega, **placement))
+        factors = fit(make_auxiliary_plan(top, aux_top, **placement))
+        if lr_plan is not None:
+            factors_lr = fit(lr_plan)
         del aux_params
     elif cfg.jk_backend != 'direct':
         if rsh is not None:
@@ -309,7 +329,7 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
     guess_resident = 0
     if isinstance(init_guess, str) and init_guess.lower() == 'atom':
         guess_resident = tree_storage_bytes(
-            spec, context, s, h, full_eri, pair, factors, dipole, ao, ao_deriv1,
+            spec, context, s, h, full_eri, pair, factors, factors_lr, dipole, ao, ao_deriv1,
             ao_laplacian, eri_lr, dispersion_energy, params, direct_inputs,
         )
     initial = make_initial_guess(init_guess=init_guess, dtype=h.dtype, spec=spec,
@@ -325,6 +345,7 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         )
     charge = int(spec.charge)
     common = dict(basis=context.basis, overlap=s, hcore=h, df_factors=factors,
+        df_factors_lr=factors_lr, df_omega=df_omega,
         direct_basis=direct, nuclear_repulsion=spec.nuclear_repulsion,
         coords=context.coords, grid_weights=context.grid_weights,
         ao=ao, ao_deriv1=ao_deriv1, ao_laplacian=ao_laplacian, dipole_integrals=dipole,

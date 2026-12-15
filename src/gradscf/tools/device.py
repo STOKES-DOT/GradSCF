@@ -13,7 +13,7 @@ _DEVICE_ARRAY_FIELDS = (
     "ao", "dipole_integrals", "rep_tensor", "mo_coeff", "mo_occ", "mo_energy",
     "rdm1", "h1e", "overlap_matrix", "fock_matrix", "atom_coords", "atom_charges",
     "ao_deriv1", "ao_laplacian", "hfx_local", "hfx_fxx", "hfx_nu", "pt2_local",
-    "df_factors", "eri_pair_matrix", "eri_ovov", "eri_ovvo", "eri_oovv",
+    "df_factors", "df_factors_lr", "eri_pair_matrix", "eri_ovov", "eri_ovvo", "eri_oovv",
 )
 
 

@@ -45,6 +45,7 @@ class QuadratureGrid:
         "hfx_nu_api",
         "response_df_metadata",
         "range_separated_coefficients",
+        "df_omega",
         "xc_density_floor",
         "xc_spec",
         "max_memory",
@@ -107,6 +108,8 @@ class RestrictedMolecule:
     direct_basis: Any | None = None
     grid_ao: Any | None = None
     max_memory: float = field(default=DEFAULT_MAX_MEMORY_MB, kw_only=True)
+    df_factors_lr: jnp.ndarray | None = field(default=None, kw_only=True)
+    df_omega: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         object.__setattr__(self, "max_memory", validate_memory_mb(self.max_memory))
@@ -122,6 +125,7 @@ class RestrictedMolecule:
         "nocc_beta",
         "xc_spec",
         "range_separated_coefficients",
+        "df_omega",
         "scf_converged",
         "runtime_scf_backend",
         "runtime_scf_options",
@@ -175,6 +179,8 @@ class UnrestrictedMolecule:
     direct_basis: Any | None = None
     grid_ao: Any | None = None
     max_memory: float = field(default=DEFAULT_MAX_MEMORY_MB, kw_only=True)
+    df_factors_lr: jnp.ndarray | None = field(default=None, kw_only=True)
+    df_omega: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         object.__setattr__(self, "max_memory", validate_memory_mb(self.max_memory))

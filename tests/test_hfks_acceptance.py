@@ -194,8 +194,22 @@ def test_incomplete_molecular_categories_fail_before_numerical_preparation(spec,
 @pytest.mark.parametrize('options,reason', [
     (dict(xc='r2scan'), 'meta-GGA'),
     (dict(xc='pbe', collinear='ncol'), 'LDA'),
-    (dict(xc='cam-b3lyp', jk_backend='df', auxbasis='def2-universal-jkfit'), 'RI exchange'),
 ])
 def test_generalized_unsupported_modes_are_not_counted_as_coverage(options, reason):
     with pytest.raises(NotImplementedError, match=reason):
         dft.GKS(_molecule('GKS'), **options).kernel()
+
+
+def test_generalized_cam_b3lyp_ri_matches_paired_unrestricted_closed_shell():
+    pytest.importorskip("jax_xc")
+    mol = gto.M(atom="H 0 0 0; H 0 0 .74", basis="sto-3g", cart=False)
+    results = []
+    for driver in (dft.RKS, dft.UKS, dft.GKS):
+        mf = driver(mol, xc="cam-b3lyp", grids_level=0, init_guess="hcore",
+                    conv_tol=1.e-10, conv_tol_density=1.e-9, conv_tol_grad=1.e-8,
+                    integral_storage="packed").density_fit("weigend").run()
+        assert mf.converged
+        assert mf._scf_inputs.df_factors_lr is not None
+        assert mf._scf_inputs.eri_lr is None and mf._scf_inputs.direct_basis is None
+        results.append(float(mf.e_tot))
+    np.testing.assert_allclose(results, results[0], rtol=0., atol=1.e-9)

@@ -64,15 +64,21 @@ class ExecutionPlan:
         if config.jk_backend == "df" and not explicit:
             missing.append("spectral fitting from full ERI (supply an auxiliary basis)")
         if rsh_preset(config.xc_spec) is not None:
-            from ..integrals.backends.native.autodiff.libintx_jk import cuda_range_available
-            if not cuda_range_available():
-                missing.append("range-separated exchange (rebuild the CUDA integral library)")
+            if explicit and not getattr(config, "only_dfj", False):
+                from ..integrals.backends.native.density_fitting import cuda_ri_range_available
+                if not cuda_ri_range_available():
+                    missing.append("range-separated RI exchange (rebuild the CUDA integral library)")
+            elif config.jk_backend == "direct" or getattr(config, "only_dfj", False):
+                from ..integrals.backends.native.autodiff.libintx_jk import cuda_range_available
+                if not cuda_range_available():
+                    missing.append("range-separated exchange (rebuild the CUDA integral library)")
         if isinstance(init_guess, str) and init_guess.lower() == "atom":
             missing.append("atomic UHF guess")
         if missing:
             raise NotImplementedError("Unsupported strict GPU SCF operations: " + ", ".join(missing))
 
-    def ri_costs(self, nao, naux, *, allow_host=True, itemsize=8, spin_channels=1, with_k=True):
+    def ri_costs(self, nao, naux, *, allow_host=True, itemsize=8, spin_channels=1, with_k=True,
+                 range_separated=False):
         """Choose between complete, triangular and host-resident whitened RI.
 
         Account for the largest simultaneous generation or contraction phase.
@@ -89,17 +95,26 @@ class ExecutionPlan:
             prepare = 0  # Host metric, raw panels and result are budgeted separately.
         elif gpu:
             prepare = ri_whitening_workspace_bytes(naux, pairs)
+        elif range_separated:
+            # The metric may lose rank independently in either fit. Allow
+            # the host eigenspace fallback and a full-width raw panel.
+            prepare = max(8*5*naux**2 + packed, 8*3*naux**2 + 3*packed)
         else:
             prepare = 16*naux**2 + 2*packed
         tile = packed_df_workspace_bytes(nao, naux, itemsize=itemsize, with_k=with_k)
         # The CUDA exchange branch can have both a projection and a layout
         # conversion live. Pure RI-J only needs one pair of auxiliary vectors.
         scratch = (spin_channels + int(gpu))*full if with_k else 2*naux*itemsize
-        costs = {"device": max(prepare, packed + full, full + scratch),
-                 "packed": max(prepare, packed + (spin_channels if with_k else 1)*tile)}
+        # Retain the Coulomb table while fitting the independent LR metric.
+        # JAX may schedule both exchange contractions concurrently.
+        count = 2 if range_separated else 1
+        costs = {"device": max(prepare + (count-1)*full, packed + count*full,
+                               count*(full + scratch)),
+                 "packed": max(prepare + (count-1)*packed,
+                               count*(packed + (spin_channels if with_k else 1)*tile))}
         if self.mode == "hybrid" and allow_host:
             host_tile = packed_df_workspace_bytes(nao, naux, itemsize=itemsize, with_k=with_k, host=True)
-            costs["host"] = (spin_channels if with_k else 1)*host_tile
+            costs["host"] = count*(spin_channels if with_k else 1)*host_tile
         if self.integral_storage == "host" and "host" not in costs:
             raise NotImplementedError("Host RI requires fixed factors and a supported spin layout")
         if self.integral_storage == "auto":
