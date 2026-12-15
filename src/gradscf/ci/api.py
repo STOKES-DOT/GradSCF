@@ -156,11 +156,14 @@ class CI:
         if isinstance(self.reference.nocc, tuple) and overlap_ab is None:
             if not hasattr(self.mf, "mo_coeff"):
                 raise ValueError("An explicit UnrestrictedReference requires overlap_ab")
-            coeff = np.asarray(self.mf.mo_coeff)
+            coeff = jnp.asarray(self.mf.mo_coeff)
             if coeff.ndim == 2:  # ROHF: a common orthonormal spatial frame.
-                overlap_ab = np.eye(coeff.shape[1])
+                overlap_ab = jnp.eye(coeff.shape[1], dtype=coeff.dtype)
             else:
-                overlap_ab = coeff[0].T @ np.asarray(self.mf.reference.overlap_matrix) @ coeff[1]
+                # UHF integral preparation needs no optical response reference.
+                solved = getattr(self.mf, "scf_result", None)
+                overlap = (self.mf.reference if solved is None else solved).overlap_matrix
+                overlap_ab = coeff[0].T @ overlap @ coeff[1]
         return spin_square(vector, self.space, overlap_ab=overlap_ab,
                            max_memory=self.max_memory,
                            reserved_bytes=self._density_reservation(vector))

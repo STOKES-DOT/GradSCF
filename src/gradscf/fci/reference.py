@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import numpy as np
 import jax
 import jax.numpy as jnp
-from gradscf._memory import (array_storage_bytes, resolve_memory_mb, tree_storage_bytes, workspace_bytes)
+from gradscf._memory import (array_device, array_storage_bytes, resolve_memory_mb, tree_storage_bytes, workspace_bytes)
 from gradscf.ao2mo import validate_integrals, transform_integrals
 from gradscf.ao2mo.active import orbital_selection, read_ao_representation, transform_active
 from ..scf.reference import _array_signature, _check_integral_export, reference_state_signature
@@ -99,10 +99,9 @@ def active_reference(source, core, active, *, max_memory=None):
     _check_integral_export(source)
     inputs = source._scf_inputs
     coefficients = jnp.asarray(source.mo_coeff)
-    overlap = np.asarray(inputs.overlap)
-    c = np.asarray(coefficients)
-    if (np.iscomplexobj(c) or not np.isfinite(c).all()
-            or not np.allclose(c.T@overlap@c,np.eye(c.shape[1]),atol=1e-8,rtol=0)):
+    gram = coefficients.T @ inputs.overlap @ coefficients
+    if (jnp.iscomplexobj(coefficients) or not jnp.allclose(
+            gram, jnp.eye(gram.shape[0], dtype=gram.dtype, device=array_device(gram)), atol=1e-8, rtol=0)):
         raise ValueError("FCI requires finite real S-orthonormal orbitals")
     representation = read_ao_representation(inputs, coefficients, max_memory=max_memory, owner=source)
     numerical = (jax.Array,jax.core.Tracer,jax.ShapeDtypeStruct)

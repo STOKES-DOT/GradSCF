@@ -25,9 +25,9 @@ class CC:
     """Ground-state CC with an inherited AO->MO budget in decimal MB.
 
     ``max_memory=None`` inherits the SCF budget or uses the shared default for
-    explicit MO references. Restricted SCF sources retain selected integral
-    blocks and orbital/AO metadata for posthoc consumers, as do UHF SCF sources.
-    Explicit MO and ROHF references retain their original representation.
+    explicit MO references. RHF, UHF and ROHF sources retain selected integral
+    blocks and orbital/AO metadata for subsequent consumers. ROHF uses the same
+    orbitals in both spin channels and the two distinct physical Fock matrices.
     Known source, integral and solver arrays share that budget. Runtime,
     compilation and arbitrary external AD tapes remain outside this array plan.
     """
@@ -99,9 +99,11 @@ class CC:
         cfg = self._config()
         unrestricted = is_unrestricted_source(self.mf)
         from ..scf.facade import RKS, UKS
-        if isinstance(self.mf, (RKS, UKS)):
+        from ..scf.roks import ROKS
+        if isinstance(self.mf, (RKS, UKS, ROKS)):
             from ..ao2mo.scf import prepare_scf_source
-            self.reference = ref = prepare_scf_source(self.mf, max_memory=self.max_memory)
+            self.reference = ref = prepare_scf_source(
+                self.mf, max_memory=self.max_memory, allow_rohf=True)
             paid = jax.tree.leaves((ref.coefficients, ref.focks, ref.reference_energy, ref.ao_kwargs))
             reservation = self._held_bytes(*paid, extra=(t1, t2))
             if unrestricted:

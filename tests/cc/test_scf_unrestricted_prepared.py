@@ -1,4 +1,4 @@
-"""Selected UHF snapshots feed the existing UCC ground/left/property kernels."""
+"""Selected UHF and ROHF snapshots feed UCC ground, left and property kernels."""
 import importlib
 
 import jax
@@ -181,3 +181,39 @@ def test_prepared_ucc_triples_all_diagnostics_and_bad_state_match_raw(frame, alg
     expected = cc.evaluate_triples(hs, gs, bad, nocc=(2, 1), **options)
     assert not actual.valid and not expected.valid
     _trees(actual, expected, atol=3e-12, rtol=3e-9)
+
+
+@pytest.fixture(scope="module")
+def rohf_ri():
+    mol = gto.M(atom="H 0 0 0; H 0 0 1.6; H 1.8 .2 .1", basis="6-31g",
+                spin=1, unit="Bohr", cart=False)
+    mf = scf.ROHF(mol, execution_device="cpu", integral_storage="packed",
+                  max_memory=64., conv_tol=1e-12, conv_tol_density=1e-11,
+                  conv_tol_grad=1e-10, max_cycle=250).density_fit("weigend").run()
+    assert mf.converged
+    return mf
+
+
+@pytest.mark.parametrize("method", [cc.UCCSD, cc.UCCD])
+def test_rohf_ri_uses_selected_spin_blocks(rohf_ri, method, monkeypatch):
+    raw = unrestricted_reference_from_source(rohf_ri)
+    expected = method(raw).run()
+    assert expected.converged
+    if method is cc.UCCSD:
+        correction = expected.ccsd_t(orbital_basis="semicanonical")
+        assert abs(float(correction)) > 1.e-8
+        density = expected.make_rdm1()
+    _forbid_prepare(monkeypatch)
+    with pytest.raises(ValueError, match="budget|memory|resident"):
+        method(rohf_ri, max_memory=.0001).run()
+    actual = method(rohf_ri).run()
+    assert actual.max_memory == 64. and actual.converged
+    assert not hasattr(actual._integrals.vvvv, "shape")
+    _trees(actual.result, expected.result, atol=3.e-10, rtol=3.e-9)
+    if method is cc.UCCSD:
+        _trees(actual.make_rdm1(), density)
+        _trees(actual.lambda_result, expected.lambda_result)
+        with pytest.raises(ValueError, match="canonical"):
+            actual.ccsd_t()
+        np.testing.assert_allclose(actual.ccsd_t(orbital_basis="semicanonical"),
+                                   correction, atol=3.e-11, rtol=0.)

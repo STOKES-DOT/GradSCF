@@ -198,3 +198,18 @@ Examples: [ground state](../../../examples/fci/ground_state.py),
 [model-parameter derivative](../../../examples/fci/response.py),
 [H2 bond stretching](../../../examples/fci/bond_stretch.py).
 See [validation](VALIDATION.md) and [references](REFERENCES.md).
+
+### Repeated open-shell calculations
+
+Molecular FCI on ROHF and spin-adapted CASCI share the same
+common-orbital requirements as CASSCF. With Davidson, compatible
+spaces and solver settings reuse a compiled program. Each call supplies
+the current integrals, core energy and optional CI guess. A change
+in geometry still requires a fresh SCF calculation.
+
+For a three-electron doublet with a converged ROHF driver `mf`,
+`fci.FCI(mf).run()` solves the complete orbital space.
+`mc.CASCI(mf, 3, (2, 1), spin2=1).run()` selects three active
+orbitals. `mc.CASSCF` additionally relaxes orbital rotations
+between different subspaces. The full and active CI energies
+agree for the same doublet when all orbitals are active.
