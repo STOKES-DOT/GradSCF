@@ -1,5 +1,9 @@
 # Static molecular GW-BSE
 
+For the experimental high-spin RO-GW and spin-adapted tensor TDA see
+[X-BSE](XBSE.md). Its reference, spin projection and energy zero differ
+from the conventional `BSE` interface described below.
+
 `gradscf.bse` implements static GW-BSE for finite molecules, real closed-shell
 orbitals or real collinear unrestricted references, with integer occupations. Both TDA and full BSE have matrix-free
 Davidson paths and bounded dense reference paths. Singlet

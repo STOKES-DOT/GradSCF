@@ -93,6 +93,7 @@ have their own reference, solver and response contracts.
 | TDHF/TDDFT | TDA/full response, transition properties and spectra; periodic q=0 response | [Molecular facade](src/gradscf/tdscf), [periodic response](src/gradscf/pbc/tdscf.py) |
 | GW | Molecular G0W0-CD, evGW0, evGW, restricted qsGW/matrix Matsubara scGW; Gamma/k-point GW | [GW](src/gradscf/gw), [scGW](src/gradscf/gw/SCGW.md), [periodic GW](src/gradscf/gw/pbc) |
 | BSE | Static TDA/full optics, singlet/triplet and unrestricted spin-conserving sectors | [BSE](src/gradscf/bse/README.md); molecular reference and screening conventions |
+| RO-GW and X-BSE | Experimental high-spin reference and spin-adapted neutral excitations | [X-BSE](src/gradscf/bse/XBSE.md) with real orbitals and a static TDA kernel |
 | OFDFT | Molecular/periodic Gaussian amplitudes and FFT grids; TF, vW, TF+vW, WT, WGC99, external KEDFs | [OFDFT](src/gradscf/ofdft/README.md); unpolarized density, WT/WGC periodic only |
 | DFPT | Static molecular/periodic KS and OFDFT response; Taylor response series and supported finite-q perturbations | [DFPT](src/gradscf/dfpt/README.md); converged-reference, k-mesh and perturbation contracts |
 | Inverse KS references | RKS/UKS/GKS density targets and local-potential maps; finite-temperature matrix references; fixed-reference functional assessment | [iKS](src/gradscf/dft/iks/README.md); explicit finite-basis reference method, zero-temperature Wu–Yang/coupled inverse-GKS unfinished |

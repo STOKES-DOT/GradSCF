@@ -8,6 +8,8 @@ executed source, numerical gates and hardware.
 
 | Example | Calculation and evidence |
 | --- | --- |
+| [Spin-adapted RO-GW/X-BSE](ro_gw_xbse.py) | Triplet H4, full-frequency QP poles, two orbital starting points, two static kernels and a same-basis FCI check. [Theory and limits](../../src/gradscf/bse/XBSE.md). |
+| [X-BSE fragment separation](xbse_fragments.py) | Two disconnected H3 doublets. Compare additivity of the reference energy after tensor truncation and full CI of the same effective Hamiltonian. |
 | [Reduced-dimensional H2 polarizability](reduced_hydrogen.py) | One H2 wire and one H2 layer, LDA/G0W0/static TDA-BSE with matching finite-part Coulomb boundaries. Same-QP independent-particle controls, signed-v NumPy checks, and line/sheet polarizability. [Plotting](plot_reduced_hydrogen.py), [results and limits](../../reproducibility/ad_showcase/reduced_bse_body/README.md). Eager finite models; no q-cell integration or AD claim. |
 | [Periodic H2 body spectrum](periodic_hydrogen.py) | Small 3D PBE/G0W0 model, followed by complex singlet TDA-BSE with full static OV+VO screening. Independent particles use the same QP energies and KS dipoles. [Plotting](plot_periodic_hydrogen.py), [data and scope](../../reproducibility/ad_showcase/periodic_bse_body/README.md). Body-only, forward-only, per-cell strengths; no material-convergence claim. |
 | [Water electron-vibration baseline](water_ep_coupling.py) | RHF/3-21G, G0W0 and three singlet TDA-BSE states; screened RHF vertices with frozen GW correction and BSE kernel. Zero-temperature linear multiphonon, one-phonon Fan and Fan+DW are separate approximations. [Refreshed results](../../reproducibility/ad_showcase/X15_water_bse_baseline/README.md). |
