@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import time
 from email.parser import BytesParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,6 +37,12 @@ def check_release(tag, release, commit, expected):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def sdist_path(tag, dist, project):
+    if project not in ("gradscf", "gradscf-cuda"):
+        raise ValueError("Expected gradscf or gradscf-cuda")
+    return dist / f"{project.replace('-', '_')}-{tag[1:]}.tar.gz"
 
 
 def payload(path, project, version):
@@ -71,26 +78,25 @@ def download(tag, path, assets):
 def prepare_packages(tag, source, dist, assets):
     dist.mkdir(parents=True)
     for project, directory in (("gradscf", source), ("gradscf-cuda", source / "cuda")):
-        filename = f"{project.replace('-', '_')}-{tag[1:]}.tar.gz"
-        path = dist / filename
+        path = sdist_path(tag, dist, project)
         with TemporaryDirectory() as tmp:
             # Building an sdist does not invoke the native compiler or require JAX headers.
             subprocess.run([sys.executable, "-m", "build", "--sdist", "--no-isolation",
                             "--skip-dependency-check", "--outdir", tmp, directory], check=True)
-            candidate = Path(tmp) / filename
+            candidate = Path(tmp) / path.name
             files = payload(candidate, project, tag[1:])
-            if filename in assets:
+            if path.name in assets:
                 download(tag, path, assets)
                 if files != payload(path, project, tag[1:]):
-                    raise ValueError(f"Existing {filename} differs from tagged sources")
+                    raise ValueError(f"Existing {path.name} differs from tagged sources")
             else:
                 path.write_bytes(candidate.read_bytes())
 
 
 def manifests(tag, bundle, assets):
     dist = bundle / "packages"
-    core = dist / f"gradscf-{tag[1:]}.tar.gz"
-    plugin = dist / f"gradscf_cuda-{tag[1:]}.tar.gz"
+    core = sdist_path(tag, dist, "gradscf")
+    plugin = sdist_path(tag, dist, "gradscf-cuda")
 
     def url(path):
         return f"{DOWNLOAD}/{tag}/{path.name}#sha256={digest(path)}"
@@ -121,9 +127,9 @@ def manifests(tag, bundle, assets):
 
 
 def missing_files(tag, bundle, assets):
-    packages = sorted((bundle / "packages").iterdir())
-    names = [f"{name}-{tag[1:]}.tar.gz" for name in ("gradscf", "gradscf_cuda")]
-    if [p.name for p in packages] != names:
+    dist = bundle / "packages"
+    packages = [sdist_path(tag, dist, project) for project in ("gradscf", "gradscf-cuda")]
+    if sorted(dist.iterdir()) != packages:
         raise ValueError("Expected only the two version-matched GradSCF sdists")
     # Upload sdists first. A retry must never find a published hash for a missing archive.
     missing = []
@@ -138,20 +144,44 @@ def missing_files(tag, bundle, assets):
     return missing
 
 
-def check_pypi(tag, dist):
-    for project in ("gradscf", "gradscf-cuda"):
-        try:
-            with urlopen(f"https://pypi.org/pypi/{project}/{tag[1:]}/json", timeout=30) as response:
-                files = json.load(response)["urls"]
-        except HTTPError as exc:
-            if exc.code == 404:
-                continue
-            raise
-        for file in files:
-            if file["packagetype"] == "sdist":
-                path = dist / f"{project.replace('-', '_')}-{tag[1:]}.tar.gz"
-                if file["filename"] != path.name or file["digests"]["sha256"] != digest(path):
-                    raise ValueError(f"Different sdist already on PyPI for {project}")
+def published(tag, dist, project):
+    path = sdist_path(tag, dist, project)
+    try:
+        with urlopen(f"https://pypi.org/pypi/{project}/{tag[1:]}/json", timeout=30) as response:
+            files = json.load(response)["urls"]
+    except HTTPError as exc:
+        if exc.code == 404:
+            return False
+        raise
+    for file in files:
+        if file["packagetype"] != "sdist":
+            continue
+        if (file.get("yanked") or file["filename"] != path.name
+                or file["digests"]["sha256"] != digest(path)):
+            raise ValueError(f"Conflicting or yanked sdist on PyPI for {project}")
+        return True
+    return False
+
+
+def stage_pypi(tag, dist, project, destination):
+    path = sdist_path(tag, dist, project)
+    if project == "gradscf-cuda" and not published(tag, dist, "gradscf"):
+        raise ValueError(f"Publish gradscf {tag} on PyPI before gradscf-cuda")
+    # A fresh directory prevents unrelated files from reaching the publisher.
+    destination.mkdir()
+    if published(tag, dist, project):
+        print(f"{path.name} already matches PyPI")
+    else:
+        (destination / path.name).write_bytes(path.read_bytes())
+
+
+def confirm_pypi(tag, dist, project):
+    for delay in (0, 3, 6, 12, 24, 45):
+        time.sleep(delay)
+        if published(tag, dist, project):
+            print(f"Verified {project} {tag} on PyPI against the GitHub release")
+            return
+    raise RuntimeError(f"PyPI has no sdist for {project} {tag}")
 
 
 def release_assets(tag, commit, expected):
@@ -162,10 +192,19 @@ def release_assets(tag, commit, expected):
 
 
 def main():
-    operation, tag, expected = sys.argv[1:]
-    if operation not in ("prepare", "upload", "verify"):
-        raise ValueError("Expected prepare, upload or verify")
+    operation, tag, *args = sys.argv[1:]
     check_tag(tag)
+    bundle = Path("bundle")
+    if operation == "confirm":
+        project, = args
+        confirm_pypi(tag, bundle / "packages", project)
+        return
+    if operation == "stage":
+        expected, project = args
+    elif operation in ("prepare", "upload"):
+        expected, = args
+    else:
+        raise ValueError("Expected prepare, upload, stage or confirm")
     commit = subprocess.check_output(
         ["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"], text=True).strip()
     if operation == "prepare" and not expected:
@@ -175,7 +214,6 @@ def main():
     if commit not in mainline:
         raise ValueError("Tag must point to a main branch commit")
     assets = release_assets(tag, commit, expected)
-    bundle = Path("bundle")
     if operation == "prepare":
         with TemporaryDirectory() as tmp:
             with subprocess.Popen(["git", "archive", commit], stdout=subprocess.PIPE) as git:
@@ -192,10 +230,10 @@ def main():
             subprocess.run(["gh", "release", "upload", tag, "-R", REPO, path], check=True)
         if missing_files(tag, bundle, release_assets(tag, commit, expected)):
             raise ValueError("Release is incomplete")
-    if operation == "verify":
+    if operation == "stage":
         if missing:
             raise ValueError("Release files are missing")
-        check_pypi(tag, bundle / "packages")
+        stage_pypi(tag, bundle / "packages", project, Path("pypi-dist"))
     print(f"{tag} at {commit} | {operation} | {len(missing)} new release files")
 
 
