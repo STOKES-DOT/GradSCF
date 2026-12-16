@@ -7,8 +7,9 @@ from threading import RLock
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
-from gradscf.io._hooks import recorded
+from gradscf.io._hooks import end_stage, recorded, recording, tracing
 from gradscf._cache import array_cache, static_controls
 from gradscf._memory import (
     compiled_memory_mb, resolve_memory_mb, tree_storage_bytes, validate_memory_mb, workspace_bytes,
@@ -118,12 +119,21 @@ class CASCI:
         return False if self.result is None else self.result.converged
 
     @recorded("mc")
-    def run(self, *, ci0=None):
-        """Solve in the supplied MO frame and store an independent result."""
+    def run(self, *, ci0=None, restart=None, key=None):
+        """Solve in the supplied frame, optionally warming CASSCF from a path or Snapshot.
+
+        A restart restores both MO and CI guesses for the same molecule, basis,
+        spin sector and ordered core/active space. Select an archive entry with key.
+        """
         from gradscf.scf.facade import RKS
         from gradscf.scf.roks import ROKS
 
         self.result = None
+        self.iteration_history = {}
+        if restart is None and key is not None:
+            raise ValueError("A restart archive is required with key")
+        if restart is not None and (not isinstance(self, CASSCF) or ci0 is not None or tracing()):
+            raise ValueError("CASSCF restart requires an eager call without ci0")
         mf = self.mf
         if not isinstance(mf, (RKS, ROKS)) or str(mf.xc).strip().lower() != "hf":
             raise TypeError("CASCI and CASSCF require a common-orbital RHF or ROHF source")
@@ -135,8 +145,6 @@ class CASCI:
         s = jnp.asarray(inputs.overlap)
         if c.ndim != 2 or jnp.iscomplexobj(c):
             raise ValueError("HF source must have real common spatial orbitals")
-        if not jnp.allclose(c.T @ s @ c, jnp.eye(c.shape[1], dtype=c.dtype, device=c.device), atol=1e-8, rtol=0):
-            raise ValueError("HF orbitals must be S-orthonormal")
         ncore, unpaired = divmod(int(mf.mol.nelectron) - sum(self.nelecas), 2)
         if ncore < 0 or unpaired:
             raise ValueError("nelecas must leave a nonnegative even number of nonactive electrons")
@@ -149,7 +157,12 @@ class CASCI:
             raise ValueError("active orbital count must equal ncas")
         external = tuple(p for p in range(c.shape[1]) if p not in core and p not in active)
         space = _facade_csf_space(self.ncas, self.nelecas, self.spin2, max_memory=self.max_memory)
+        if restart is not None:
+            c, ci0 = self._warm_start(restart, key, c, space, core, active)
+        if not jnp.allclose(c.T @ s @ c, jnp.eye(c.shape[1], dtype=c.dtype, device=c.device), atol=1e-8, rtol=0):
+            raise ValueError("Initial orbitals must be S-orthonormal")
         ao = read_ao_representation(inputs, c, max_memory=self.max_memory, owner=mf)
+        end_stage("active_space", c, s, ci0)
         state, c, gradient = self._solve(
             s, inputs.hcore, c, inputs.nuclear_repulsion, space, core, active, ao, ci0,
         )
@@ -158,7 +171,16 @@ class CASCI:
             core, active, external, state.ci_residual, gradient,
             bool(state.converged), state.gap, state.iterations, bool(state.response_valid),
         )
+        self._source_key = self._snapshot_key()
         return self
+
+    def _snapshot_key(self):
+        return (id(self.mf.scf_result), self.ncas, tuple(self.nelecas), self.spin2)
+
+    def _check_source(self):
+        self.mf._check_reference_source()
+        if self._snapshot_key() != self._source_key:
+            raise RuntimeError("Multireference source or spin sector changed; run again")
 
     def _solve(self, s, h, c, enuc, space, core, active, ao, ci0):
         hcas, gcas, core_energy = transform_active(
@@ -203,12 +225,13 @@ def _casscf_program(space):
     from .orbitals import solve_casscf
 
     def run(s, h, c, enuc, ao, ci0, *, core, active, config, max_cycle, conv_tol,
-            conv_tol_grad, max_memory):
+            conv_tol_grad, max_memory, record_history):
         return solve_casscf(s, h, c, enuc, space, core=core, active=active, config=config,
             ci0=ci0, max_cycle=max_cycle, conv_tol=conv_tol, conv_tol_grad=conv_tol_grad,
-            max_memory=max_memory, **ao)
+            max_memory=max_memory, _record_history=record_history, **ao)
 
-    keys = ("core", "active", "config", "max_cycle", "conv_tol", "conv_tol_grad", "max_memory")
+    keys = ("core", "active", "config", "max_cycle", "conv_tol", "conv_tol_grad", "max_memory",
+            "record_history")
     return run, jax.jit(run, static_argnames=keys)
 
 
@@ -222,13 +245,45 @@ class CASSCF(CASCI):
         self.conv_tol = conv_tol
         self.conv_tol_grad = conv_tol_grad
 
+    def _warm_start(self, restart, key, c, space, core, active):
+        from gradscf.io import Snapshot, load
+        from gradscf.io.scf import fingerprint
+
+        if isinstance(restart, Snapshot):
+            if key is not None:
+                raise ValueError("Specify key only when restarting from an archive path")
+            saved = restart
+        else:
+            try:
+                saved = load(restart, key=key, arrays=("mo_coeff", "ci_coeff", "core", "active"))
+            except KeyError as exc:
+                raise ValueError("Missing CASSCF restart record or arrays") from exc
+        expected = dict(fingerprint=fingerprint(self.mf, self.mf._spec()), converged=True,
+                        ncas=self.ncas, nelecas=self.nelecas, spin2=self.spin2, csf_count=space.size)
+        if (saved.method != "CASSCF"
+                or any(not np.array_equal(saved.fields.get(k), v) for k, v in expected.items())
+                or not np.array_equal(saved.arrays.get("core"), core)
+                or not np.array_equal(saved.arrays.get("active"), active)):
+            raise ValueError("CASSCF restart requires a converged state with matching fingerprint, spin and active space")
+        mo, ci = (np.asarray(saved.arrays.get(k)) for k in ("mo_coeff", "ci_coeff"))
+        if (mo.shape != c.shape or ci.shape != (space.size,)
+                or any(a.dtype.kind != "f" or not np.isfinite(a).all() for a in (mo, ci))
+                or not np.isclose(np.linalg.norm(ci), 1., atol=1e-8, rtol=0)):
+            raise ValueError("Invalid CASSCF restart orbital frame or CI coefficients")
+        return jnp.asarray(mo, dtype=c.dtype, device=c.device), jnp.asarray(ci, dtype=c.dtype, device=c.device)
+
     def _solve(self, s, h, c, enuc, space, core, active, ao, ci0):
         # Device-dependent budget planning runs while tracing the loop.
         with jax.default_device(c.device):
             eager, compiled = _casscf_program(space)
             options = dict(core=core, active=active, config=self.config, max_cycle=self.max_cycle,
                            conv_tol=self.conv_tol, conv_tol_grad=self.conv_tol_grad,
-                           max_memory=compiled_memory_mb(self.max_memory, c.device))
+                           max_memory=compiled_memory_mb(self.max_memory, c.device),
+                           record_history=recording(self))
             solve = compiled if static_controls(*options.values()) else eager
             state = solve(s, h, c, enuc, ao, ci0, **options)
+        if options["record_history"]:
+            state, history = state
+            cycles, history = jax.device_get((state.iterations, history))
+            self.iteration_history = {k: v[:int(cycles)] for k, v in history.items()}
         return state, state.mo_coeff, state.orbital_gradient

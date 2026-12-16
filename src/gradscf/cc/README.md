@@ -68,6 +68,28 @@ All occupied electrons, including frozen ones, contribute to the reference
 Fock matrix and HF energy. Amplitudes live only in the active space. Freezing
 all excitations returns the reference energy with empty/zero amplitudes.
 
+## Recording and amplitude warm starts
+
+```python
+from gradscf import io
+
+with io.record("cc-run", save="restart", verbose=4) as job:
+    model = cc.CCSD(mf).run()
+key = job.records[-1].key
+warm = cc.CCSD(mf).run(restart="cc-run/results.h5", key=key)
+```
+
+The recorded `model.iteration_history` contains total and correlation energies
+in Hartree, absolute energy changes and packed residual infinity norms after
+each update. The first change uses the initial guess. The solver reuses its
+convergence monitors and emits the history after the solve.
+
+`restart` accepts an archive path or an `io.load` snapshot. It requires
+converged T amplitudes for the same method, frozen space and orbital frame.
+Spin blocks are restored separately. DIIS starts fresh, and the new solve
+checks its own convergence. To supply amplitudes explicitly use
+`model.kernel(t1=t1, t2=t2)` without `restart`.
+
 ## Functional JAX interface
 
 ```python

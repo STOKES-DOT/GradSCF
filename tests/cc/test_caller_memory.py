@@ -131,7 +131,8 @@ def _native_frame():
                                max_memory=32., vvvv=mode) for mode in ('dense', 'direct'))
 
 
-def test_native_ground_uses_actual_reduced_phase_capacities(monkeypatch):
+@pytest.mark.parametrize("record_history", [False, True])
+def test_native_ground_uses_actual_reduced_phase_capacities(monkeypatch, record_history):
     from dataclasses import replace
     from gradscf.cc.ground import linear_config
     from gradscf.solvers.memory import plan_linear
@@ -149,15 +150,16 @@ def test_native_ground_uses_actual_reduced_phase_capacities(monkeypatch):
         raise Captured
     monkeypatch.setattr(owner, 'solve_nonlinear', capture)
     with pytest.raises(Captured):
-        cc.run_cc_from_integrals(data, config=cfg, max_memory=32.)
+        cc.run_cc_from_integrals(data, config=cfg, max_memory=32., return_history=record_history)
     initial, wide = records[-1]
     _, working = plan_linear(initial.size, initial.dtype,
         replace(linear_config(cfg), restart=8), 32.,
         operator_min_bytes=wide['operator_min_bytes'])
-    required = wide['reserved_bytes']+3*initial.size*initial.dtype.itemsize+working
+    history_bytes = cfg.max_cycle * 3 * initial.dtype.itemsize if record_history else 0
+    required = wide['reserved_bytes']+history_bytes+3*initial.size*initial.dtype.itemsize+working
     memory = (int(np.ceil(required*1.25))+16)/1_000_000
     with pytest.raises(Captured):
-        cc.run_cc_from_integrals(data, config=cfg, max_memory=memory)
+        cc.run_cc_from_integrals(data, config=cfg, max_memory=memory, return_history=record_history)
     _, narrow = records[-1]
     assert narrow['max_memory'] == memory
     assert narrow['linear_config'].restart < min(initial.size, cfg.adjoint_restart)

@@ -7,6 +7,17 @@ from ..tools.jax_runtime import tracing
 
 _current = ContextVar("gradscf_record", default=None)
 _running = ContextVar("gradscf_running", default=())
+_stages = ContextVar("gradscf_stages", default=None)
+
+
+def end_stage(name, *values):
+    """Split an eager profile at an existing numerical boundary."""
+    stages = _stages.get()
+    if stages is None or tracing():
+        return
+    import jax
+    jax.block_until_ready(values)
+    stages[name] = perf_counter()
 
 
 def recording(obj):
@@ -59,16 +70,19 @@ def recorded(family):
             if job is None or id(self) in _running.get() or tracing():
                 return fn(*args, **kwargs)
             token = _running.set((*_running.get(), id(self)))
+            stages = {} if job.profile == "detailed" else None
+            scope = _stages.set(stages)
             try:
                 start = perf_counter()
                 try:
                     value = fn(*args, **kwargs)
                 except Exception as exc:
-                    job.failure(family, exc)
+                    job.failure(family, exc, obj=self)
                     raise
-                job.capture(family, self, value, start)
+                job.capture(family, self, value, start, stages)
                 return value
             finally:
+                _stages.reset(scope)
                 _running.reset(token)
 
         call.io_family = family
@@ -80,3 +94,17 @@ def training_event(trainer, record):
     job = _session(trainer)
     if job is not None and not tracing():
         job.training(record, final=trainer.steps == trainer._end_step)
+
+
+def training_step(step, state, data, gradient_step):
+    """Observe only the existing differentiated update, never the final evaluation."""
+    job = _current.get()
+    if job is None or job.ad_verbose < 5:
+        return step(state, data)
+    with job._observe_adjoint() as adjoints:
+        output = step(state, data)
+    for solve in adjoints:
+        job._record("adjoint", solve["solver"],
+                    dict(solve, source="Trainer", gradient_step=gradient_step,
+                         attempted_step=gradient_step + 1), {})
+    return output

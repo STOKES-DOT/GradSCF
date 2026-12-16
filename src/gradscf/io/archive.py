@@ -1,10 +1,14 @@
 """Versioned host snapshots. Only data arrays and scalar metadata cross this boundary."""
 from dataclasses import dataclass, field
+from math import prod
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
+
+
+_TRANSFER_BYTES = 16 * 1024**2
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,19 @@ def _open(path, mode):
     return h5py.File(path, mode)
 
 
+def _write_blocks(dataset, value, prefix=()):
+    """Keep trailing dimensions whole while they fit, then split one axis."""
+    axis = len(value.shape) - 1
+    width = max(1, _TRANSFER_BYTES // max(value.dtype.itemsize, dataset.dtype.itemsize))
+    while axis and value.shape[axis] <= width:
+        width //= value.shape[axis]
+        axis -= 1
+    for leading in np.ndindex(value.shape[:axis]):
+        for start in range(0, value.shape[axis], width):
+            index = leading + (slice(start, start + width),)
+            dataset[prefix + index] = np.asarray(value[index])
+
+
 def _put(group, name, value):
     if value is None:
         return
@@ -50,13 +67,19 @@ def _put(group, name, value):
     if isinstance(value, str):
         group[name] = value
         return
-    # Bound temporary device-to-host copies even for opted-in large amplitudes.
-    size = getattr(value, "nbytes", 0)
-    if size > 16 * 1024**2 and value.ndim:
+    # Spin channels retain their leading axis without stacking device arrays.
+    if isinstance(value, (list, tuple)) and value:
+        shape = getattr(value[0], "shape", None)
+        if shape and all(getattr(v, "shape", None) == shape for v in value):
+            dtype = np.result_type(*(v.dtype for v in value))
+            if len(value) * prod(shape) * dtype.itemsize > _TRANSFER_BYTES:
+                dataset = group.create_dataset(name, (len(value), *shape), dtype=dtype, chunks=True)
+                for channel, block in enumerate(value):
+                    _write_blocks(dataset, block, (channel,))
+                return
+    if getattr(value, "nbytes", 0) > _TRANSFER_BYTES and value.shape:
         dataset = group.create_dataset(name, value.shape, dtype=value.dtype, chunks=True)
-        block = max(1, (16 * 1024**2 * len(value)) // size)
-        for start in range(0, len(value), block):
-            dataset[start:start + block] = np.asarray(value[start:start + block])
+        _write_blocks(dataset, value)
     else:
         group[name] = np.asarray(value)
 

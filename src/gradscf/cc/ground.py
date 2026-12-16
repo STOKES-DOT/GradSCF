@@ -25,13 +25,14 @@ def linear_config(config):
 
 def run_cc(
     h1, eri, *, nocc, nuclear_repulsion=0.0, frozen=None, config=None, t1=None, t2=None,
-    max_memory=None, reserved_bytes=0
+    max_memory=None, reserved_bytes=0, return_history=False
 ):
     """Solve a restricted model in static active space, with implicit response.
 
     Occupied orbitals precede virtuals. CCSD permits real noncanonical blocks;
     the conventional (T) correction separately requires a canonical reference.
     Zero/small denominators are diagnosed rather than silently regularized.
+    With return_history, return (CCResult, padded iteration rows) as in solve_nonlinear.
     """
     reserved_bytes = preparation_reservation(lambda a, b: prepare_integrals(a, b,
         nocc=nocc, nuclear_repulsion=nuclear_repulsion, frozen=frozen),
@@ -40,10 +41,12 @@ def run_cc(
         h1, eri, nocc=nocc, nuclear_repulsion=nuclear_repulsion, frozen=frozen
     )
     return run_cc_from_integrals(ints, config=config, t1=t1, t2=t2,
-                                max_memory=max_memory, reserved_bytes=reserved_bytes)
+                                max_memory=max_memory, reserved_bytes=reserved_bytes,
+                                return_history=return_history)
 
 
-def _prepare_ground(ints, cfg, t1, t2, max_memory, reserved_bytes, *, preview=False):
+def _prepare_ground(ints, cfg, t1, t2, max_memory, reserved_bytes, *, preview=False,
+                    return_history=False):
     """Prepare the same initial state and phase budgets for planning or solving."""
     provided = (t1, t2) if max_memory is not None else ()
     no, nv = ints.nocc, ints.nvir
@@ -88,7 +91,7 @@ def _prepare_ground(ints, cfg, t1, t2, max_memory, reserved_bytes, *, preview=Fa
     numerical = NonlinearConfig(
         maxiter=cfg.max_cycle, residual_tol=cfg.residual_tol,
         energy_tol=cfg.conv_tol, diis_space=cfg.diis_space,
-        diis_start=cfg.diis_start_cycle, damping=cfg.damping)
+        diis_start=cfg.diis_start_cycle, damping=cfg.damping, record_history=return_history)
     ints, numerical, response, budget = ground_budget(ints, initial,
         (provided, t1, t2, d1, d2, ones, diagonal, safe_diagonal), numerical, linear_config(cfg),
         max_memory, reserved_bytes, no, nv, cfg.method)
@@ -122,7 +125,7 @@ def _solve_ground(ints, initial, safe_diagonal, valid, *, space, config,
 
 
 def run_cc_from_integrals(ints, *, config=None, t1=None, t2=None,
-                          max_memory=None, reserved_bytes=0):
+                          max_memory=None, reserved_bytes=0, return_history=False):
     """Solve a restricted model from prepared blocks using the shared CC body.
 
     The caller owns the integral snapshot and all reference/frozen-space
@@ -132,15 +135,17 @@ def run_cc_from_integrals(ints, *, config=None, t1=None, t2=None,
     cfg = CCConfig() if config is None else config
     (space, initial, safe_diagonal, minimum, valid,
      ints, numerical, response, budget) = _prepare_ground(
-         ints, cfg, t1, t2, max_memory, reserved_bytes)
+         ints, cfg, t1, t2, max_memory, reserved_bytes, return_history=return_history)
     solved = _solve_ground(
         ints, initial, safe_diagonal, valid, space=space,
         config=numerical, linear_config=response,
         **budget,
     )
+    if return_history:
+        solved, history = solved
     t1, t2 = space.unpack(solved.solution)
     ecorr = correlation_energy(t1, t2, ints, model=cfg.method)
-    return CCResult(
+    result = CCResult(
         ints.reference_energy + ecorr,
         ecorr,
         ints.reference_energy,
@@ -153,3 +158,4 @@ def run_cc_from_integrals(ints, *, config=None, t1=None, t2=None,
         minimum,
         jnp.asarray(METHODS.index(cfg.method), dtype=jnp.int32),
     )
+    return (result, history) if return_history else result

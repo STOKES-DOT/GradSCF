@@ -29,6 +29,7 @@ import numpy as np
 from gradscf.integrals.molecular.factorization import eri_pair_matrix_to_df_factors
 from .g0w0 import g0w0_cd_restricted, _run_g0w0_numerics, _mo_factors, _requested_orbitals, _window_indices
 from .evgw import evgw_cd_restricted
+from ._iterations import run_driver
 from .integrals import _integral_device
 from ..scf.reference import reference_state_signature, _array_signature
 from .._memory import DEFAULT_MAX_MEMORY_MB
@@ -142,6 +143,7 @@ class GW:
         self.mo_coeff = mf.mo_coeff
         self.mo_occ = getattr(mf, "mo_occ", None)
         self.converged = None
+        self.iteration_history = {}
         self.result = None
         self._source_key = None
         self._ao_factors = None
@@ -391,6 +393,7 @@ class GW:
 
     @recorded("gw")
     def kernel(self, orbs: Sequence[int] | None = None):
+        self.iteration_history = {}
         self.result = None
         self.converged = False
         self._source_key = None
@@ -451,7 +454,7 @@ class GW:
                 nw=self.nw, max_iter=self.max_cycle, tol=self.conv_tol)
             if self.method == "qsgw":
                 from .qsgw import qsgw_cd_restricted
-                res = qsgw_cd_restricted(**common, eta=self.eta, damping=self.damp,
+                res = run_driver(self, qsgw_cd_restricted, **common, eta=self.eta, damping=self.damp,
                     max_memory=self.max_memory, reserved_bytes=extra, screening_config=self.screening_config,
                     retarded_config=self.retarded_config)
                 # The driver certifies the entire static-Hamiltonian spectrum.
@@ -464,7 +467,7 @@ class GW:
                     screening_virtual=tuple(range(nocc, nmo)))
             else:
                 from .scgw import scgw_matsubara_restricted
-                res = scgw_matsubara_restricted(**common, beta=self.beta, grid=self.scgw_grid,
+                res = run_driver(self, scgw_matsubara_restricted, **common, beta=self.beta, grid=self.scgw_grid,
                     max_memory=self.max_memory if self.scgw_grid is not None else None,
                     reserved_bytes=extra if self.scgw_grid is not None else 0,
                     mixing=self.mixing, nuclear_repulsion=result.nuclear_repulsion)
@@ -512,7 +515,7 @@ class GW:
                             update_w=self.method == "evgw")
         from .._memory import array_device
         with jax.default_device(array_device(result.mo_energy)):
-            res = driver(
+            res = run_driver(self, driver,
                 mo_energy=result.mo_energy,
                 mo_coeff=result.mo_coeff,
                 nocc=nocc,

@@ -57,6 +57,8 @@ def collect(family, obj, level, output=None):
     else:
         data = _select(result, "converged method n_iter nw beta chemical_potential correlation_energy "
                        "total_energy fixed_point_residual particle_number_error starting_point frequency")
+        if family == "gw" and hasattr(obj, "method"):
+            data.setdefault("method", obj.method)
         if family == "rogw":
             name = "RO-GW"
             data["qp_energy"] = result.qp_energy

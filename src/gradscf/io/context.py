@@ -12,6 +12,7 @@ import numpy as np
 from . import archive, logger, methods, scf
 from ._hooks import _current, tracing
 from .archive import Snapshot, write_snapshot
+from .davidson import davidson
 from .derivatives import DerivativeRecorder
 
 
@@ -71,6 +72,20 @@ def _completed(data):
     return all(np.all(data[k]) for k in ("valid", "converged") if k in data)
 
 
+def _history(family, obj):
+    if family == "scf":
+        return scf.history(obj)
+    if family not in ("cc", "mc", "gw"):
+        return {}
+    raw = getattr(obj, "iteration_history", None)
+    if not raw:
+        return {}
+    data = {k: np.asarray(v) for k, v in jax.device_get(raw).items()}
+    if any(v.ndim != 1 for v in data.values()) or len({v.size for v in data.values()}) != 1:
+        raise ValueError("Iteration histories must contain equal-length scalar columns")
+    return data
+
+
 def _snapshot(obj, level):
     if tracing():
         raise RuntimeError("Save results outside JAX transformations")
@@ -82,9 +97,12 @@ def _snapshot(obj, level):
         _check_scf_energy(obj, obj.scf_result.total_energy)
     elif family != "scf" and getattr(obj, "result", None) is None and family != "pbc_td":
         raise ValueError("Run the calculation before saving a result")
+    elif family == "cc" and obj.converged:
+        obj._ready()
+    elif family == "mc":
+        obj._check_source()
     method, fields, arrays, extra = methods.collect(family, obj, level)
-    return Snapshot(f"{family}_0001", method, _host(fields), arrays | extra,
-                    scf.history(obj) if family == "scf" else {})
+    return Snapshot(f"{family}_0001", method, _host(fields), arrays | extra, _history(family, obj))
 
 
 def save(path, obj, *, level="restart"):
@@ -103,15 +121,20 @@ def summary(obj):
 
 class Recording(DerivativeRecorder):
     """Isolated, append-only event stream and optional archive for one calculation."""
+    davidson = davidson
+
     def __init__(self, directory, *, verbose=4, ad_verbose=None, save="summary", checkpoint=None,
                  timings=True, memory=False, callback=None, output=None, log_interval=1,
-                 log_mode="buffered"):
+                 log_mode="buffered", profile=None):
         self.directory = Path(directory) if directory is not None else None
         self.verbose = verbose
         self.ad_verbose = verbose if ad_verbose is None else ad_verbose
         self.save = _level(save)
         self.checkpoint = _level(checkpoint or "none")
-        self.timings, self.memory = timings, memory
+        self.profile = ("basic" if timings else "off") if profile is None else profile
+        if self.profile not in ("off", "basic", "detailed"):
+            raise ValueError("profile must be off, basic or detailed")
+        self.timings, self.memory = self.profile != "off", memory
         self.callback = callback
         self.output = output
         if not isinstance(log_interval, int) or log_interval < 1:
@@ -143,7 +166,8 @@ class Recording(DerivativeRecorder):
                 with (root / "manifest.json").open("x", encoding="utf-8") as stream:
                     stream.write(logger.encode(dict(schema=1, energy_unit="Ha", length_unit="bohr",
                                                    jax_version=jax.__version__, x64=jax.config.x64_enabled,
-                                                   save=self.save, timings=self.timings, memory=self.memory,
+                                                   save=self.save, timings=self.timings, profile=self.profile,
+                                                   memory=self.memory,
                                                    checkpoint=self.checkpoint)) + "\n")
                 self._log = stack.enter_context((root / "calculation.log").open("x", encoding="utf-8"))
                 self._events = stack.enter_context((root / "events.jsonl").open("x", encoding="utf-8"))
@@ -174,8 +198,15 @@ class Recording(DerivativeRecorder):
             with Path(self.output).open("a", encoding="utf-8") as stream:
                 print(text, file=stream, flush=True)
 
-    def failure(self, method, exc):
-        self._event(dict(event="error", method=method, error=type(exc).__name__, message=str(exc)),
+    def failure(self, method, exc, *, obj=None):
+        header = dict(method=method)
+        if method == "gw" and obj is not None and getattr(obj, "iteration_history", None):
+            # Preserve a nonconverging trajectory without promoting it to an
+            # archive result or replacing a previously valid checkpoint.
+            header.update(key=self._next_key(method), parent_id=self._parent(method, obj),
+                          method=obj.method)
+            self._cycles(method, header, _history(method, obj))
+        self._event(dict(header, event="error", error=type(exc).__name__, message=str(exc)),
                     f"{method} failed with {type(exc).__name__} {exc}", 1)
 
     def training(self, fields, *, final):
@@ -195,7 +226,7 @@ class Recording(DerivativeRecorder):
                 return known[1]
         return None
 
-    def capture(self, family, obj, output, start):
+    def capture(self, family, obj, output, start, stages=None):
         if family == "scf" and self.preview is not None:
             jax.effects_barrier()
         standalone = getattr(obj, "chkfile", None) if family not in ("rogw", "xbse") else None
@@ -203,10 +234,18 @@ class Recording(DerivativeRecorder):
         level = max(self.save, self.checkpoint, "restart" if standalone else "none", key=levels.index)
         method, fields, arrays, extra = methods.collect(family, obj, level, output)
         payload = {"none": {}, "summary": {}, "restart": arrays, "full": arrays | extra}
-        history = scf.history(obj) if family == "scf" else {}
+        history = _history(family, obj)
         if self.timings:
             jax.block_until_ready((fields, output))
-            fields["wall_seconds"] = perf_counter() - start
+            end = perf_counter()
+            fields["wall_seconds"] = end - start
+            if stages:
+                fields["timing_kind"] = "synchronized_host_stages"
+                stages[family + "_solve"] = end
+                previous = start
+                for label, timestamp in stages.items():
+                    fields[f"stage_{label}_seconds"] = timestamp - previous
+                    previous = timestamp
         if self.memory:
             fields.update(_memory_stats((fields, output)))
         item = self._record(family, method, fields, payload[self.save], history, self._parent(family, obj))
@@ -225,9 +264,26 @@ class Recording(DerivativeRecorder):
                 write_snapshot(self.directory / "checkpoints" / (item.key + ".chk"),
                                replace(item, arrays=payload[self.checkpoint]))
 
-    def _record(self, family, method, fields, arrays, history=None, parent=None):
+    def _next_key(self, family):
         self._counts[family] = index = self._counts.get(family, 0) + 1
-        key = f"{family}_{index:04d}"
+        return f"{family}_{index:04d}"
+
+    def _cycles(self, family, header, history):
+        count = len(next(iter(history.values())))
+        for i in range(count):
+            if i and (i + 1) % self.log_interval and i + 1 != count:
+                continue
+            row = {k: v[i] for k, v in history.items()}
+            if not i and family == "scf":
+                row["energy_change"] = None
+            row.update(header, event="cycle", cycle=i + 1)
+            text = logger.cycle_line(row) if family == "scf" else logger.iteration_line(row, history)
+            self._event(row, text, 4)
+
+    def _record(self, family, method, fields, arrays, history=None, parent=None, *, adjoints=()):
+        key = self._next_key(family)
+        for solve in adjoints:
+            self._record("adjoint", solve["solver"], solve, {}, parent=key)
         item = Snapshot(key, method, _host(fields), arrays, history or {}, parent)
         if self._archive is not None:
             archive._append(self._archive, item)
@@ -236,16 +292,8 @@ class Recording(DerivativeRecorder):
         self.records.append(replace(item, arrays={}))
         header = dict(key=key, method=method, parent_id=parent)
         if item.history:
-            count = len(item.history["energy"])
-            for i in range(count):
-                if i and (i + 1) % self.log_interval and i + 1 != count:
-                    continue
-                row = {k: v[i] for k, v in item.history.items()}
-                if not i:
-                    row["energy_change"] = None
-                row.update(header, event="cycle", cycle=i + 1)
-                self._event(row, logger.cycle_line(row), 4)
-        verbose = self.ad_verbose if family == "derivative" else self.verbose
+            self._cycles(family, header, item.history)
+        verbose = self.ad_verbose if family in ("derivative", "adjoint") else self.verbose
         self._event(dict(header, event="result", fields=item.fields),
                     f"[{key}] {item.summary()}", 3 if _completed(item.fields) else 2, verbose=verbose)
         return item

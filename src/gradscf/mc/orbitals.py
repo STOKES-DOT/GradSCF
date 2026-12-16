@@ -398,7 +398,7 @@ def solve_casscf(overlap, hcore, mo_coeff, enuc, operators, *, core, active,
                  eri=None, eri_pair_matrix=None, df_factors=None, direct_basis=None,
                  max_memory=DEFAULT_MAX_MEMORY_MB, config=None, response=None,
                  ci0=None, max_cycle=100, conv_tol=1e-10, conv_tol_grad=1e-7,
-                 with_response=True, workload_callback=None, _recycle_ci=True):
+                 with_response=True, workload_callback=None, _recycle_ci=True, _record_history=False):
     """Optimize an isolated real-space CASSCF ground state in a spin sector.
 
     Forward orbital steps solve the projected Super-CI eigenproblem. The
@@ -499,7 +499,26 @@ def solve_casscf(overlap, hcore, mo_coeff, enuc, operators, *, core, active,
 
     # Forward iterations choose a root only. The coupled equations below
     # provide every derivative of the returned physical state.
-    if pairs:
+    if _record_history:
+        def row(state):
+            return dict(energy=state.ci.total_energy,
+                        energy_change=jnp.where(state.accepted, state.energy_change, 0.),
+                        gradient=jnp.max(jnp.abs(state.gradient), initial=0.),
+                        ci_residual=state.ci.ci_residual, accepted=state.accepted)
+
+        def recorded_step(carry):
+            old, history = carry
+            current = macro_iteration(old)
+            return current, jax.tree.map(lambda a, v: a.at[old.cycles].set(v), history, row(current))
+
+        primal = initial
+        history = {key: jnp.zeros(max_cycle if pairs else 0, value.dtype)
+                   for key, value in row(initial).items()}
+        if pairs:
+            primal, history = jax.lax.while_loop(
+                lambda carry: macro_condition(carry[0]), recorded_step, (initial, history))
+        history = jax.tree.map(jax.lax.stop_gradient, history)
+    elif pairs:
         primal = jax.lax.while_loop(macro_condition, macro_iteration, initial)
     else:
         primal = initial
@@ -544,6 +563,7 @@ def solve_casscf(overlap, hcore, mo_coeff, enuc, operators, *, core, active,
             (active_energy, total_energy, ci_coeff, coeff),
         )
 
-    return CASSCFState(active_energy, total_energy, ci_coeff, primal.ci.ci_residual,
-                       stationary(primal), primal.ci.gap, primal.cycles, valid,
-                       coeff, primal.gradient, primal.energy_change)
+    result = CASSCFState(active_energy, total_energy, ci_coeff, primal.ci.ci_residual,
+                         stationary(primal), primal.ci.gap, primal.cycles, valid,
+                         coeff, primal.gradient, primal.energy_change)
+    return (result, history) if _record_history else result

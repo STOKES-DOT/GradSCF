@@ -78,9 +78,65 @@ entries in JSONL become `null`. HDF5 preserves IEEE values and complex dtypes.
 
 No level requests ERIs, AO grids, RDMs, oscillator strengths or other lazy
 observables. Full arrays can be large. The two storage settings are independent.
-For post-HF restarts, pass the archived arrays to the relevant solver's
-initial-guess arguments after checking the orbital frame and active space.
-There is no generic exact continuation of an electronic iteration.
+Large arrays are sliced across as many dimensions as necessary to bound each
+host transfer to 16 MiB. A read materializes each selected array in full.
+
+### Warm starts
+
+Pass a checkpoint path or a loaded `Snapshot` to `run(restart=...)`. When
+reading a multi-method archive, specify the record key at the time of reading.
+
+```python
+warm_cc = cc.CCSD(mf).run(restart="lih-run/results.h5", key="cc_0001")
+
+from gradscf import mc
+
+with io.record("lih-mc", save="restart") as job:
+    model = mc.CASSCF(mf, 2, (1, 1), spin2=0, solver="dense").run()
+
+state = io.load("lih-mc/results.h5", key="mc_0001")
+warm_mc = mc.CASSCF(mf, 2, (1, 1), spin2=0, solver="dense").run(restart=state)
+```
+
+Use a matching orbital frame and frozen space for CC. The saved cluster
+amplitudes seed a fresh DIIS solve. CASSCF restores both the orbital frame
+and the CI vector and checks the active space, spin sector, orthogonality and
+normalization. An already stationary CASSCF input can need zero macroiterations.
+These are warm starts from converged states. They do not restore intermediate
+DIIS rings, line searches or a running Davidson basis.
+
+### Iteration histories
+
+CC, CASSCF and self-consistent molecular GW expose `obj.iteration_history`
+after a recorded run. Access the same columns as `io.load(path, key).history`.
+The full columns are independent of the text and event `log_interval`.
+
+| Method | Scalar columns |
+| --- | --- |
+| CC | Total and correlation energies, absolute energy change, packed residual infinity norm after each update. The first change compares to the initial guess. |
+| CASSCF | Energy, signed change, maximum absolute orbital gradient, CI residual and acceptance flag |
+| evGW0 / evGW | Maximum absolute Dyson residual, including recertification when requested |
+| qsGW | Effective Fock residual, orbital energy and density changes |
+| scGW | Unmixed self-consistency residual, chemical potential, signed particle-number error |
+
+G0W0 has no outer iteration. When a self-consistent GW driver raises after
+producing residuals, the event log retains its completed cycles and the error.
+Failed attempts never replace a valid checkpoint.
+
+For a low-level Davidson solver that accepts `workload_callback`, pass
+the observer explicitly. Its host timings include callback overhead.
+
+```python
+from gradscf.solvers import EigenSolverConfig, solve_hermitian
+
+with io.record("davidson-run") as job:
+    with job.davidson(name="CI roots") as observe:
+        roots = solve_hermitian(matrix, config=EigenSolverConfig(nroots=2),
+                                workload_callback=observe)
+```
+
+The scope summarizes applications, nominal and effective column counts,
+subspace dimensions, residuals and restarts. It never calls the operator.
 
 ### Reading energies
 
@@ -120,6 +176,39 @@ compilation. The default timing mode synchronizes the observed results.
 Set `timings=False` to remove explicit timing barriers. `memory=True` reports
 the process high-water mark and available GPU allocator counters on method
 records. They are not stage-specific peaks.
+
+Use `profile="detailed"` to time existing host boundaries for molecular
+SCF, CC and active-space preparation. The profile splits out applicable
+basis planning, grid and AO preparation, one- and two-electron work, initial
+guesses, CC orbital transformations and the remaining solve. Direct J/K
+and streamed AO work remain in the solver time. Stage times include JAX
+compilation and synchronization and exclude archive writes. These are wall
+times, not individual GPU kernel measurements. `profile="basic"` reports the
+whole method. `profile="off"` disables timing. An explicit profile overrides
+the `timings` flag.
+
+### Detailed implicit response
+
+Set `ad_verbose=5` inside [a recorded derivative](../../../examples/io/adjoint.py)
+or around `Trainer.run` to observe executed adjoints in the shared checked
+linear solver. Each observation has the solver, size, right-hand side count,
+tolerances, true residual norm and actual validity flag. The solver evaluates
+the residual for its own acceptance decision. Recording reuses that value.
+GMRES also reports the number of public GMRES calls and the trial residuals
+in original units, ordered as the initial incremental probe, optional batched
+retry and optional incremental recovery. A zero right-hand side can require
+zero attempts. These counts do not measure inner Arnoldi iterations.
+
+The derivative summary links its child solves via `parent_id`. The
+`observed_adjoint_converged` field describes only callbacks received at
+runtime. Other solvers and transformed programs may have unobserved responses.
+The global `adjoint_converged` status remains unknown in that case. In training,
+`gradient_step=k` refers to the parameters before attempted update `k+1`.
+The final loss-only evaluation emits no fabricated gradient.
+
+Detailed observation uses a separate JAX trace per recording, ordered scalar
+callbacks and an effects barrier. It can add compilation and synchronization
+cost. Use `ad_verbose=0` for ordinary timing. Only the host writes the files.
 
 Calling arbitrary JAX transforms in a recording context does not instrument
 the compiler. With `has_aux=True`, a dictionary returned as auxiliary data

@@ -179,6 +179,7 @@ def qsgw_cd_restricted(
     reserved_bytes: int = 0,
     screening_config: LinearSolverConfig | None = None,
     retarded_config: LinearSolverConfig | None = None,
+    _on_iteration=None,
 ) -> GWResult:
     """Spin-restricted qsGW with contour deformation.
 
@@ -291,6 +292,8 @@ def qsgw_cd_restricted(
         new_density = 2.0 * new_coeff[:, :nocc] @ new_coeff[:, :nocc].T
         d_density = float(jnp.max(jnp.abs(new_density - density)))
         last_delta = (d_energy, d_density, d_fock)
+        if _on_iteration is not None:
+            _on_iteration(residual_norm=d_fock, energy_change=d_energy, density_change=d_density)
         if d_energy < tol and d_density < tol_density and d_fock < tol:
             # Return the state whose effective Fock was actually evaluated
             # and checked, not an unchecked next iterate.

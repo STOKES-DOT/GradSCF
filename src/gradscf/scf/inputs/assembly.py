@@ -11,6 +11,7 @@ from gradscf._memory import DEFAULT_MAX_MEMORY_MB, tree_storage_bytes, workspace
 from gradscf.integrals.basis import basis_from_molecule_spec, cartesian_to_spherical, prepare_basis
 from gradscf.integrals.basis.cartesian import DEFAULT_GRID_MAX_L
 from gradscf.integrals.plan import make_plan
+from gradscf.io._hooks import end_stage
 from gradscf.integrals.grids import build_molecular_grid_from_spec
 from gradscf.integrals.grids.ao import evaluate_cartesian_ao, evaluate_cartesian_ao_with_derivatives
 from gradscf.scf.inputs.types import RKSIntegralInputs, UKSIntegralInputs
@@ -239,6 +240,7 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
             geometry_is_traced=geometry_is_traced, auxiliary_nao=auxiliary_nao)
     if managed_ri:
         fixed_workspace = tuple(cost + direct_work for cost in costs.values())
+    end_stage("basis_plan", params, ao_transform, aux_params if auxiliary_nao is not None else None)
     context = _prepare_basis_grid_context(spec=spec, basis=basis, max_l=max_l,
         grids_level=grids_level,
         needs_ao_laplacian=laplacian, needs_grid=needs_grid,
@@ -249,6 +251,10 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         fixed_workspace_bytes=fixed_workspace,
         force_streamed=getattr(cfg, 'grid_screen_tol', 0.) > 0,
         ao_transform=ao_transform, nao=top.nao)
+    if needs_grid:
+        bundle = context.grid_ao_bundle
+        end_stage("grid_and_ao", context.coords, context.grid_weights,
+                  (bundle.ao, bundle.ao_deriv1, bundle.ao_laplacian) if bundle is not None else None)
     if context.geometry_is_traced and geometry_grad_policy == "error":
         raise NotImplementedError("Geometry gradients are disabled by geometry_grad_policy='error'")
     if managed_ri:
@@ -283,6 +289,7 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         )
     h = kinetic + nuclear
     del kinetic, nuclear
+    end_stage("one_electron", s, h, dipole, dispersion_energy)
     full_eri = pair = factors = factors_lr = None
     if cfg.jk_backend == 'df' and auxiliary is not None:
         from gradscf.integrals.molecular.density_fitting import make_auxiliary_plan, unpack_factors
@@ -325,7 +332,11 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         from gradscf.integrals.molecular.factorization import eri_pair_matrix_to_df_factors, eri_pair_matrix_to_df_factors_traceable
         factorize = eri_pair_matrix_to_df_factors_traceable if context.geometry_is_traced else eri_pair_matrix_to_df_factors
         factors = factorize(pair, nao=s.shape[0], tol=cfg.df_tol, max_rank=cfg.df_max_rank)
+    if cfg.jk_backend != "direct":
+        end_stage("two_electron", full_eri, pair, factors, factors_lr, eri_lr)
     ao, ao_deriv1, ao_laplacian = _grid_ao_payload(context, needs_ao_laplacian=laplacian)
+    if needs_grid:
+        end_stage("ao_payload", ao, ao_deriv1, ao_laplacian)
     guess_resident = 0
     if isinstance(init_guess, str) and init_guess.lower() == 'atom':
         guess_resident = tree_storage_bytes(
@@ -352,6 +363,7 @@ def _build_common(*, atom, basis, cfg, xc_spec, unit, charge, spin, cart,
         molecule_charge=charge, geometry_is_traced=context.geometry_is_traced,
         integral_backend=mode, grid_ao_backend="jax", grid_ao=context.grid_ao, ao_transform=ao_transform,
         eri_lr=eri_lr, dispersion_energy=dispersion_energy)
+    end_stage("initial_guess", common["nuclear_repulsion"], getattr(initial, "__dict__", {}))
     return common, int(sum(top.nuclear_charges)) - charge, int(spec.spin), full_eri, pair, initial
 
 

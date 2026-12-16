@@ -18,6 +18,10 @@ class NonlinearConfig:
     diis_space: int = 6
     diis_start: int = 2
     damping: float = 0.0
+    record_history: bool = False
+
+    def history_bytes(self, dtype):
+        return self.maxiter * 3 * jnp.dtype(dtype).itemsize if self.record_history else 0
 
     def __post_init__(self):
         if self.maxiter < 1 or self.diis_space < 1 or self.diis_start < 1:
@@ -56,6 +60,8 @@ def solve_nonlinear(
     update(x,R) supplies a preconditioned trial vector. observable supplies the
     scalar convergence monitor. Both the true infinity-norm residual and scalar
     change must converge; damping/history do not alter the differentiated equation.
+    With record_history, return (result, history). Its first result.iterations
+    rows hold the post-DIIS observable, absolute change and residual infinity norm.
     """
     cfg = NonlinearConfig() if config is None else config
     initial = jnp.asarray(initial)
@@ -63,20 +69,23 @@ def solve_nonlinear(
         raise ValueError("Nonlinear iterates must be packed vectors")
     if not jnp.issubdtype(initial.dtype, jnp.floating):
         raise ValueError("Nonlinear iterates must be real floating-point vectors")
-    reserved_bytes = validate_reserved_bytes(reserved_bytes)
+    reserved_bytes = validate_reserved_bytes(reserved_bytes) + cfg.history_bytes(initial.dtype)
     if max_memory is not None:
         from ..memory import plan_nonlinear
         cfg, _ = plan_nonlinear(initial.size, initial.dtype, cfg, max_memory,
             resident_bytes=reserved_bytes+array_storage_bytes(initial),
             operator_min_bytes=operator_min_bytes, device=getattr(initial, "device", None))
+    history = jnp.zeros((cfg.maxiter, 3), initial.dtype) if cfg.record_history else None
     if initial.size == 0:
-        return NonlinearResult(
+        result = NonlinearResult(
             initial,
             jnp.array(0),
             jnp.array(0.0),
             jnp.array(0.0),
             jnp.asarray(valid_inputs),
         )
+        return (result, history) if cfg.record_history else result
+
     def numerical_forward(seed):
         zeros = jnp.zeros((cfg.diis_space, seed.size), dtype=seed.dtype)
         norm = lambda x: jnp.max(jnp.abs(residual(x)))
@@ -90,6 +99,7 @@ def solve_nonlinear(
             zeros,
             jnp.array(0, jnp.int32),
             jnp.array(0, jnp.int32),
+            history,
         )
 
         def condition(s):
@@ -102,7 +112,7 @@ def solve_nonlinear(
             )
 
         def step(s):
-            x, e, r, de, k, hist, err, head, count = s
+            x, e, r, de, k, hist, err, head, count, rows = s
             trial = update(x, residual(x))
             trial = (1 - cfg.damping) * trial + cfg.damping * x
             hist, err, head, count = diis_push(
@@ -115,16 +125,21 @@ def solve_nonlinear(
                 None,
             )
             new_energy = observable(trial)
+            new_norm = norm(trial)
+            change = jnp.abs(new_energy - e)
+            if cfg.record_history:
+                rows = rows.at[k].set(jnp.stack((new_energy, change, new_norm)))
             return (
                 trial,
                 new_energy,
-                norm(trial),
-                jnp.abs(new_energy - e),
+                new_norm,
+                change,
                 k + 1,
                 hist,
                 err,
                 head,
                 count,
+                rows,
             )
 
         return jax.lax.while_loop(condition, step, state)
@@ -135,7 +150,7 @@ def solve_nonlinear(
     forward, parameters = jax.closure_convert(numerical_forward, initial)
     state = forward(jax.lax.stop_gradient(initial),
                     *jax.tree.map(jax.lax.stop_gradient, parameters))
-    x, _, r, de, k, *_ = jax.tree.map(jax.lax.stop_gradient, state)
+    x, _, r, de, k, *_, history = jax.tree.map(jax.lax.stop_gradient, state)
     valid = (
         jnp.asarray(valid_inputs)
         & jnp.isfinite(r)
@@ -145,4 +160,5 @@ def solve_nonlinear(
     x = attach_root(residual, x, config=linear_config, converged=valid,
         max_memory=max_memory, reserved_bytes=reserved_bytes+array_storage_bytes(initial),
         operator_min_bytes=operator_min_bytes)
-    return NonlinearResult(x, k, r, de, valid)
+    result = NonlinearResult(x, k, r, de, valid)
+    return (result, history) if cfg.record_history else result

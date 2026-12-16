@@ -54,6 +54,7 @@ def collect(family, obj, level, output=None):
                          "iterations", "energy_change", "residual_norm", "converged",
                          "min_abs_denominator")
         if restart:
+            fields["fingerprint"] = obj.restart_fingerprint()
             arrays = _amplitudes(t1=result.t1, t2=result.t2)
     elif family == "cc_lambda":
         name = _cc_name(obj) + " Lambda"
@@ -128,6 +129,8 @@ def collect(family, obj, level, output=None):
                       csf_count=result.space.graph.dimension)
         _active_energies(fields, obj.mf)
         if restart:
+            from .scf import fingerprint
+            fields["fingerprint"] = fingerprint(obj.mf, obj.mf._spec())
             arrays = _select(result, "mo_coeff", "ci_coeff", "core", "active")
             if level == "full":
                 extra["orbital_gradient"] = result.orbital_gradient

@@ -148,3 +148,24 @@ def test_trainer_rejects_invalid_interval(option):
     setattr(model, option, 0)
     with pytest.raises(ValueError, match=option):
         model.run(training.Sample(molecule(), energy=-2.), steps=0)
+
+
+def test_implicit_training_reports_adjoints_for_the_correct_update(tmp_path):
+    from gradscf import io
+
+    data = training.Sample(molecule(), energy=-2.1)
+    baseline, logged = trainer(), trainer()
+    for model in (baseline, logged):
+        model.mode = "implicit"
+        model.scf = dict(max_cycle=80, damping=.2, conv_tol_energy=1e-11,
+                         conv_tol_density=1e-9, eigenvalue_jitter=0.)
+    baseline.run(data, steps=3)
+    with io.record(tmp_path, save="summary", ad_verbose=5, verbose=0) as job:
+        logged.run(data, steps=3)
+    solves = [r for r in job.records if r.fields.get("phase") == "adjoint"]
+    assert [r.gradient_step for r in solves] == [0, 1, 2]
+    assert [r.attempted_step for r in solves] == [1, 2, 3]
+    assert all(r.adjoint_converged for r in solves)
+    np.testing.assert_allclose(logged.history["loss"], baseline.history["loss"], atol=1e-12)
+    np.testing.assert_allclose(logged.params["scale"], baseline.params["scale"], atol=1e-12)
+    assert io.load(tmp_path/"results.h5").method == "Trainer"

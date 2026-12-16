@@ -60,6 +60,11 @@ def cycle_line(row):
         for i, v in enumerate(values))
 
 
+def iteration_line(row, columns):
+    metrics = "  ".join(f"{key}={_format(row[key])}" for key in columns)
+    return f"[{row['key']}] {row['method']} cycle {row['cycle']:4d}  {metrics}"
+
+
 def training_line(fields):
     names = ("loss", "energy_mae", "gradient_step", "grad_norm", "scf_cycles", "update_accepted")
     return f"Step {fields['step']}  " + "  ".join(

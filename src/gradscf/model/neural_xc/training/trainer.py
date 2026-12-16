@@ -419,6 +419,8 @@ class Trainer:
                 self.callback(record)
 
     def run(self, data, *, steps):
+        from gradscf.io._hooks import training_step
+
         if not isinstance(steps, int) or isinstance(steps, bool) or steps < 0:
             raise ValueError('steps must be a nonnegative integer.')
         for name in ('log_interval', 'checkpoint_interval'):
@@ -434,7 +436,7 @@ class Trainer:
         self._end_step = self.steps + steps
         train_step, evaluate = self._functions(config, data)
         for _ in range(steps):
-            state, raw = train_step(self._state, data)
+            state, raw = training_step(train_step, self._state, data, self.steps)
             self._record(self._metrics(raw, data))
             self._state, self.params = state, state.params
             self._last_update = {key: raw[key] for key in (*_UPDATE_FIELDS, 'update_accepted')}

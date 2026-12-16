@@ -71,11 +71,12 @@ def prepare_ucc_integrals(h1, eri, *, nocc, frozen=None, nuclear_repulsion=0.):
 
 
 def run_ucc(h1, eri, *, nocc, nuclear_repulsion=0., frozen=None, config=None, t1=None, t2=None,
-            max_memory=None, reserved_bytes=0):
+            max_memory=None, reserved_bytes=0, return_history=False):
     """Solve UCCSD or UCCD; return t1=(ta,tb), t2=(taa,tab,tbb).
 
     Differentiation includes amplitude response at a converged isolated root.
     Level shifting changes only the iteration preconditioner, not the residual.
+    With return_history, return (CCResult, padded iteration rows) as in solve_nonlinear.
     """
     cfg = CCConfig() if config is None else config
     if cfg.method not in {"ccsd", "ccd"}:
@@ -86,7 +87,8 @@ def run_ucc(h1, eri, *, nocc, nuclear_repulsion=0., frozen=None, config=None, t1
     ints, occupied, virtual = prepare_ucc_integrals(h1, eri, nocc=nocc, frozen=frozen,
                                                    nuclear_repulsion=nuclear_repulsion)
     return run_ucc_from_integrals(ints, occupied, virtual, config=cfg, t1=t1, t2=t2,
-                                 max_memory=max_memory, reserved_bytes=reserved_bytes)
+                                 max_memory=max_memory, reserved_bytes=reserved_bytes,
+                                 return_history=return_history)
 
 
 def _solve_ground(ints, initial, safe, valid, *, layout, config, linear_config,
@@ -114,7 +116,7 @@ _compiled_ground = jax.jit(_solve_ground, static_argnames=(
 
 
 def run_ucc_from_integrals(ints, occupied, virtual, *, config=None, t1=None, t2=None,
-                           max_memory=None, reserved_bytes=0):
+                           max_memory=None, reserved_bytes=0, return_history=False):
     """Reuse the UCC equations/implicit solver with an already prepared frame.
 
     ``occupied`` and ``virtual`` are the active alpha/beta counts returned by
@@ -150,7 +152,7 @@ def run_ucc_from_integrals(ints, occupied, virtual, *, config=None, t1=None, t2=
     safe = jnp.where(jnp.abs(diagonal) > cfg.denominator_tol, diagonal, 1.)
     numerical = NonlinearConfig(maxiter=cfg.max_cycle, residual_tol=cfg.residual_tol,
         energy_tol=cfg.conv_tol, diis_space=cfg.diis_space,
-        diis_start=cfg.diis_start_cycle, damping=cfg.damping)
+        diis_start=cfg.diis_start_cycle, damping=cfg.damping, record_history=return_history)
     ints, numerical, response, budget = ground_budget(ints, initial,
         (provided, t1, t2, eps, d1, diagonal, safe), numerical, linear_config(cfg),
         max_memory, reserved_bytes, no, sum(virtual), cfg.method, spin=True)
@@ -158,8 +160,11 @@ def run_ucc_from_integrals(ints, occupied, virtual, *, config=None, t1=None, t2=
     solve = _compiled_ground if static_controls(layout, numerical, response) else _solve_ground
     solved = solve(ints, initial, safe, valid, layout=layout, config=numerical,
                    linear_config=response, **budget)
+    if return_history:
+        solved, history = solved
     ta, tb = space.unpack_blocks(solved.solution)
     ecorr = packed_correlation_energy(solved.solution, space, ints)
-    return CCResult(ints.reference_energy+ecorr, ecorr, ints.reference_energy, ta, tb,
+    result = CCResult(ints.reference_energy+ecorr, ecorr, ints.reference_energy, ta, tb,
                     solved.residual_norm, solved.energy_change, solved.iterations,
                     solved.converged, minimum, jnp.asarray(METHODS.index(cfg.method), jnp.int32))
+    return (result, history) if return_history else result

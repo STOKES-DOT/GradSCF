@@ -15,7 +15,7 @@ print(mygw.result.qp_weight)      # local frequency derivative, dimensionless
 response = bse.BSE(mygw, nroots=1, tda=False).run()
 ```
 
-The restricted facade supports `g0w0`, `evgw` and `evgw0`. The latter two
+The restricted facade supports `qsgw`, `scgw`, `g0w0`, `evgw` and `evgw0`. The latter two
 reuse the existing eigenvalue fixed-point loop. `evgw0` fixes the original
 mean-field spectrum in W while updating G; `evgw` updates both. Orbitals and
 mean-field exchange subtraction stay fixed. W0 is built once per evGW0 call
@@ -25,11 +25,27 @@ molecular drivers accept `differentiation=SCFDifferentiationConfig()` for
 [outer implicit JVP/VJP](OUTER_RESPONSE.md). The inner QP and outer
 fixed-point derivatives have different residuals.
 
-`UGW` accepts the same three methods on a real collinear reference.
+`UGW` accepts `g0w0`, `evgw` and `evgw0` on a real collinear reference.
 It prepares the two orbital frames once per solve. Both spins contribute
 to each dielectric matrix. In evGW0 the static and imaginary-axis
 screening projections are shared across outer steps. Real-axis residue
 frequencies still move with G.
+
+### Outer iteration records
+
+Inside `with io.record(...)`, the molecular `GW` and `UGW` facades keep one
+scalar per metric per outer cycle in `iteration_history`. The archive exposes
+the same columns through `io.load(path).history`.
+
+| Method | `residual_norm` (Ha) | Other columns |
+| --- | --- | --- |
+| evGW and evGW0 | Maximum absolute Dyson residual across requested orbitals and spins, using the full result when checked | None |
+| qsGW | Maximum absolute entry of the effective MO Fock matrix minus the diagonal spectrum | `energy_change` (largest undamped orbital energy change in Ha) and `density_change` (largest absolute AO density matrix change) |
+| scGW | Maximum unmixed Fock, self-energy and frequency-scaled moment residual | `chemical_potential` (Ha) and signed `particle_number_error` (electrons) |
+
+G0W0 has no outer history. An unrecorded run clears prior values. The eager
+records reuse convergence checks without saving intermediate matrices or
+introducing callbacks into compiled response calculations.
 
 For a complete, ordered G0W0 target space on CPU, the UGW facade can
 factor one retarded RPA matrix in the combined spin transition space.
