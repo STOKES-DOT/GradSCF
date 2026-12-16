@@ -9,6 +9,8 @@ from .reference import (
     BSEReference,
 )
 from .api import BSE
+from ._xbse import (XBSEModel, XBSEResult, build_xbse_model, build_xbse_operator,
+                    one_electron_model, xbse)
 from . import ep_coupling
 
 __all__ = [
@@ -26,5 +28,11 @@ __all__ = [
     'absorption_cross_section',
     'BSEReference',
     'BSE',
+    'XBSEModel',
+    'XBSEResult',
+    'build_xbse_model',
+    'build_xbse_operator',
+    'one_electron_model',
+    'xbse',
     'ep_coupling',
 ]
