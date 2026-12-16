@@ -1,0 +1,250 @@
+# Experimental RO-GW and spin-adapted X-BSE
+
+This is a candidate static molecular TDA model for a highest-weight determinant
+with common spatial orbitals. It assumes real collinear orbitals, integer
+occupations, spin-independent interactions and no spin-orbit coupling or
+magnetic field. Energies are in Hartree. The scalar QP increment and the
+selective pair interaction are model choices. Their relation to a conserving
+GW functional derivative remains open.
+
+## Run a calculation
+
+```python
+from gradscf import bse, gto, gw, scf
+
+mol = gto.M(atom="C 0 0 0; H 1 0 .4; H -1 0 .4",
+            unit="Angstrom", basis="sto-3g", spin=2)
+mf = scf.ROHF(mol, init_guess="hcore", conv_tol=1e-10,
+              conv_tol_density=1e-9, conv_tol_grad=1e-8).run()
+charged = gw.run_ro_gw(mf, starting_point="scalar", frequency="poles")
+neutral = bse.run_xbse(charged, kernel="selective")
+print(neutral.reference_root, neutral.reference_weight)
+for spin2, sector in sorted(neutral.sectors.items()):
+    print(spin2 / 2, sector.e, sector.roots.converged)
+```
+
+Here the keys 0, 2 and 4 mean singlet, triplet and quintet. Each block
+contains one representative of each multiplet. The reference block includes
+the zero root. A negative energy places the state below the selected reference.
+For a triplet source, `-neutral.sectors[0].e[0]` is the reference triplet
+minus the lowest singlet. Check `reference_root` before equating that number
+to a gap between the lowest states of each spin.
+
+Use `bse.run_xbse(charged, kernel="screened")` for an all-screened control
+without repeating GW. Use `solver="davidson", nroots=3` to request at most
+three lowest roots per sector, including the reference. Increase this number
+if the reference is outside the resolved space. The default dense solver
+returns all roots for small systems. The standard `bse.BSE` implementation
+and its optical property interfaces are unchanged.
+
+## Single-particle construction
+
+[RO-GW](../gw/ro.py) orders the shared MO frame by closed (C), singly
+occupied (O) and virtual (V) columns. It takes the two physical spin Focks
+from a converged ROHF or high-spin ROKS state. RHF and RKS serve as
+closed-shell controls. All projectors below act in the orthonormal MO frame.
+
+- `starting_point="scalar"` diagonalizes the C, O and V blocks of
+  $F^0=(F^\alpha+F^\beta)/2$ once and shares the poles between spins.
+- `starting_point="semicanonical"` diagonalizes the occupied and virtual
+  blocks of each spin Fock separately.
+
+Both paths use occupations $(n_C+n_O,n_C)$. Screening uses the sum of
+the two spin channels at those occupations. The static diagonal in the
+Dyson equation is $\langle p\sigma|h+J[D^0]-K[D^\sigma]|p\sigma\rangle$.
+Using this diagonal retains the static exchange splitting for the scalar
+start and replaces the reference XC potential for ROKS. A fitted SCF
+can supply its RI factors. For direct SCF supply a GW `auxbasis`. A
+separate auxiliary fit changes the GW interaction and its static baseline.
+
+| Option | Meaning and limits |
+| --- | --- |
+| `method="g0w0", frequency="cd"` | Default unrestricted contour deformation. Inspect `charged.gw.qp_weight` and `qp_residual`. The local solver may select a satellite. |
+| `method="g0w0", frequency="poles"` | Small FP64 reference. All direct RPA modes, zero broadening, isolated QP with largest spectral weight. Dense pole dimension $1+n_{MO}\sum_\sigma n_{occ,\sigma}n_{vir,\sigma}\le 1024$. |
+| `method="evgw0"` or `"evgw"` | CD eigenvalue iterations, frozen or updated screening spectrum respectively. The static diagonal remains fixed. |
+| `method="hf"` | Unscreened control without correlation self-energy. The physical HF limit requires ROHF and a consistent interaction in both steps. |
+
+The [spectral implementation](../gw/_ro_poles.py) evaluates the RPA
+square root in the transition basis, avoiding an arbitrary choice of
+eigenvectors within a degenerate RPA subspace. It selects the QP from an
+enlarged Hermitian matrix and attaches the implicit diagonal Dyson root
+derivative. A weight below 0.5 can be the largest weight. A tie, a dark
+pole collision or a failed Dyson residual check invalidates that branch.
+
+## Charged poles and neutral response
+
+`charged.qp_hamiltonian` holds the two charged operators. The proposed
+neutral scalar is `charged.response_f0`,
+
+$$
+F^0_{\rm resp}=F^0_{\rm RO}+\tfrac12\sum_\sigma
+ U_\sigma\operatorname{diag}(E^{QP}_\sigma-\varepsilon^0_\sigma)U_\sigma^T .
+$$
+
+Here $U_\sigma$ maps pole orbitals into the common MO frame. Replacing this
+formula by the average charged operator would drop interblock elements in
+the scalar start. The H4 control below changes the triplet reference weight
+from 0.997035 to 0.978293 when those terms are dropped.
+
+For whitened factors $B$ let $V=B^T B$, $W=B^T\epsilon^{-1}(0)B$.
+Let $P$ select CV and VC orbital pairs and $Q=I-P$. The selective model uses
+
+$$
+\mathcal U=V-Q(V-W)Q,\qquad
+F^z_{\rm resp}=-\tfrac12 K_W[P_O],\qquad
+h_{\rm eff}=F^0_{\rm resp}-J_{\mathcal U}[D^0]+\tfrac12K_{\mathcal U}[D^0].
+$$
+
+The all-screened control uses $\mathcal U=W$. Both retain the same
+open-orbital exchange because neither pair in $(pu|uq)$ is CV for $u$ in O.
+The spin-flip kernel is $-\mathscr P\mathcal U$ with
+$(\mathscr P\mathcal U)_{pq,rs}=\mathcal U_{pr,qs}$. The opposite-spin
+kernel is $\mathcal U$ and the parallel-spin kernel is their sum.
+The six kernel constraints of Qin et al. were derived for a doublet.
+Using this model for higher spin is an extension.
+
+```python
+model = bse.build_xbse_model(charged.response_f0, charged.factors, charged.screened,
+                             ncore=charged.ncore, nopen=charged.nopen)
+op, basis = bse.build_xbse_operator(model, spin2=2, ms2=0)
+print(model.h_eff, model.fz, basis.labels)
+```
+
+`model.interaction(p, q, r, s)` exposes individual chemists' integrals.
+`model.reference_energy` is the effective determinant's electronic expectation.
+It excludes nuclear repulsion. The shift from rediagonalization is returned
+separately as `neutral.reference_shift`.
+
+## Spin projection and a reduced kernel update
+
+The [spin basis](_spin_tensor.py) uses the rank-0 and rank-1 one-body
+tensors on the reference multiplet. Highest-weight Clebsch–Gordan
+combinations and spin lowering generate the other projections. Diagonal OO
+contrasts remove the redundant lowering of the reference. The same-spin
+block retains the actual reference as a basis vector. The spin-free
+Hamiltonian and spin-complete projection together enforce multiplet
+degeneracy. The initial RO determinant need not diagonalize this Hamiltonian.
+
+For a fixed choice of poles, the selective correction simplifies further
+**within this particular truncated space**. Relative to the fully screened
+Hamiltonian, the normal-ordered scalar, one-body and spin splitting changes
+vanish. Every remaining term has a CV pair. Orient it as a de-excitation
+$E_{ia}$ on the ket or use its adjoint on the bra. The ket must have both a
+core hole and a virtual electron. Spin summation selects CV(0), returning
+the reference multiplet. Two simultaneous CV de-excitations annihilate
+every ket in this truncation. The other endpoint is a charge transition
+from the reference. Hence only the $S_t=S$ block changes before recentering.
+
+Let $T$ collect RI transition densities, with a factor $\sqrt{2}$ for CV(0),
+one for CO or OV and zero for the other columns in the implemented phase
+convention. Define $D=T^T(I-\epsilon^{-1})T$ and let $P_0$ select the CV(0)
+columns. The [operator](_tensor_action.py) applies
+
+$$
+\Delta A=P_0 D + D P_0 - P_0 D P_0,
+\qquad \operatorname{rank}(\Delta A)\le 2n_C n_V.
+$$
+
+The subtraction counts CV(0)–CV(0) once. The other spin sectors can
+still acquire a common shift through the reference eigenvalue. This
+explains why the lowest singlet–triplet gap may barely distinguish the
+kernels even if same-spin excitation energies change appreciably.
+Tests compare this reduction with independent Slater–Condon projections
+of the full selective Hamiltonian.
+
+The base screened action groups determinants by the strings left after
+deleting one or two electrons. For each two-hole string it applies
+$B_P X (\epsilon^{-1}B)_P^T$ and sums over auxiliary indices. Davidson
+requires neither a four-index interaction nor a dense response matrix.
+The pair workspace still scales as the number of distinct two-hole strings
+times $n_{MO}^2$ times the block width. This research implementation targets
+small spaces. `max_memory` checks selected arrays in decimal MB and does
+not cap the compiler, Python host maps or AD tape.
+
+## Reference selection and differentiation
+
+The reference index maximizes squared overlap with the reference CSF in
+the same-spin sector. In a partial solve the missing total weight bounds
+the weight of any unseen root. An unresolved maximum fails in eager mode
+and yields invalid shifted energies under tracing. Inspect
+`sector.roots.response_valid` and `sector.roots.converged`. The ordinary
+eigenvectors are diagnostic. Isolated energies carry the shared implicit
+spectral response. Treat crossings, degenerate orbital blocks, changes of
+RI rank and branch changes separately.
+
+For JAX transformations start with
+`gw.ro_gw_from_integrals(spin_fock, hcore, factors, ncore=..., nopen=...)`
+and pass its result to `bse.run_xbse`. Occupations, spin labels and all
+shapes are static. The molecular facade snapshots a converged reference.
+The tests differentiate the common-MO inputs through the QP solve,
+screening, neutral eigenvalues and reference recentering. A molecular
+geometry gradient also needs the response of the orbitals and integrals.
+
+## Numerical checks
+
+[Reproduce the H4 example](../../../examples/bse/ro_gw_xbse.py) with CPU
+float64, four normalized s Gaussians of exponent 0.5 bohr⁻² and the coordinates
+in the example. The independent NumPy/SciPy prototype supplied with the
+proposal uses the same maximum-weight pole prescription. The H4 space has
+8 singlet, 7 triplet and 1 quintet representatives, giving 34 states over
+all projections. The FCI comparison checks the spin of both lowest roots.
+
+| H4 method | $E(T)-E(S)$ in eV | $E(T')-E(T)$ in eV |
+| --- | ---: | ---: |
+| FCI | 0.570207 | |
+| ROHF tensor CIS | 0.675896 | 9.372632 |
+| Semicanonical, fully screened | 0.607118 | 9.503426 |
+| Semicanonical, selective | 0.607120 | 9.507183 |
+| Scalar, fully screened | 0.581564 | 8.708317 |
+| Scalar, selective | 0.581582 | 8.708614 |
+
+As an additional sensitivity check, the CH2 example above has a competing
+alpha QP pair at orbital index 2. The two spectral roots are approximately
+−0.598830 and −0.537857 Ha with weights 0.520 and 0.455. The largest-weight
+route predicts a first excited triplet at 10.920965 eV relative to the
+reference. CD with 48 points, 0.001 Ha broadening and a secant solve gives
+10.098528 eV. Both calculations use the scalar start and selective kernel.
+A small Dyson residual alone cannot distinguish the physical branches.
+
+## Fragment separation
+
+The [two-fragment example](../../../examples/bse/xbse_fragments.py) duplicates
+the post-GW H3 doublet in disjoint orbital and auxiliary spaces. The total
+reference has parallel spins. Both the effective one-body operator and the
+determinant energy were checked for additivity to $10^{-12}$ Ha. FCI of
+the **same effective Hamiltonian** gives $|E(AB)-2E(A)|<10^{-14}$ Ha.
+The lowest reference-connected tensor roots give the following defects.
+
+| Propagator | Selective | Fully screened |
+| --- | ---: | ---: |
+| Scalar | +29.390 meV | +29.359 meV |
+| Semicanonical | +30.709 meV | +30.675 meV |
+
+Thus the reference shift in this truncated construction is not size
+consistent in this test. Even at exact separation the projected space
+lacks products of independent local excitations mixed into the monomer
+reference. This is a test of the neutral truncation after GW. It does
+not measure a binding energy or a size error of the charged solver.
+
+The model does not establish a general improvement over conventional BSE,
+a positive pair interaction or the full dynamical Ward identity.
+In particular $V=[[1,0.9],[0.9,1]]$ with $W=V/2$ on a CV and a
+non-CV pair yields $\det(\mathcal U)=-0.31$. No Cholesky factor of the
+mixed tensor is assumed. This version excludes the antiresonant block,
+dynamical kernels and optical matrix elements.
+
+## References
+
+- [Jin, Su and Yang (2019)](https://doi.org/10.1021/acs.jpclett.8b03337)
+  motivate subspace diagonalization for single-particle propagation.
+  [Li and Yang (2022)](https://arxiv.org/abs/2207.06520) discuss the
+  correlated extension. The two RO starting points here are separate choices.
+- [Tsuchimochi and Scuseria (2010)](https://arxiv.org/abs/1008.1607)
+  describe the constrained open-shell HF construction.
+- [Monino and Loos (2021)](https://arxiv.org/abs/2101.08680)
+  discuss conventional spin-conserving and spin-flip BSE kernels.
+- [Wang et al. (2025)](https://doi.org/10.1021/acs.jctc.5c00714)
+  derive the zero-excitation-energy condition for spin flips.
+- [Qin et al. (2026)](https://doi.org/10.1021/acs.jctc.6c01470) and the
+  [supplementary spin blocks](https://arxiv.org/pdf/2607.19933#page=41)
+  supply the kernel identities and spin-tensor conventions.

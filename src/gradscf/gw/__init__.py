@@ -54,10 +54,14 @@ from .self_energy import (
 )
 from .types import GWResult
 from .ugw import UGW
+from .ro import ROGWResult, ro_gw_from_integrals, run_ro_gw
 
 __all__ = [
     'GW',
     'UGW',
+    'ROGWResult',
+    'ro_gw_from_integrals',
+    'run_ro_gw',
     'GWResult',
     'g0w0_cd_restricted',
     'g0w0_cd_unrestricted',
