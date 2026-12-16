@@ -235,8 +235,8 @@ def _common_factors(mf, c, auxbasis, max_aux, max_memory):
     return _mo_factors(factors, c, max_memory=max_memory)
 
 
-def run_ro_gw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis=None,
-              max_aux=1024, max_memory=None, **controls):
+def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis=None,
+         max_aux=1024, max_memory=None, **controls):
     """Build the shared RO-GW inputs from a converged ROHF/ROKS or RHF/RKS.
 
     The eager facade orders common spatial columns by occupations 2/1/0.

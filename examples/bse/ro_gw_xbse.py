@@ -32,13 +32,13 @@ def main():
     print("model            kernel      min QP Z   ref weight   T-S (eV)   T'-T (eV)")
     for start in ("hf", "semicanonical", "scalar"):
         if start == "hf":
-            poles = gw.run_ro_gw(mf, method="hf")
+            poles = gw.rogw(mf, method="hf")
             weight = "     n/a"
         else:
-            poles = gw.run_ro_gw(mf, starting_point=start, frequency="poles")
+            poles = gw.rogw(mf, starting_point=start, frequency="poles")
             weight = f"{float(poles.gw.qp_weight.min()):8.5f}"
         for kernel in (("selective",) if start == "hf" else ("screened", "selective")):
-            result = bse.run_xbse(poles, kernel=kernel)
+            result = bse.xbse(poles, kernel=kernel)
             if not all(np.all(s.roots.converged) for s in result.sectors.values()):
                 raise RuntimeError("Unconverged X-BSE roots")
             # The reference is determined by overlap. Only here is it the lowest triplet.

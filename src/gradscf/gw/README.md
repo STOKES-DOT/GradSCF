@@ -1,7 +1,7 @@
 # Molecular GW controls
 
 For a common-orbital high-spin reference, see [RO-GW and X-BSE](../bse/XBSE.md).
-`run_ro_gw` supports a spin-scalar starting point and a spin-resolved
+`rogw` supports a spin-scalar starting point and a spin-resolved
 semicanonical control, with separate charged and neutral operators.
 
 ```python

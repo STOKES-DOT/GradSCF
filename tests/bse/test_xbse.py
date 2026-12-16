@@ -30,7 +30,7 @@ def _model(r, kernel="selective"):
 
 
 def test_h2_standard_bse_limit_and_triplet_degeneracy():
-    r = gw.run_ro_gw(_reference(2), frequency="poles")
+    r = gw.rogw(_reference(2), frequency="poles")
     model = _model(r)
     b = r.factors
     gap = r.qp_energy[0, 1] - r.qp_energy[0, 0]
@@ -57,7 +57,7 @@ def _residuals(j, w):
 
 
 def test_h3_doublet_six_constraints_and_zeet():
-    r = gw.run_ro_gw(_reference(3), frequency="poles", starting_point="semicanonical")
+    r = gw.rogw(_reference(3), frequency="poles", starting_point="semicanonical")
     model = _model(r)
     v = np.einsum("xpq,xrs->pqrs", r.factors, r.factors)
     w = np.einsum("xpq,xy,yrs->pqrs", r.factors, r.screened, r.factors)
@@ -80,8 +80,8 @@ def h4():
     ("semicanonical", .022311253, .999322493596194),
 ])
 def test_h4_full_frequency_and_spin_completeness(h4, start, gap, weight):
-    r = gw.run_ro_gw(h4, starting_point=start, frequency="poles")
-    x = bse.run_xbse(r)
+    r = gw.rogw(h4, starting_point=start, frequency="poles")
+    x = bse.xbse(r)
     assert x.reference_valid and int(x.reference_root) == 0
     np.testing.assert_allclose(x.reference_weight, weight, atol=1e-9, rtol=0)
     np.testing.assert_allclose(-x.sectors[0].e[0], gap, atol=1e-9, rtol=0)
@@ -97,20 +97,20 @@ def test_h4_full_frequency_and_spin_completeness(h4, start, gap, weight):
 def test_h4_hf_limit_and_matrix_free_davidson(h4):
     h = h4.mo_coeff.T @ h4._scf_inputs.hcore @ h4.mo_coeff
     for start in ("scalar", "semicanonical"):
-        r = gw.run_ro_gw(h4, starting_point=start, method="hf")
+        r = gw.rogw(h4, starting_point=start, method="hf")
         np.testing.assert_allclose(_model(r).h_eff, h, rtol=0, atol=1e-10)
-    x = bse.run_xbse(r)
+    x = bse.xbse(r)
     np.testing.assert_allclose(-x.sectors[0].e[0], .024838714, atol=1e-9, rtol=0)
-    davidson = bse.run_xbse(r, solver="davidson", nroots=2, block_size=2)
+    davidson = bse.xbse(r, solver="davidson", nroots=2, block_size=2)
     for spin2, sector in davidson.sectors.items():
         np.testing.assert_allclose(sector.e, x.sectors[spin2].e[:2], atol=1e-9, rtol=0)
 
 
 def test_scalar_h4_restoring_interblock_couplings_changes_the_reference(h4):
-    r = gw.run_ro_gw(h4, frequency="poles")
+    r = gw.rogw(h4, frequency="poles")
     naive = bse.build_xbse_model(r.qp_hamiltonian.mean(0), r.factors, r.screened,
                                  ncore=1, nopen=2)
-    control = bse.run_xbse(naive)
+    control = bse.xbse(naive)
     np.testing.assert_allclose(control.reference_weight, .9782933323716, atol=1e-8, rtol=0)
     np.testing.assert_allclose(-control.sectors[0].e[0], .021527839, atol=1e-9, rtol=0)
 
@@ -125,19 +125,19 @@ def test_memory_and_shape_checks():
     with pytest.raises(ValueError, match="kernel"):
         bse.build_xbse_model(np.eye(4), b, np.eye(1), ncore=1, nopen=2, kernel="unknown")
     with pytest.raises(ValueError, match="nroots"):
-        bse.run_xbse(model, nroots=0)
+        bse.xbse(model, nroots=0)
 
 
 def test_h4_isolated_gap_jvp_vjp_and_finite_difference(h4):
     c = h4.mo_coeff
     h = c.T @ h4._scf_inputs.hcore @ c
     f = c.T @ jnp.stack([h4.scf_result.fock_matrix_alpha, h4.scf_result.fock_matrix_beta]) @ c
-    b = gw.run_ro_gw(h4, method="hf").factors
+    b = gw.rogw(h4, method="hf").factors
 
     @jax.jit
     def gap(x):
         g = gw.ro_gw_from_integrals(f+x*h, h*(1+x), b*(1+x), ncore=1, nopen=2, frequency="poles")
-        return -bse.run_xbse(g, nroots=1).sectors[0].e[0]
+        return -bse.xbse(g, nroots=1).sectors[0].e[0]
 
     dx = 1e-5
     fd = (gap(dx)-gap(-dx)) / (2*dx)
@@ -154,11 +154,11 @@ def test_h4_isolated_gap_jvp_vjp_and_finite_difference(h4):
 def test_reference_is_not_necessarily_the_lowest_root():
     model = bse.build_xbse_model(np.diag([.5, -.5]), np.zeros((1, 2, 2)), np.eye(1),
                                   ncore=1, nopen=0)
-    x = bse.run_xbse(model)
+    x = bse.xbse(model)
     assert int(x.reference_root) == 1
     np.testing.assert_allclose(x.sectors[0].e, [-1., 0.], atol=1e-12)
     with pytest.raises(ArithmeticError, match="reference root"):
-        bse.run_xbse(model, nroots=1)
+        bse.xbse(model, nroots=1)
 
 
 def test_spin_blocks_and_subspace_covariance():

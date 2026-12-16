@@ -16,7 +16,7 @@ def _molecule():
 
 
 def _check_neutral_doublet(result):
-    neutral = bse.run_xbse(result)
+    neutral = bse.xbse(result)
     assert set(neutral.sectors) == {1, 3}
     assert neutral.reference_valid
     for sector in neutral.sectors.values():
@@ -54,10 +54,10 @@ def _assert_spin_response(result, hcore):
 def test_rohf_poles_hf_limit_and_cd_baseline(rohf, start):
     c = rohf.mo_coeff
     h = c.T @ rohf._scf_inputs.hcore @ c
-    result = gw.run_ro_gw(rohf, starting_point=start, nw=24)
+    result = gw.rogw(rohf, starting_point=start, nw=24)
     assert result.converged and (result.ncore, result.nopen) == (1, 1)
     _assert_spin_response(result, h)
-    hf = gw.run_ro_gw(rohf, starting_point=start, method="hf")
+    hf = gw.rogw(rohf, starting_point=start, method="hf")
     np.testing.assert_allclose(hf.response_f0, result.f0, atol=1e-10, rtol=0.)
     np.testing.assert_allclose(hf.screened, np.eye(len(hf.factors)), atol=0.)
     u = np.asarray(result.rotations)
@@ -79,7 +79,7 @@ def test_roks_uses_hf_dyson_baseline():
     mf = dft.ROKS(_molecule(), xc="pbe", grids_level=0).run()
     h = mf.mo_coeff.T @ mf._scf_inputs.hcore @ mf.mo_coeff
     for start in ("scalar", "semicanonical"):
-        result = gw.run_ro_gw(mf, starting_point=start, nw=24)
+        result = gw.rogw(mf, starting_point=start, nw=24)
         _assert_spin_response(result, h)
         _check_neutral_doublet(result)
         assert np.max(abs(result.qp_energy - result.gw.sigma_qp.real - result.e0)) > 1e-2
@@ -87,23 +87,23 @@ def test_roks_uses_hf_dyson_baseline():
 
 def test_inherited_ri_and_direct_with_independent_auxiliary():
     mf = scf.ROHF(_molecule(), grids_level=0, integral_storage="packed").density_fit("weigend").run()
-    fitted = gw.run_ro_gw(mf, nw=16)
+    fitted = gw.rogw(mf, nw=16)
     _check_neutral_doublet(fitted)
-    explicit = gw.run_ro_gw(mf, nw=16, auxbasis="weigend")
+    explicit = gw.rogw(mf, nw=16, auxbasis="weigend")
     np.testing.assert_allclose(fitted.qp_energy, explicit.qp_energy, atol=1e-9, rtol=0.)
     direct = scf.ROHF(_molecule(), grids_level=0).direct_scf().run()
     with pytest.raises(ValueError, match="auxbasis"):
-        gw.run_ro_gw(direct)
-    result = gw.run_ro_gw(direct, nw=16, auxbasis="weigend")
+        gw.rogw(direct)
+    result = gw.rogw(direct, nw=16, auxbasis="weigend")
     assert result.converged
     direct.mo_coeff = -direct.mo_coeff
     with pytest.raises(RuntimeError, match="changed"):
-        gw.run_ro_gw(direct, auxbasis="weigend")
+        gw.rogw(direct, auxbasis="weigend")
 
 
 @pytest.mark.parametrize("method", ["evgw0", "evgw"])
 def test_ev_spectra_and_static_base(rohf, method):
-    result = gw.run_ro_gw(rohf, method=method, nw=24)
+    result = gw.rogw(rohf, method=method, nw=24)
     _check_neutral_doublet(result)
     expected = result.e0 if method == "evgw0" else result.qp_energy
     np.testing.assert_allclose(result.gw.screening_energy, expected, atol=1e-10, rtol=0.)

@@ -38,13 +38,13 @@ def main():
     mf = scf.ROHF(mol, init_guess="hcore", conv_tol=1e-12, conv_tol_density=1e-10,
                   conv_tol_grad=1e-10, max_cycle=120).run()
     for start in ("scalar", "semicanonical"):
-        charged = gw.run_ro_gw(mf, frequency="poles", starting_point=start)
+        charged = gw.rogw(mf, frequency="poles", starting_point=start)
         for kernel in ("selective", "screened"):
             a, ab = (fragment_model(charged, i, kernel) for i in (1, 2))
             np.testing.assert_allclose(ab.h_eff, np.kron(a.h_eff, np.eye(2)), atol=1e-12, rtol=0)
             np.testing.assert_allclose(ab.reference_energy, 2*a.reference_energy, atol=1e-12, rtol=0)
             exact = lowest_fci(ab) - 2*lowest_fci(a)
-            xa, xab = bse.run_xbse(a), bse.run_xbse(ab)
+            xa, xab = bse.xbse(a), bse.xbse(ab)
             if int(xa.reference_root) or int(xab.reference_root):
                 raise RuntimeError("Reference is no longer the lowest root in its spin sector")
             defect = xab.reference_shift - 2*xa.reference_shift

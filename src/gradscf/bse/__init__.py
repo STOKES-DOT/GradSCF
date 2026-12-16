@@ -9,7 +9,7 @@ from .reference import (
     BSEReference,
 )
 from .api import BSE
-from .xbse import XBSEModel, XBSEResult, build_xbse_model, build_xbse_operator, run_xbse
+from ._xbse import XBSEModel, XBSEResult, build_xbse_model, build_xbse_operator, xbse
 from . import ep_coupling
 
 __all__ = [
@@ -31,6 +31,6 @@ __all__ = [
     'XBSEResult',
     'build_xbse_model',
     'build_xbse_operator',
-    'run_xbse',
+    'xbse',
     'ep_coupling',
 ]

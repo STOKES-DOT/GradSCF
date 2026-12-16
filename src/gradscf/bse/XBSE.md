@@ -16,8 +16,8 @@ mol = gto.M(atom="C 0 0 0; H 1 0 .4; H -1 0 .4",
             unit="Angstrom", basis="sto-3g", spin=2)
 mf = scf.ROHF(mol, init_guess="hcore", conv_tol=1e-10,
               conv_tol_density=1e-9, conv_tol_grad=1e-8).run()
-charged = gw.run_ro_gw(mf, starting_point="scalar", frequency="poles")
-neutral = bse.run_xbse(charged, kernel="selective")
+charged = gw.rogw(mf, starting_point="scalar", frequency="poles")
+neutral = bse.xbse(charged, kernel="selective")
 print(neutral.reference_root, neutral.reference_weight)
 for spin2, sector in sorted(neutral.sectors.items()):
     print(spin2 / 2, sector.e, sector.roots.converged)
@@ -30,7 +30,7 @@ For a triplet source, `-neutral.sectors[0].e[0]` is the reference triplet
 minus the lowest singlet. Check `reference_root` before equating that number
 to a gap between the lowest states of each spin.
 
-Use `bse.run_xbse(charged, kernel="screened")` for an all-screened control
+Use `bse.xbse(charged, kernel="screened")` for an all-screened control
 without repeating GW. Use `solver="davidson", nroots=3` to request at most
 three lowest roots per sector, including the reference. Increase this number
 if the reference is outside the resolved space. The default dense solver
@@ -174,7 +174,7 @@ RI rank and branch changes separately.
 
 For JAX transformations start with
 `gw.ro_gw_from_integrals(spin_fock, hcore, factors, ncore=..., nopen=...)`
-and pass its result to `bse.run_xbse`. Occupations, spin labels and all
+and pass its result to `bse.xbse`. Occupations, spin labels and all
 shapes are static. The molecular facade snapshots a converged reference.
 The tests differentiate the common-MO inputs through the QP solve,
 screening, neutral eigenvalues and reference recentering. A molecular

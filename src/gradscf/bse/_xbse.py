@@ -140,8 +140,8 @@ def _reference(roots, index):
     return choice, shift, weights[choice], missing, valid
 
 
-def run_xbse(source, *, kernel=None, solver="dense", nroots=None, tol=1e-9,
-             maxiter=100, block_size=8, max_memory=DEFAULT_MAX_MEMORY_MB):
+def xbse(source, *, kernel=None, solver="dense", nroots=None, tol=1e-9,
+         maxiter=100, block_size=8, max_memory=DEFAULT_MAX_MEMORY_MB):
     """Solve the allowed total-spin sectors of a ROGWResult or XBSEModel.
 
     The dict key is twice the target spin. nroots caps the lowest roots of
