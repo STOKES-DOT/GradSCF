@@ -164,6 +164,7 @@ def test_scalar_cd_window_preserves_internal_spectra_and_projects_response():
     full = gw.rogw(mf, nw=16)
     p = window.response_basis
     assert p.shape == (6, 4)
+    np.testing.assert_allclose(window.hcore, p.T @ full.hcore @ p, atol=1e-12, rtol=0.)
     np.testing.assert_array_equal(window.gw.qp_computed_mask, [[True] * 4 + [False] * 2] * 2)
     np.testing.assert_allclose(window.qp_energy, full.qp_energy[:, :4], atol=1e-8, rtol=0.)
     np.testing.assert_allclose(window.gw.screening_energy, full.e0, atol=1e-12, rtol=0.)

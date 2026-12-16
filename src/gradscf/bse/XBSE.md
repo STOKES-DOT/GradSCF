@@ -100,6 +100,8 @@ spectral groups in the same solve.
 qp = gw.rogw(mf, frequency="poles", starting_point="scalar", nbranches=3)
 print(qp.branches.energies, qp.branches.weights)
 print(qp.branches.margin, qp.branches.valid)
+print(qp.branches.runner_up_ratio, qp.branches.pole_gap)
+print(qp.gw.qp_residual)
 ```
 
 The final index orders groups by decreasing central spectral weight.
@@ -111,6 +113,22 @@ weight, and an almost tied runner-up can cause a branch change. The
 diagnostic arrays are stopped during AD. The selected QP root still
 uses implicit differentiation. Omitting `nbranches` sets
 `qp.branches` to `None`. The CD backend uses a local root solver.
+
+Use `runner_up_ratio` ($Z_2/Z_1$) to measure competition and `pole_gap`
+to measure the distance in Ha to the closest bath energy
+$\varepsilon_m \pm \Omega_\nu$, including modes with zero coupling. The
+distance between two Dyson roots is a separate observable. A small
+residual certifies the equation at the selected energy. It cannot establish
+the physical identity of a peak across geometries. Inspect coexisting
+branches before differentiating through a crossing.
+
+The [MOLGW graphical solver](https://github.com/molgw/molgw/blob/7d5174ec37eeac8f23811ecd16472c6efde175d1/src/m_selfenergy_tools.f90#L398-L431)
+ranks interpolated crossings by weight in a finite grid.
+[CP2K's local search](https://github.com/cp2k/cp2k/blob/1a41bd5b41a2259de3f9c73af10daee66915280d/src/rpa_gw.F#L4895-L4990)
+selects the largest weight near a Newton solution and can flag competing
+solutions. [PySCF CD](https://github.com/pyscf/pyscf/blob/fabc6273e444a34118989f0cc9697ac7381e51d0/pyscf/gw/gw_cd.py#L133-L168)
+uses a local secant iteration. These choices depend on the self-energy
+representation. Keep the frequency model fixed when comparing policies.
 
 For one electron the spin tensor contains only doublets. For the
 two-electron triplet reference, the two open orbitals supply three
@@ -162,6 +180,39 @@ print(model.h_eff, model.fz, basis.labels)
 `model.reference_energy` is the effective determinant's electronic expectation.
 It excludes nuclear repulsion. The shift from rediagonalization is returned
 separately as `neutral.reference_shift`.
+
+## Exact one-electron neutral control
+
+For $N=1$ the doublet reference and OV excitations span the supplied
+one-electron space. Every two-body term annihilates it. With $P=P_O$,
+the following scalar input gives $h_{\rm eff}=h_{\rm core}$ identically.
+
+$$
+F^0_{1e}=h_{\rm core}+J_W[P]-\tfrac12 K_W[P],\qquad
+F^z_{1e}=-\tfrac12 K_W[P].
+$$
+
+The implementation uses $h_{\rm core}$ directly in the action and its
+occupied diagonal for the determinant energy. The constraint leaves the
+charged addition and removal spectra untouched. Adding a second electron
+introduces genuine interactions. For background on self-interaction in
+one-electron GW see [Nelson et al.](https://arxiv.org/abs/cond-mat/0701592).
+
+```python
+# For an N=1 RO-GW source in the O/V frame
+raw = bse.xbse(charged)
+control = bse.xbse(charged, one_electron="exact")
+d_from_d0 = control.relative_energies(1)[1]
+
+# The same control can be assembled without solving a charged QP equation.
+model = bse.one_electron_model(hcore_mo, factors, inverse_dielectric)
+```
+
+The default retains the scalar QP model for error analysis.
+The control is exact in the supplied orthonormal frame. For a truncated
+frame the projected $h$ and its moving subspace determine the spectrum.
+This boundary condition provides no correction for an embedded
+one-electron fragment in a larger system.
 
 ## Spin projection and a reduced kernel update
 
@@ -259,6 +310,25 @@ reference. CD with 48 points, 0.001 Ha broadening and a secant solve gives
 10.098528 eV. Both calculations use the scalar start and selective kernel.
 A small Dyson residual alone cannot distinguish the physical branches.
 
+### HF comparison with XTDDFT
+
+The [XTDDFT reference implementation](https://github.com/Quantum-Chemistry-Group-BNU/XTDDFT/tree/820d22f28a36706803b9bd75b183e4c1f19a9a30)
+uses separate solvers for the three spin channels. The H4 regression
+uses the geometry and basis above, PySCF 2.9.0 ROHF, CPU FP64, dense
+`XTDA(method=0)`, `XSF_TDA_down(method=2, SA=3)` and
+`SF_TDA_up(method=2)`. Compare the raw eigenvalues in Hartree before
+applying the X-BSE reference shift. The eight singlets and one quintet
+agree directly.
+
+For the same-spin comparison remove the reference row and column.
+[XTDA's large-spin matrix plus ΔA](https://github.com/Quantum-Chemistry-Group-BNU/XTDDFT/blob/820d22f28a36706803b9bd75b183e4c1f19a9a30/XTDDFT/xtda.py#L634-L702)
+and the finite-spin projection differ in the CO and OV couplings to
+CV(1) in this HF test. The latter carry an additional
+$\sqrt{(S+1)/S}$. The regression removes that factor only in a comparison
+matrix. The physical X-BSE solver keeps the finite-spin coefficients
+and the reference. This comparison tests spin algebra in the HF limit.
+Screened kernels and general XC functionals require independent tests.
+
 ## Fragment separation
 
 The [two-fragment example](../../../examples/bse/xbse_fragments.py) duplicates
@@ -287,6 +357,10 @@ mixed tensor is assumed. This version excludes the antiresonant block,
 dynamical kernels and optical matrix elements.
 
 ## References
+
+- [Li and Liu (2010)](https://doi.org/10.1063/1.3461163) describe spin-adapted
+  open-shell response. [Zhao and Li](https://arxiv.org/abs/2511.16906)
+  develop the spin-flip-down XSF-TDA construction.
 
 - [Jin, Su and Yang (2019)](https://doi.org/10.1021/acs.jpclett.8b03337)
   motivate subspace diagonalization for single-particle propagation.

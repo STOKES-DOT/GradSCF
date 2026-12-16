@@ -49,7 +49,7 @@ class XBSEModel:
     @property
     def h_eff(self):
         """Eq. (16) in the full orbital frame, including the selective counterterm."""
-        if self.kernel == "screened":
+        if self.kernel == "screened" or self.ncore == 0:
             return self.h_screened
         b = self.factors
         diff = b - self.screened_factors
@@ -102,18 +102,31 @@ def build_xbse_model(f0, factors, screened, *, ncore, nopen, kernel="selective")
     MO order is C/O/V. The fully screened control replaces all direct terms
     by W. For an HF limit use the HF scalar Fock and identity screening.
     """
-    f0, b, metric = map(jnp.asarray, (f0, factors, screened))
-    if f0.ndim != 2 or not f0.size or f0.shape[0] != f0.shape[1]:
-        raise ValueError("Expected a square response Fock matrix")
-    n = len(f0)
+    return _assemble(f0, factors, screened, ncore, nopen, kernel, exact_one=False)
+
+
+def one_electron_model(hcore, factors, screened, *, kernel="selective"):
+    """Exact neutral N=1 control in the supplied orthonormal O/V frame.
+
+    The first orbital is singly occupied. B and ε⁻¹(0) define the normal
+    ordering and spin Focks. No charged Dyson roots enter this constraint.
+    """
+    return _assemble(hcore, factors, screened, 0, 1, kernel, exact_one=True)
+
+
+def _assemble(matrix, factors, screened, ncore, nopen, kernel, *, exact_one):
+    matrix, b, metric = map(jnp.asarray, (matrix, factors, screened))
+    if matrix.ndim != 2 or not matrix.size or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("Expected a square one-body matrix")
+    n = len(matrix)
     if b.ndim != 3 or not b.size or b.shape[1:] != (n, n) or metric.shape != (len(b), len(b)):
         raise ValueError("Incompatible RI factors and inverse dielectric")
     if (any(not isinstance(k, Integral) or isinstance(k, bool) for k in (ncore, nopen))
             or min(ncore, nopen) < 0 or ncore + nopen > n or ncore + nopen == 0):
         raise ValueError("Invalid RO occupations")
-    f0, b, metric = map(real_symmetric, (f0, b, metric))
-    dtype = jnp.result_type(f0, b, metric)
-    f0, b, metric = (x.astype(dtype) for x in (f0, b, metric))
+    matrix, b, metric = map(real_symmetric, (matrix, b, metric))
+    dtype = jnp.result_type(matrix, b, metric)
+    matrix, b, metric = (x.astype(dtype) for x in (matrix, b, metric))
     orbitals = jnp.arange(n)
     closed = orbitals < ncore
     virtual = orbitals >= ncore + nopen
@@ -126,12 +139,19 @@ def build_xbse_model(f0, factors, screened, *, ncore, nopen, kernel="selective")
     def exchange(start, stop):
         return jnp.einsum("Qpi,Qqi->pq", b[:, :, start:stop], wb[:, :, start:stop])
 
-    kc = exchange(0, ncore)
     ko = exchange(ncore, ncore + nopen)
     fz = -0.5 * ko
-    h = f0 - j + kc + 0.5 * ko
-    # 1/2 sum_sigma tr[D_sigma (h + F_sigma)] in the highest-weight reference.
-    eref = (density @ jnp.diag(h + f0) + jnp.diag(fz)[ncore:ncore + nopen].sum()) * 0.5
+    if exact_one:
+        # The two-body operator annihilates every N=1 determinant. Build
+        # F⁰ from h so the neutral action has no cancellation through W.
+        h = matrix
+        f0 = h + j + fz
+        eref = h[0, 0]
+    else:
+        f0 = matrix
+        h = f0 - j + exchange(0, ncore) - fz
+        # 1/2 sum_sigma tr[D_sigma (h + F_sigma)] in the highest-weight reference.
+        eref = (density @ jnp.diag(h + f0) + jnp.diag(fz)[ncore:ncore + nopen].sum()) * 0.5
     return XBSEModel(f0, fz, h, eref, b, wb, ncore, nopen, kernel)
 
 
@@ -172,19 +192,30 @@ def _tensor_guesses(diagonal, count, reference_index):
     return jnp.concatenate((low, probes), axis=1)
 
 
-def xbse(source, *, kernel=None, solver="dense", nroots=None, tol=1e-9,
+def xbse(source, *, kernel=None, one_electron="qp", solver="dense", nroots=None, tol=1e-9,
          maxiter=100, block_size=8, max_memory=DEFAULT_MAX_MEMORY_MB):
     """Solve the allowed total-spin sectors of a ROGWResult or XBSEModel.
 
     The dict key is twice the target spin. nroots caps the lowest roots of
     each sector, including the reference. Negative relative energies survive.
     Isolated energies are differentiable on a fixed reference-root branch.
+    For a one-electron RO-GW source, one_electron="exact" opts into the
+    bare neutral Hamiltonian. The default retains the original QP model.
     """
+    if one_electron not in ("qp", "exact"):
+        raise ValueError("one_electron must be 'qp' or 'exact'")
     if isinstance(source, ROGWResult):
-        model = build_xbse_model(source.response_f0, source.factors, source.screened,
-                                 ncore=source.ncore, nopen=source.nopen,
-                                 kernel="selective" if kernel is None else kernel)
+        kernel = "selective" if kernel is None else kernel
+        if one_electron == "exact":
+            if (source.ncore, source.nopen) != (0, 1) or source.hcore is None:
+                raise ValueError("The exact neutral limit requires one electron and hcore")
+            model = one_electron_model(source.hcore, source.factors, source.screened, kernel=kernel)
+        else:
+            model = build_xbse_model(source.response_f0, source.factors, source.screened,
+                                     ncore=source.ncore, nopen=source.nopen, kernel=kernel)
     elif isinstance(source, XBSEModel) and kernel is None:
+        if one_electron != "qp":
+            raise ValueError("The neutral Hamiltonian of an XBSEModel is already fixed")
         model = source
     else:
         raise TypeError("Supply an RO-GW result or an XBSEModel with its kernel already fixed")

@@ -39,6 +39,7 @@ class ROGWResult:
     HF limit the pole energies have only the static correction and no GW result.
     `branches` holds optional spin-resolved pole diagnostics for the spectral
     model, independent of the AD path of the selected QP observables.
+    `hcore` is the bare electronic one-body operator in the response frame.
     """
 
     f0: jax.Array
@@ -57,6 +58,7 @@ class ROGWResult:
     gw: GWResult | None
     response_basis: jax.Array | None = None
     branches: PoleBranches | None = None
+    hcore: jax.Array | None = None
 
     @property
     def qp_hamiltonian(self):
@@ -259,6 +261,7 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
         basis = jax.scipy.linalg.block_diag(jnp.eye(no, dtype=f0.dtype),
                                             rotations[0, no:, no:stop])
         f0 = basis.T @ f0 @ basis
+        hcore = basis.T @ hcore @ basis
         factors = _mo_factors(factors, basis)
         rotations = basis.T @ rotations[:, :, :stop]
         qp, e0 = qp[:, :stop], e0[:, :stop]
@@ -270,7 +273,7 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
         raise ArithmeticError("RO-GW requires converged QP roots and valid static screening")
     return ROGWResult(f0, delta, factors, screened, ncore, nopen,
                       starting_point, method, frequency, rotations, e0, qp, valid, result, basis,
-                      branches)
+                      branches, hcore)
 
 
 def _common_factors(mf, c, auxbasis, max_aux, max_memory):

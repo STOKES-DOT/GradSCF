@@ -28,15 +28,23 @@ class PoleBranches(NamedTuple):
     of adjacent levels separated by at most 1e-10 Ha, the energy is the
     weight-averaged centroid in Ha. Absent or zero-weight groups have NaN
     energy, zero weight and zero multiplicity. The (2, nmo) margin is the
-    leading weight minus the runner-up. Only `valid` certifies the selected
-    isolated Dyson root, including the pole distance and residual tests.
+    leading weight minus the runner-up. `pole_gap` measures the distance
+    in Ha from the selected QP to the nearest bath energy, including dark
+    modes. Only `valid` certifies the selected isolated Dyson root, including
+    the pole distance and residual tests.
     """
 
     energies: jax.Array
     weights: jax.Array
     multiplicities: jax.Array
     margin: jax.Array
+    pole_gap: jax.Array
     valid: jax.Array
+
+    @property
+    def runner_up_ratio(self):
+        """Relative weight of the second spectral group, independent of validity."""
+        return self.weights[..., 1] / self.weights[..., 0]
 
 
 def _leading_groups(values, weights, groups, totals, nbranches):
@@ -85,8 +93,12 @@ def _channel(energy, no, static, factors, root, vertices, omega, nbranches):
         totals = jnp.zeros_like(weights).at[groups].add(weights)
         valid = weights[k] - jnp.max(totals.at[groups[k]].set(0.)) > 1e-8
         valid &= jnp.count_nonzero(groups == groups[k]) == 1
-        valid &= jnp.min(abs(poles - values[k])) > 1e-10
-        leading = _leading_groups(values, weights, groups, totals, nbranches) if nbranches else None
+        distance = jnp.min(abs(poles - values[k]))
+        valid &= distance > 1e-10
+        leading = None
+        if nbranches:
+            ranked = _leading_groups(values, weights, groups, totals, nbranches)
+            leading = (*ranked, jax.lax.stop_gradient(distance))
         return values[k], weights[k], valid, leading
 
     # Keep branch selection entirely outside the derivative. Attach the

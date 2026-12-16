@@ -29,6 +29,45 @@ def _model(r, kernel="selective"):
                                 nopen=r.nopen, kernel=kernel)
 
 
+def test_one_electron_neutral_limit_and_response():
+    # Deliberately put the reference on the second doublet. Both the signed
+    # origin and a shift to D0 must work in a noncanonical orbital frame.
+    h = jnp.array([[.1, .18, .04], [.18, -.6, .07], [.04, .07, .9]])
+    b = jnp.array([[[.5, .3, .2], [.3, .6, .1], [.2, .1, .4]]])
+    metric = jnp.array([[.7]])
+    model = bse.one_electron_model(h, b, metric)
+    w = np.einsum("Ppq,PQ,Qrs->pqrs", b, metric, b)
+    np.testing.assert_allclose(model.fz, -.5 * w[:, 0, :, 0], atol=1e-13)
+    np.testing.assert_allclose(model.f0, h + w[:, :, 0, 0] + model.fz, atol=1e-13)
+    np.testing.assert_array_equal(model.h_eff, h)
+    np.testing.assert_allclose(model.reference_energy, h[0, 0], atol=1e-13)
+    levels, u = np.linalg.eigh(h)
+    for ms2 in (-1, 1):
+        np.testing.assert_allclose(np.linalg.eigvalsh(_dense(model, 1, ms2)),
+                                   levels - h[0, 0], atol=1e-12, rtol=0.)
+    out = bse.xbse(model)
+    assert out.reference_root == 1 and set(out.sectors) == {1}
+    np.testing.assert_allclose(out.sectors[1].e, levels - levels[1], atol=1e-12)
+    with pytest.raises(ValueError, match="already fixed"):
+        bse.xbse(model, one_electron="exact")
+    rot = np.linalg.qr(np.random.default_rng(17).normal(size=(3, 3)))[0]
+    rotated = bse.one_electron_model(rot.T @ h @ rot + 2 * np.eye(3),
+                                      rot.T @ b @ rot, metric, kernel="screened")
+    np.testing.assert_allclose(bse.xbse(rotated).relative_energies(1)[1],
+                               levels - levels[0], atol=1e-12, rtol=0.)
+
+    def gap(t):
+        m = bse.one_electron_model(h + t * b[0], b, metric * (1 + t))
+        return bse.xbse(m).relative_energies(1)[1][1]
+
+    val, slope = jax.jvp(gap, (0.,), (1.,))
+    expect = np.diag(u.T @ b[0] @ u)
+    np.testing.assert_allclose(val, levels[1] - levels[0], atol=1e-12)
+    np.testing.assert_allclose(slope, expect[1] - expect[0], atol=1e-11)
+    np.testing.assert_allclose(jax.jit(jax.grad(gap))(0.), slope, atol=1e-11)
+    np.testing.assert_allclose((gap(1e-5) - gap(-1e-5)) / 2e-5, slope, atol=1e-9)
+
+
 def test_h2_standard_bse_limit_and_triplet_degeneracy():
     r = gw.rogw(_reference(2), frequency="poles")
     model = _model(r)
@@ -109,6 +148,31 @@ def test_h4_hf_limit_and_matrix_free_davidson(h4):
     davidson = bse.xbse(r, solver="davidson", nroots=2, block_size=2)
     for spin2, sector in davidson.sectors.items():
         np.testing.assert_allclose(sector.e, x.sectors[spin2].e[:2], atol=1e-9, rtol=0)
+
+
+def test_h4_spin_blocks_against_xtddft_hf(h4):
+    # XTDDFT 820d22f, PySCF ROHF, dense XTDA(0), XSF_TDA_down(2, SA=3)
+    # and SF_TDA_up(2). Compare before the X-BSE reference shift. See XBSE.md.
+    model = _model(gw.rogw(h4, method="hf"))
+    np.testing.assert_allclose(np.linalg.eigvalsh(_dense(model, 0)), [
+        -.024841232289, .096034101360, .344951369468, .555597066638,
+        .588239791063, .776636146801, .805787756790, 1.198730525193,
+    ], atol=2e-9, rtol=0.)
+    np.testing.assert_allclose(_dense(model, 4), [[.562098541993]], atol=2e-9, rtol=0.)
+
+    # Only for this comparison, undo the finite-S factor on CO/OV ↔ CV(1).
+    op, basis = bse.build_xbse_operator(model, 2)
+    channels = np.array([label for label, _, _ in basis.labels])
+    keep = channels != "ref"
+    matrix = np.asarray(op.apply(jnp.eye(basis.size)))[np.ix_(keep, keep)]
+    kinds = channels[keep]
+    mask = np.isin(kinds, ("co", "ov"))[:, None] & (kinds == "cv1")
+    np.testing.assert_allclose(np.linalg.eigvalsh(matrix)[0], .344434264982, atol=2e-9, rtol=0.)
+    xtda = np.where(mask | mask.T, matrix / np.sqrt(2.), matrix)
+    np.testing.assert_allclose(np.linalg.eigvalsh(xtda), [
+        .397317715932, .448525300187, .591521881750,
+        .634748739488, .905884127675, .976007575575,
+    ], atol=2e-9, rtol=0.)
 
 
 def test_scalar_h4_restoring_interblock_couplings_changes_the_reference(h4):

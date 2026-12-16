@@ -113,7 +113,7 @@ def tensor_operator(model, basis, *, max_memory):
     # allocating either.  Derivatives use GEMMs of these same dimensions.
     maps = 4 * ndet * (4 * nelec + 5 * (nelec * (nelec - 1) // 2))
     pair_size = n * m if nelec >= 2 else 0
-    selective = model.kernel == "selective" and basis.reference_index is not None
+    selective = model.kernel == "selective" and model.ncore > 0 and basis.reference_index is not None
     vertices = 2 * len(left) * size if selective else 0
     reserved = (left.nbytes + right.nbytes + maps
                 + (4 * pair_size**2 + vertices) * h.dtype.itemsize)
@@ -131,7 +131,7 @@ def tensor_operator(model, basis, *, max_memory):
 
     # Diagonal orbital gaps are only a Davidson preconditioner.
     labels = np.asarray([(p, q) for _, p, q in basis.labels], dtype=np.int32)
-    eps = jnp.diag(model.f0)
+    eps = jnp.diag(h if nelec == 1 else model.f0)
     diagonal = eps[labels[:, 0]] - eps[labels[:, 1]]
     if selective:
         bare, diff, cv0 = _charge_vertices(model, basis)

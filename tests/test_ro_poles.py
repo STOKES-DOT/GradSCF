@@ -50,6 +50,10 @@ def test_spin_poles_against_explicit_transition_eigenbasis():
             order = np.argsort(-weight)[:3]
             np.testing.assert_allclose(branches.energies[s, p], levels[order], atol=1e-11, rtol=0)
             np.testing.assert_allclose(branches.weights[s, p], weight[order], atol=1e-11, rtol=0)
+            np.testing.assert_allclose(branches.runner_up_ratio[s, p],
+                                       weight[order[1]] / weight[order[0]], atol=1e-11)
+            np.testing.assert_allclose(branches.pole_gap[s, p],
+                                       np.min(abs(bath - levels[order[0]])), atol=1e-11)
             np.testing.assert_allclose(branches.margin[s, p], weight[order[0]] - weight[order[1]],
                                        atol=1e-11, rtol=0)
             np.testing.assert_allclose(result.mo_energy[s, p], levels[np.argmax(weight)], atol=1e-11, rtol=0)
@@ -93,6 +97,7 @@ def test_equal_weight_dyson_branches_are_not_certified():
         df_factors=jnp.array([[[0., b], [b, 0.]]]), static=static, nbranches=2)
     np.testing.assert_allclose(diagnostics.weights[:, 0], .5, atol=1e-11, rtol=0)
     np.testing.assert_allclose(diagnostics.margin[:, 0], 0., atol=1e-11, rtol=0)
+    np.testing.assert_allclose(diagnostics.runner_up_ratio[:, 0], 1., atol=1e-11)
     np.testing.assert_array_equal(diagnostics.valid, result.qp_branch_valid)
     np.testing.assert_allclose(result.qp_weight[:, 0], .5, atol=1e-11, rtol=0)
     assert not result.converged
@@ -147,6 +152,16 @@ def test_all_alpha_references_have_no_cv_correction(nopen, spins):
     assert result.branches.valid.all()
     selected = bse.xbse(result)
     screened = bse.xbse(result, kernel="screened")
+    if nopen == 1:
+        original = np.asarray(result.qp_energy).copy()
+        constrained = bse.xbse(result, one_electron="exact")
+        np.testing.assert_allclose(constrained.sectors[1].e, jnp.diag(h) - h[0, 0],
+                                   atol=1.e-12, rtol=0.)
+        assert np.max(abs(selected.sectors[1].e - constrained.sectors[1].e)) > 1.e-6
+        np.testing.assert_array_equal(result.qp_energy, original)
+    else:
+        with pytest.raises(ValueError, match="one electron"):
+            bse.xbse(result, one_electron="exact")
     assert set(selected.sectors) == spins
     for spin in spins:
         np.testing.assert_allclose(selected.sectors[spin].e, screened.sectors[spin].e,
