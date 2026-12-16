@@ -19,6 +19,7 @@ from ..ao2mo.active import read_ao_representation
 from ..integrals.molecular.factorization import eri_pair_matrix_to_df_factors_traceable
 from ..scf._pytree import pytree_dataclass
 from ..scf.autodiff import SCFDifferentiationConfig
+from ._ro_poles import PoleBranches, g0w0_poles
 from .evgw import evgw_cd_unrestricted
 from .g0w0 import _mo_factors, g0w0_cd_unrestricted
 from .outer_response import require_real, require_valid
@@ -36,6 +37,8 @@ class ROGWResult:
     The nested GW result keeps all poles, with QP coverage marked explicitly
     by `gw.qp_computed_mask`. In the unscreened
     HF limit the pole energies have only the static correction and no GW result.
+    `branches` holds optional spin-resolved pole diagnostics for the spectral
+    model, independent of the AD path of the selected QP observables.
     """
 
     f0: jax.Array
@@ -53,6 +56,7 @@ class ROGWResult:
     converged: jax.Array
     gw: GWResult | None
     response_basis: jax.Array | None = None
+    branches: PoleBranches | None = None
 
     @property
     def qp_hamiltonian(self):
@@ -148,7 +152,7 @@ def _response_window(nvir, nmo, noccupied, starting_point, method, frequency):
 
 def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
                          starting_point="scalar", method="g0w0", frequency="cd",
-                         nw=100, eta=1e-3, nvir=None,
+                         nw=100, eta=1e-3, nvir=None, nbranches=0,
                          max_memory=DEFAULT_MAX_MEMORY_MB, max_aux=1024, **controls):
     """RO-GW in a common MO frame with true high-spin occupations.
 
@@ -158,6 +162,8 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
     full-frequency `frequency="poles"` reference. For evGW and evGW0 use
     `max_iter`, `tol`, `damping` or `diis_space`. Derivatives assume isolated
     block eigenvalues, fixed occupations and a smooth converged QP branch.
+    Only `frequency="poles"` supports `nbranches >= 2` for ranked spin
+    diagnostics. A rejected QP branch still raises in this high-level driver.
 
     By default all QP levels enter the response. For scalar G0W0-CD,
     `nvir=k` restricts QP targets and the response to C, O and the lowest
@@ -180,6 +186,8 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
     stop = _response_window(nvir, nmo, nocc[0], starting_point, method, frequency)
     if frequency not in ("cd", "poles") or (frequency == "poles" and method != "g0w0"):
         raise ValueError("Expected frequency='cd' or frequency='poles' for G0W0")
+    if frequency != "poles" and nbranches != 0:
+        raise ValueError("nbranches requires frequency='poles'")
     # The GW driver plans its own dynamic workspace. The static reference
     # also retains two spin vertices, dielectric, factor, RHS and solution.
     available = workspace_bytes(max_memory, device=array_device(factors, spin_fock),
@@ -198,15 +206,18 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
         elif not float(gap) > 1e-8:
             raise ValueError("nvir splits a virtual cluster. Choose a gap above 1e-8 Ha.")
     density = tuple(jnp.diag((jnp.arange(nmo) < no).astype(e0.dtype)) for no in nocc)
+    branches = None
     if method == "hf" or frequency == "poles":
         if controls:
             raise ValueError("The HF limit and pole reference accept no CD solver controls")
         static = _hf_diagonal(hcore, factors, density, rotations, nocc)
         result = None
         if frequency == "poles":
-            from ._ro_poles import g0w0_poles
             result = g0w0_poles(mo_energy=e0, mo_coeff=rotations, nocc=nocc,
-                                 df_factors=factors, static=static, max_memory=max_memory)
+                                 df_factors=factors, static=static, max_memory=max_memory,
+                                 nbranches=nbranches)
+            if nbranches:
+                result, branches = result
     else:
         # Using h0 for the reference potential in CD yields the fixed Dyson
         # baseline diag(U.T @ (h + J - K_sigma) @ U), even for a KS source.
@@ -258,7 +269,8 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
     elif not bool(valid):
         raise ArithmeticError("RO-GW requires converged QP roots and valid static screening")
     return ROGWResult(f0, delta, factors, screened, ncore, nopen,
-                      starting_point, method, frequency, rotations, e0, qp, valid, result, basis)
+                      starting_point, method, frequency, rotations, e0, qp, valid, result, basis,
+                      branches)
 
 
 def _common_factors(mf, c, auxbasis, max_aux, max_memory):
@@ -292,7 +304,7 @@ def _common_factors(mf, c, auxbasis, max_aux, max_memory):
 
 
 def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis=None,
-         nvir=None, max_aux=1024, max_memory=None, **controls):
+         nvir=None, nbranches=0, max_aux=1024, max_memory=None, **controls):
     """Build the shared RO-GW inputs from a converged ROHF/ROKS or RHF/RKS.
 
     The eager facade orders common spatial columns by occupations 2/1/0.
@@ -301,6 +313,8 @@ def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis
     For example, `rogw(mf, nvir=8)` retains all occupied and eight scalar
     virtual poles for the QP targets and X-BSE only. Screening and internal
     Green's function sums still span all common MOs.
+    For the spectral model only, `rogw(mf, frequency="poles", nbranches=3)`
+    also reports the top three branch groups for each spin and orbital.
     """
     from ..scf.facade import RKS
     from ..scf.roks import ROKS
@@ -326,4 +340,4 @@ def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis
     return ro_gw_from_integrals(
         c.T @ jnp.stack(fs) @ c, hcore, factors, ncore=ncore, nopen=nopen,
         method=method, frequency=frequency, starting_point=starting_point, nvir=nvir,
-        max_aux=max_aux, max_memory=max_memory, **controls)
+        nbranches=nbranches, max_aux=max_aux, max_memory=max_memory, **controls)

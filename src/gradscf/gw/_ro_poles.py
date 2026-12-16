@@ -6,6 +6,9 @@ transition frame so derivatives do not depend on a basis for degenerate RPA
 modes. This branch solves a different frequency model from finite-eta CD.
 """
 
+from numbers import Integral
+from typing import NamedTuple
+
 import jax
 import jax.numpy as jnp
 
@@ -16,6 +19,34 @@ from ..solvers.eigen.spectral import inverse_sqrt
 from .g0w0 import _mo_factors
 from .outer_response import require_occupation_gap, require_real
 from .types import GWResult
+
+
+class PoleBranches(NamedTuple):
+    """Stopped branch diagnostics in descending central projector weight.
+
+    The first three arrays have shape (2, nmo, nbranches). Within a cluster
+    of adjacent levels separated by at most 1e-10 Ha, the energy is the
+    weight-averaged centroid in Ha. Absent or zero-weight groups have NaN
+    energy, zero weight and zero multiplicity. The (2, nmo) margin is the
+    leading weight minus the runner-up. Only `valid` certifies the selected
+    isolated Dyson root, including the pole distance and residual tests.
+    """
+
+    energies: jax.Array
+    weights: jax.Array
+    multiplicities: jax.Array
+    margin: jax.Array
+    valid: jax.Array
+
+
+def _leading_groups(values, weights, groups, totals, nbranches):
+    ranked, indices = jax.lax.top_k(totals, nbranches)
+    moments = jnp.zeros_like(values).at[groups].add(values * weights)
+    sizes = jnp.zeros_like(groups).at[groups].add(1)
+    present = ranked > 0
+    energies = moments[indices] / jnp.where(present, ranked, 1.)
+    return (jnp.where(present, energies, jnp.nan), ranked,
+            jnp.where(present, sizes[indices], 0), ranked[0] - ranked[1])
 
 
 def _rpa(energies, factors, nocc):
@@ -31,7 +62,7 @@ def _rpa(energies, factors, nocc):
     return root, t @ inverse_sqrt(root, 0.)
 
 
-def _channel(energy, no, static, factors, root, vertices, omega):
+def _channel(energy, no, static, factors, root, vertices, omega, nbranches):
     nmo, modes = energy.size, root.shape[0]
     coupling = jnp.einsum("Qpm,Ql->pml", factors, vertices)
     sign = jnp.where(jnp.arange(nmo) < no, -1., 1.)
@@ -55,11 +86,12 @@ def _channel(energy, no, static, factors, root, vertices, omega):
         valid = weights[k] - jnp.max(totals.at[groups[k]].set(0.)) > 1e-8
         valid &= jnp.count_nonzero(groups == groups[k]) == 1
         valid &= jnp.min(abs(poles - values[k])) > 1e-10
-        return values[k], weights[k], valid
+        leading = _leading_groups(values, weights, groups, totals, nbranches) if nbranches else None
+        return values[k], weights[k], valid, leading
 
     # Keep branch selection entirely outside the derivative. Attach the
     # converged diagonal Dyson equations together, including higher response.
-    seed, weight, valid = jax.lax.map(dominant, (static, coupling))
+    seed, weight, valid, leading = jax.lax.map(dominant, (static, coupling))
 
     def evaluate(qp):
         shifted = qp[:, None, None, None] * eye - blocks
@@ -76,15 +108,18 @@ def _channel(energy, no, static, factors, root, vertices, omega):
     sigma, z = evaluate(qp)
     error = qp - static - sigma
     valid &= (abs(error) < 1e-9) & (abs(z - weight) < 1e-8)
-    return require_converged_derivative(qp, valid), sigma, z, error, valid
+    return require_converged_derivative(qp, valid), sigma, z, error, valid, leading
 
 
-def g0w0_poles(*, mo_energy, mo_coeff, nocc, df_factors, static, max_memory=None):
+def g0w0_poles(*, mo_energy, mo_coeff, nocc, df_factors, static, max_memory=None, nbranches=0):
     """Evaluate all real diagonal G0W0 roots with fixed integer spin occupations.
 
     Input energies and fixed HF baselines are in Hartree. ``mo_coeff`` rotates
     from the common spatial frame into each spin pole frame. The dense solver
     stores one arrowhead matrix at a time and targets small reference tests.
+    Return a GWResult by default. A static `nbranches >= 2` returns
+    `(GWResult, PoleBranches)` from the same diagonalizations. The rankings
+    remain available for ambiguous roots. They do not participate in AD.
     """
     energy, coeff, factors, static = map(jnp.asarray, (mo_energy, mo_coeff, df_factors, static))
     require_real(energy, coeff, factors, static)
@@ -93,6 +128,9 @@ def g0w0_poles(*, mo_energy, mo_coeff, nocc, df_factors, static, max_memory=None
     dimension = 1 + modes * nmo
     if not modes or dimension > 1024:
         raise ValueError(f"RO-GW pole oracle requires arrowhead dimension 2..1024, got {dimension}")
+    if (isinstance(nbranches, bool) or not isinstance(nbranches, Integral)
+            or (nbranches != 0 and not 2 <= nbranches <= dimension)):
+        raise ValueError(f"nbranches must be zero or an integer from 2 to {dimension}")
     dtype = jnp.result_type(energy, coeff, factors, static)
     if dtype != jnp.float64:
         raise ValueError("RO-GW pole oracle requires real float64 inputs")
@@ -106,11 +144,14 @@ def g0w0_poles(*, mo_energy, mo_coeff, nocc, df_factors, static, max_memory=None
     b = jax.vmap(lambda u: _mo_factors(factors, u))(coeff)
     root, vertices = _rpa(energy, b, nocc)
     omega = jnp.linalg.eigvalsh(jax.lax.stop_gradient(root))
-    channels = [_channel(e, no, base, f, root, vertices, omega)
+    channels = [_channel(e, no, base, f, root, vertices, omega, int(nbranches))
                 for e, no, base, f in zip(energy, nocc, static, b)]
-    qp, sigma, weight, residual, valid = jax.tree.map(lambda *x: jnp.stack(x), *channels)
-    return GWResult(mo_energy=qp, mo_coeff=coeff, screening_energy=energy,
+    qp, sigma, weight, residual, valid, leading = jax.tree.map(lambda *x: jnp.stack(x), *channels)
+    result = GWResult(mo_energy=qp, mo_coeff=coeff, screening_energy=energy,
                     converged=jnp.all(valid), converged_mask=valid,
                     qp_computed_mask=jnp.ones_like(valid), qp_branch_valid=valid,
                     sigma_qp=sigma.astype(jnp.complex128), qp_weight=weight, qp_residual=residual,
                     method="g0w0_poles")
+    if nbranches:
+        return result, PoleBranches(*leading, valid)
+    return result

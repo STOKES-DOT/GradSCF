@@ -93,6 +93,32 @@ enlarged Hermitian matrix and attaches the implicit diagonal Dyson root
 derivative. A weight below 0.5 can be the largest weight. A tie, a dark
 pole collision or a failed Dyson residual check invalidates that branch.
 
+To inspect competing poles on small references, request the leading
+spectral groups in the same solve.
+
+```python
+qp = gw.rogw(mf, frequency="poles", starting_point="scalar", nbranches=3)
+print(qp.branches.energies, qp.branches.weights)
+print(qp.branches.margin, qp.branches.valid)
+```
+
+The final index orders groups by decreasing central spectral weight.
+Contributions within a degenerate group are summed before ranking.
+The energy is a weight-averaged centroid in Hartree. The margin is the
+dimensionless weight difference between the two leading groups. Report
+the weights as well as the margin. An isolated winner can have a small
+weight, and an almost tied runner-up can cause a branch change. The
+diagnostic arrays are stopped during AD. The selected QP root still
+uses implicit differentiation. Omitting `nbranches` sets
+`qp.branches` to `None`. The CD backend uses a local root solver.
+
+For one electron the spin tensor contains only doublets. For the
+two-electron triplet reference, the two open orbitals supply three
+independent singlet OO combinations. Neither reference has a closed
+orbital. Therefore the selective and all-screened kernels are identical,
+and these cases test the propagator, self-screening and truncation.
+Testing the CV correction requires a closed and a virtual orbital.
+
 ## Charged poles and neutral response
 
 `charged.qp_hamiltonian` holds the two charged operators. The proposed
