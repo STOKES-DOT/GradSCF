@@ -85,6 +85,11 @@ def test_h4_full_frequency_and_spin_completeness(h4, start, gap, weight):
     assert x.reference_valid and int(x.reference_root) == 0
     np.testing.assert_allclose(x.reference_weight, weight, atol=1e-9, rtol=0)
     np.testing.assert_allclose(-x.sectors[0].e[0], gap, atol=1e-9, rtol=0)
+    from_s0 = x.relative_energies(spin2=0)
+    np.testing.assert_allclose(from_s0[0][0], 0., atol=1e-12)
+    np.testing.assert_allclose(from_s0[2][0], gap, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(from_s0[2] - from_s0[2][0], x.relative_energies(2)[2],
+                               atol=1e-12, rtol=0)
     assert {k: len(v.e) for k, v in x.sectors.items()} == {0: 8, 2: 7, 4: 1}
     model = _model(r)
     for spin2, sector in x.sectors.items():
@@ -157,8 +162,31 @@ def test_reference_is_not_necessarily_the_lowest_root():
     x = bse.xbse(model)
     assert int(x.reference_root) == 1
     np.testing.assert_allclose(x.sectors[0].e, [-1., 0.], atol=1e-12)
+    np.testing.assert_allclose(x.relative_energies(0)[0], [0., 1.], atol=1e-12)
+    np.testing.assert_allclose(x.relative_energies(0, 1)[0], [-1., 0.], atol=1e-12)
+    with pytest.raises(ValueError, match="spin2"):
+        x.relative_energies(1)
+    with pytest.raises(ValueError, match="root"):
+        x.relative_energies(0, -1)
     with pytest.raises(ArithmeticError, match="reference root"):
         bse.xbse(model, nroots=1)
+
+
+def test_davidson_retains_reference_and_low_singlet_and_triplet_roots():
+    rng = np.random.default_rng(516)
+    n = 17
+    b = rng.normal(size=(8, n, n)) * .012
+    f = np.diag(np.r_[-.9, -.23, -.14, np.linspace(.05, 10., n-3)])
+    f[0, 1] = f[1, 0] = .012
+    model = bse.build_xbse_model(f, b + b.transpose(0, 2, 1), .7*np.eye(8),
+                                  ncore=1, nopen=2)
+    exact = bse.xbse(model, nroots=6)
+    iterative = bse.xbse(model, nroots=6, solver="davidson", tol=1e-8)
+    assert int(exact.reference_root) == int(iterative.reference_root)
+    for spin in (0, 2):
+        assert np.all(iterative.sectors[spin].roots.converged)
+        np.testing.assert_allclose(iterative.relative_energies(0)[spin],
+                                   exact.relative_energies(0)[spin], rtol=0., atol=1.e-8)
 
 
 def test_spin_blocks_and_subspace_covariance():

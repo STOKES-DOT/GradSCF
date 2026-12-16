@@ -1,4 +1,6 @@
 """Spin purity, multiplet dimensions and the CV phase of the X-BSE basis."""
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -116,3 +118,29 @@ def test_cv_tensor_blocks_against_slater_condon(nopen):
     a11 = gaps(f) - 2 / nopen * gaps(z, 1) - attraction
     np.testing.assert_allclose(projected[np.ix_(idx, idx)], np.block([[a00, a01], [a01.T, a11]]),
                                rtol=1e-12, atol=1e-12)
+
+
+def test_virtual_rich_action_and_adjoint_fit_small_workspace():
+    # 48 MOs, C/O/V = 1/2/45. The old four full deletion-string x MO x MO
+    # panels already exceeded this budget for a single column.
+    rng = np.random.default_rng(512)
+    n = 48
+    f = jnp.diag(jnp.linspace(-1., 1., n))
+    metric = jnp.diag(jnp.linspace(.3, .9, 5))
+    size = spin_tensor_basis(n, 1, 2, 2).size
+    b = jnp.asarray(.03 * rng.normal(size=(5, n, n)))
+    db = jnp.asarray(.03 * rng.normal(size=b.shape))
+    x, y = jnp.asarray(rng.normal(size=(2, size, 3)))
+
+    def action(vertices, block):
+        symmetric = vertices + vertices.swapaxes(1, 2)
+        model = build_xbse_model(f, symmetric, metric, ncore=1, nopen=2)
+        op, _ = build_xbse_operator(model, 2, max_memory=16)
+        return op.apply(block)
+
+    apply = jax.jit(action)
+    _, tangent = jax.jvp(lambda factors: apply(factors, x), (b,), (db,))
+    _, pullback = jax.vjp(apply, b, x)
+    grad_b, grad_x = pullback(y)
+    np.testing.assert_allclose(jnp.vdot(grad_b, db), jnp.vdot(tangent, y), atol=1e-11, rtol=0)
+    np.testing.assert_allclose(grad_x, apply(b, y), atol=1e-11, rtol=0)

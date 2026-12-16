@@ -44,10 +44,14 @@ def main():
             # The reference is determined by overlap. Only here is it the lowest triplet.
             if int(result.reference_root) != 0:
                 raise RuntimeError("Reference triplet changed")
-            gap = -float(result.sectors[0].e[0]) * EV_PER_HARTREE
-            excitation = float(result.sectors[2].e[1]) * EV_PER_HARTREE
+            from_s0 = result.relative_energies(spin2=0)
+            gap = float(from_s0[2][0]) * EV_PER_HARTREE
+            excitation = float(result.relative_energies(spin2=2)[2][1]) * EV_PER_HARTREE
             print(f"{start:16s} {kernel:10s} {weight}   {result.reference_weight:.8f} "
                   f"{gap:11.7f} {excitation:11.7f}")
+            if start == "scalar" and kernel == "selective":
+                print("S1-S5 from S0 (eV)", np.asarray(from_s0[0][1:6]) * EV_PER_HARTREE)
+                print("T1-T5 from S0 (eV)", np.asarray(from_s0[2][:5]) * EV_PER_HARTREE)
 
 
 if __name__ == "__main__":

@@ -31,8 +31,10 @@ from .types import GWResult
 class ROGWResult:
     """Common-frame F⁰, spin QP corrections and whitened B and ε⁻¹(0).
 
-    `rotations[s]` maps pole coordinates to the common frame. The nested
-    GW result uses those same rotations as its coefficients. In the unscreened
+    `rotations[s]` maps retained pole coordinates to the common response frame.
+    If truncated, `response_basis` embeds that frame into the full input MOs.
+    The nested GW result keeps all poles, with QP coverage marked explicitly
+    by `gw.qp_computed_mask`. In the unscreened
     HF limit the pole energies have only the static correction and no GW result.
     """
 
@@ -50,6 +52,7 @@ class ROGWResult:
     qp_energy: jax.Array
     converged: jax.Array
     gw: GWResult | None
+    response_basis: jax.Array | None = None
 
     @property
     def qp_hamiltonian(self):
@@ -104,24 +107,50 @@ def _hf_diagonal(hcore, factors, density, rotations, nocc):
                         axis1=1, axis2=2)
 
 
-def _static_metric(result, factors, nocc, max_aux):
+def _static_metric(result, factors, nocc, max_aux, *, scalar_window=False):
     # W always uses the GW driver's recorded screening spectrum, including W0
     # for evGW0. Rotate only the vertices. The auxiliary metric is shared.
-    b = jax.vmap(lambda u: _mo_factors(factors, u))(result.mo_coeff)
-    nmo = factors.shape[-1]
-    state = build_static_screening(
-        result.screening_energy, b, max_aux=max_aux,
-        occupied=tuple(tuple(range(no)) for no in nocc),
-        virtual=tuple(tuple(range(no, nmo)) for no in nocc))
+    if scalar_window:
+        from .polarizability import rho_response_iw
+        from .screened import StaticScreening
+
+        # Both spin frames share the same poles. A single (C+O, O+V) panel
+        # contains all transitions, including those outside the QP window.
+        na, nb = nocc
+        u, energy = result.mo_coeff[0], result.screening_energy[0]
+        ov = u[:, :na].T @ factors @ u[:, nb:]
+        pi = rho_response_iw(0., energy, ov[:, :, na-nb:], spin_factor=2.)
+        pi += rho_response_iw(0., energy, ov[:, :nb, :], spin_factor=2.)
+        gap = jnp.minimum(*(jnp.min(energy[n:]) - jnp.max(energy[:n]) for n in nocc))
+        epsilon = jnp.eye(len(factors), dtype=factors.dtype) - pi
+        state = StaticScreening(epsilon, gap > 1e-10, gap, cholesky=jnp.linalg.cholesky(epsilon))
+    else:
+        b = jax.vmap(lambda u: _mo_factors(factors, u))(result.mo_coeff)
+        nmo = factors.shape[-1]
+        state = build_static_screening(
+            result.screening_energy, b, max_aux=max_aux,
+            occupied=tuple(tuple(range(no)) for no in nocc),
+            virtual=tuple(tuple(range(no, nmo)) for no in nocc))
     solved = solve_static_screening(state, jnp.eye(state.naux, dtype=factors.dtype))
     return solved.solution, solved.converged
 
 
+def _response_window(nvir, nmo, noccupied, starting_point, method, frequency):
+    if nvir is None:
+        return nmo
+    if (isinstance(nvir, bool) or not isinstance(nvir, Integral)
+            or not 1 <= nvir <= nmo - noccupied):
+        raise ValueError("nvir must be a positive count within the common virtual space")
+    if (starting_point, method, frequency) != ("scalar", "g0w0", "cd"):
+        raise ValueError("nvir requires scalar G0W0-CD with a common virtual pole frame")
+    return noccupied + int(nvir)
+
+
 def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
                          starting_point="scalar", method="g0w0", frequency="cd",
-                         nw=100, eta=1e-3,
+                         nw=100, eta=1e-3, nvir=None,
                          max_memory=DEFAULT_MAX_MEMORY_MB, max_aux=1024, **controls):
-    """RO-GW in a common MO frame using all levels and true high-spin occupations.
+    """RO-GW in a common MO frame with true high-spin occupations.
 
     Supply both RO spin Focks, the bare core and symmetric whitened factors
     (Q,p,q). Use `method="hf"` to switch off correlation and screening.
@@ -129,6 +158,11 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
     full-frequency `frequency="poles"` reference. For evGW and evGW0 use
     `max_iter`, `tol`, `damping` or `diis_space`. Derivatives assume isolated
     block eigenvalues, fixed occupations and a smooth converged QP branch.
+
+    By default all QP levels enter the response. For scalar G0W0-CD,
+    `nvir=k` restricts QP targets and the response to C, O and the lowest
+    k eigenvectors of the scalar V block. G and W retain the full spectra.
+    The response-space approximation requires a separated virtual cutoff.
     """
     spin_fock, hcore, factors = map(jnp.asarray, (spin_fock, hcore, factors))
     if (hcore.ndim != 2 or not hcore.size or hcore.shape[0] != hcore.shape[1]
@@ -143,6 +177,7 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
             or ncore < 0 or nopen < 0 or ncore + nopen > nmo):
         raise ValueError("Invalid RO core/open occupation counts")
     nocc = (int(ncore + nopen), int(ncore))
+    stop = _response_window(nvir, nmo, nocc[0], starting_point, method, frequency)
     if frequency not in ("cd", "poles") or (frequency == "poles" and method != "g0w0"):
         raise ValueError("Expected frequency='cd' or frequency='poles' for G0W0")
     # The GW driver plans its own dynamic workspace. The static reference
@@ -150,11 +185,18 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
     available = workspace_bytes(max_memory, device=array_device(factors, spin_fock),
                                 resident_bytes=array_storage_bytes(spin_fock, hcore, factors))
     naux = factors.shape[0]
-    count = naux**2 if method == "hf" else 2 * factors.size + 4 * naux**2
+    vertices = naux * nocc[0] * (2 * nmo - nocc[1]) if stop < nmo else 2 * factors.size
+    count = naux**2 if method == "hf" else vertices + 4 * naux**2
     if count * jnp.result_type(factors, spin_fock, hcore).itemsize > available:
         raise ValueError("RO-GW static screening exceeds max_memory")
     spin_fock, hcore, factors = map(real_symmetric, (spin_fock, hcore, factors))
     e0, rotations = _poles(spin_fock, nocc, starting_point)
+    if stop < nmo:
+        gap = e0[0, stop] - e0[0, stop - 1]
+        if isinstance(gap, jax.core.Tracer):
+            require_valid(gap > 1e-8, gap, "RO-GW virtual cutoff")
+        elif not float(gap) > 1e-8:
+            raise ValueError("nvir splits a virtual cluster. Choose a gap above 1e-8 Ha.")
     density = tuple(jnp.diag((jnp.arange(nmo) < no).astype(e0.dtype)) for no in nocc)
     if method == "hf" or frequency == "poles":
         if controls:
@@ -174,6 +216,8 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
                     max_memory=max_memory)
         if method == "g0w0":
             driver = g0w0_cd_unrestricted
+            if stop < nmo:
+                opts["orbs"] = tuple(range(stop))
             allowed = {"qp_solver"}
         elif method in ("evgw", "evgw0"):
             driver = evgw_cd_unrestricted
@@ -192,17 +236,29 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
         valid = jnp.all(jnp.isfinite(qp))
     else:
         qp = result.mo_energy
-        covered = jnp.all(result.qp_computed_mask & result.converged_mask)
-        screened, valid = _static_metric(result, factors, nocc, max_aux)
+        covered = jnp.all(result.qp_computed_mask[:, :stop] & result.converged_mask[:, :stop])
+        screened, valid = _static_metric(result, factors, nocc, max_aux, scalar_window=stop < nmo)
         valid &= covered & result.converged
+    f0 = spin_fock.mean(axis=0)
+    basis = None
+    if stop < nmo:
+        # C and O stay in their original gauge. Use the selected scalar
+        # eigenvectors only in V, even when the input virtuals are rotated.
+        no = nocc[0]
+        basis = jax.scipy.linalg.block_diag(jnp.eye(no, dtype=f0.dtype),
+                                            rotations[0, no:, no:stop])
+        f0 = basis.T @ f0 @ basis
+        factors = _mo_factors(factors, basis)
+        rotations = basis.T @ rotations[:, :, :stop]
+        qp, e0 = qp[:, :stop], e0[:, :stop]
     delta = _rotate(rotations, qp - e0)
     valid &= jnp.all(jnp.isfinite(delta)) & jnp.all(jnp.isfinite(screened))
     if isinstance(valid, jax.core.Tracer):
         require_valid(valid, jnp.max(jnp.abs(delta)), "RO-GW")
     elif not bool(valid):
         raise ArithmeticError("RO-GW requires converged QP roots and valid static screening")
-    return ROGWResult(spin_fock.mean(axis=0), delta, factors, screened, ncore, nopen,
-                      starting_point, method, frequency, rotations, e0, qp, valid, result)
+    return ROGWResult(f0, delta, factors, screened, ncore, nopen,
+                      starting_point, method, frequency, rotations, e0, qp, valid, result, basis)
 
 
 def _common_factors(mf, c, auxbasis, max_aux, max_memory):
@@ -236,12 +292,15 @@ def _common_factors(mf, c, auxbasis, max_aux, max_memory):
 
 
 def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis=None,
-         max_aux=1024, max_memory=None, **controls):
+         nvir=None, max_aux=1024, max_memory=None, **controls):
     """Build the shared RO-GW inputs from a converged ROHF/ROKS or RHF/RKS.
 
     The eager facade orders common spatial columns by occupations 2/1/0.
     An explicit auxbasis changes the interaction used for Hartree, exchange
     and screening in the GW step only. The original RO Fock stays fixed.
+    For example, `rogw(mf, nvir=8)` retains all occupied and eight scalar
+    virtual poles for the QP targets and X-BSE only. Screening and internal
+    Green's function sums still span all common MOs.
     """
     from ..scf.facade import RKS
     from ..scf.roks import ROKS
@@ -256,6 +315,7 @@ def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis
     ncore = int(np.count_nonzero(occ == 2))
     nopen = int(mf.mol.spin)
     c = jnp.asarray(mf.mo_coeff)[:, np.argsort(-occ, kind="stable")]
+    _response_window(nvir, c.shape[1], ncore + nopen, starting_point, method, frequency)
     require_real(c)
     res = mf.scf_result
     fs = ((res.fock_matrix_alpha, res.fock_matrix_beta) if isinstance(mf, ROKS)
@@ -265,5 +325,5 @@ def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis
     factors = _common_factors(mf, c, auxbasis, max_aux, max_memory)
     return ro_gw_from_integrals(
         c.T @ jnp.stack(fs) @ c, hcore, factors, ncore=ncore, nopen=nopen,
-        method=method, frequency=frequency, starting_point=starting_point,
+        method=method, frequency=frequency, starting_point=starting_point, nvir=nvir,
         max_aux=max_aux, max_memory=max_memory, **controls)

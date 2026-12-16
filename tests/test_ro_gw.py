@@ -155,3 +155,32 @@ def test_ro_gw_rejects_bad_inputs_and_missing_qp_lanes(monkeypatch):
     monkeypatch.setattr(gw.ro, "g0w0_cd_unrestricted", incomplete)
     with pytest.raises(ArithmeticError, match="converged QP roots"):
         gw.ro_gw_from_integrals(f, h, b, ncore=1, nopen=1)
+
+
+def test_scalar_cd_window_preserves_internal_spectra_and_projects_response():
+    mol = gto.M(atom="H 0 0 0; H 0 0 1.4; H 1 .1 3.5", unit="Bohr", basis="6-31g", spin=1)
+    mf = scf.ROHF(mol, grids_level=0).density_fit("weigend").run()
+    window = gw.rogw(mf, nvir=2, nw=16)
+    full = gw.rogw(mf, nw=16)
+    p = window.response_basis
+    assert p.shape == (6, 4)
+    np.testing.assert_array_equal(window.gw.qp_computed_mask, [[True] * 4 + [False] * 2] * 2)
+    np.testing.assert_allclose(window.qp_energy, full.qp_energy[:, :4], atol=1e-8, rtol=0.)
+    np.testing.assert_allclose(window.gw.screening_energy, full.e0, atol=1e-12, rtol=0.)
+    np.testing.assert_allclose(window.screened, full.screened, atol=1e-12, rtol=0.)
+    np.testing.assert_allclose(window.factors, p.T @ full.factors @ p, atol=1e-12)
+    np.testing.assert_allclose(window.response_f0, p.T @ full.response_f0 @ p, atol=1e-8)
+    _check_neutral_doublet(window)
+
+
+def test_scalar_window_rejects_split_clusters_and_unsupported_frames():
+    h = jnp.diag(jnp.array([-1., -.4, .1, .1]))
+    args = (jnp.stack((h, h)), h, jnp.ones((1, 4, 4)))
+    for option in (dict(starting_point="semicanonical"), dict(method="evgw"), dict(frequency="poles")):
+        with pytest.raises(ValueError, match="scalar G0W0"):
+            gw.ro_gw_from_integrals(*args, ncore=1, nopen=1, nvir=1, **option)
+    with pytest.raises(ValueError, match="cluster"):
+        gw.ro_gw_from_integrals(*args, ncore=1, nopen=1, nvir=1)
+    for invalid in (0, 3, 1.5, True):
+        with pytest.raises(ValueError, match="nvir"):
+            gw.ro_gw_from_integrals(*args, ncore=1, nopen=1, nvir=invalid)

@@ -30,6 +30,21 @@ For a triplet source, `-neutral.sectors[0].e[0]` is the reference triplet
 minus the lowest singlet. Check `reference_root` before equating that number
 to a gap between the lowest states of each spin.
 
+Use a common origin for vertical spectra. For example, request at least
+six roots per sector for five excited singlets and five triplets.
+
+```python
+from_s0 = neutral.relative_energies(spin2=0)
+singlets = from_s0[0][1:6]  # S1 through S5 relative to S0
+triplets = from_s0[2][:5]   # T1 through T5 relative to S0
+from_t1 = neutral.relative_energies(spin2=2)
+within_triplet = from_t1[2][1:6]
+```
+
+The energy origin is an explicit state. The method retains signed differences
+and the origin itself. Check spin ordering and convergence before interpreting
+a chosen origin as the ground state.
+
 Use `bse.xbse(charged, kernel="screened")` for an all-screened control
 without repeating GW. Use `solver="davidson", nroots=3` to request at most
 three lowest roots per sector, including the reference. Increase this number
@@ -56,6 +71,13 @@ Using this diagonal retains the static exchange splitting for the scalar
 start and replaces the reference XC potential for ROKS. A fitted SCF
 can supply its RI factors. For direct SCF supply a GW `auxbasis`. A
 separate auxiliary fit changes the GW interaction and its static baseline.
+
+For spin-scalar CD G0W0, `gw.rogw(mf, nvir=32)` computes QP energies
+for C, O and the 32 lowest scalar virtual poles. G and W retain every
+orbital. The response uses this smaller common frame. The embedding
+`charged.response_basis` maps it to the full MO frame. Check the
+excitation spectrum as the window grows. A cut through a virtual cluster
+is rejected. The default `nvir=None` keeps the complete space.
 
 | Option | Meaning and limits |
 | --- | --- |
@@ -153,18 +175,23 @@ Tests compare this reduction with independent Slater–Condon projections
 of the full selective Hamiltonian.
 
 The base screened action groups determinants by the strings left after
-deleting one or two electrons. For each two-hole string it applies
-$B_P X (\epsilon^{-1}B)_P^T$ and sums over auxiliary indices. Davidson
-requires neither a four-index interaction nor a dense response matrix.
-The pair workspace still scales as the number of distinct two-hole strings
-times $n_{MO}^2$ times the block width. This research implementation targets
-small spaces. `max_memory` checks selected arrays in decimal MB and does
-not cap the compiler, Python host maps or AD tape.
+deleting one or two electrons. A determinant contains at most one virtual
+electron. If it remains in the spectator string, all deleted indices
+belong to C or O. Otherwise one member of each deleted pair still belongs
+to C or O. With $m=n_C+n_O$, this bounds the two RI projections by
+$(n_{MO}m)^2$ entries each. Amplitude panels use at most $n_{MO}m$ or
+$m^2$ rows per two-hole string, times the simultaneous vector count.
+Davidson avoids the full interaction and dense response matrices.
+`max_memory` checks selected arrays in decimal MB. It does not cap the
+compiler, Python host maps or AD tape.
 
 ## Reference selection and differentiation
 
 The reference index maximizes squared overlap with the reference CSF in
-the same-spin sector. In a partial solve the missing total weight bounds
+the same-spin sector. Davidson starts with that CSF explicitly, low-gap
+configurations and a reproducible random complement. A small residual
+alone only certifies an eigenpair. Check the root ordering against a
+larger search space near a crossing. In a partial solve the missing total weight bounds
 the weight of any unseen root. An unresolved maximum fails in eager mode
 and yields invalid shifted energies under tracing. Inspect
 `sector.roots.response_valid` and `sector.roots.converged`. The ordinary

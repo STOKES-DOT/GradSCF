@@ -79,6 +79,22 @@ class XBSEResult(NamedTuple):
     missing_weight: jax.Array
     reference_valid: jax.Array
 
+    def relative_energies(self, spin2, root=0):
+        """Return all sectors in Ha relative to one computed state.
+
+        The origin is a doubled spin and a zero-based index within its
+        sector. Retain the zero and all lower states, including their signs.
+        """
+        if (isinstance(spin2, bool) or not isinstance(spin2, Integral)
+                or spin2 not in self.sectors):
+            raise ValueError("Choose a computed spin2 sector")
+        sector = self.sectors[spin2]
+        if (isinstance(root, bool) or not isinstance(root, Integral)
+                or not 0 <= root < len(sector.e)):
+            raise ValueError("Choose a computed root in the origin sector")
+        origin = sector.e[root]
+        return {s: states.e - origin for s, states in self.sectors.items()}
+
 
 def build_xbse_model(f0, factors, screened, *, ncore, nopen, kernel="selective"):
     """Construct Eqs. (13)–(17) from the *response* F⁰, B[Q,p,q] and ε⁻¹(0).
@@ -140,6 +156,22 @@ def _reference(roots, index):
     return choice, shift, weights[choice], missing, valid
 
 
+def _tensor_guesses(diagonal, count, reference_index):
+    """Keep the reference CSF and low-gap CSFs intact in the initial subspace."""
+    size = len(diagonal)
+    width = min(size, count + 1)  # include the solver's boundary root
+    if reference_index is not None:
+        diagonal = diagonal.at[reference_index].set(-jnp.inf)
+    indices = jnp.argsort(diagonal)[:width]
+    low = jax.nn.one_hot(indices, size, dtype=diagonal.dtype).T
+    # A second block provides overlap with symmetry sectors absent in the seeds.
+    extra = min(size - width, width)
+    if not extra:
+        return low
+    probes = jax.random.normal(jax.random.PRNGKey(0), (size, extra), dtype=diagonal.dtype)
+    return jnp.concatenate((low, probes), axis=1)
+
+
 def xbse(source, *, kernel=None, solver="dense", nroots=None, tol=1e-9,
          maxiter=100, block_size=8, max_memory=DEFAULT_MAX_MEMORY_MB):
     """Solve the allowed total-spin sectors of a ROGWResult or XBSEModel.
@@ -172,7 +204,10 @@ def xbse(source, *, kernel=None, solver="dense", nroots=None, tol=1e-9,
         op = tensor_operator(model, basis, max_memory=max_memory)
         count = basis.size if nroots is None else min(basis.size, nroots)
         config = EigenSolverConfig(method=solver, nroots=count, atol=tol, maxiter=maxiter)
-        results[spin2] = solve_hermitian(op, config=config, _batch_size=block_size)
+        guesses = (_tensor_guesses(op.diagonal, count, basis.reference_index)
+                   if solver == "davidson" else None)
+        results[spin2] = solve_hermitian(op, config=config, initial_vectors=guesses,
+                                         _batch_size=block_size)
     index, shift, weight, missing, valid = _reference(results[model.nopen], reference_index)
     sectors = {}
     for spin2, roots in results.items():

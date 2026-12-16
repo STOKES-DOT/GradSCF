@@ -1,35 +1,86 @@
-"""Spin-free Slater determinant action for the screened RI Hamiltonian.
+"""Spin-free projected action of the screened RI Hamiltonian.
 
-For fixed N and M, deleting one or two spin orbitals leaves a string K.
-All determinants with the same K have the same removed spin content.
-In the two-body action we contract L @ X[K] @ R.T, where X is the
-antisymmetrized amplitude for equal spins and the alpha-beta amplitude
-otherwise. Gathering ordered pairs counts each physical pair just once.
+Each determinant has at most one electron in V. If the spectator string
+after deletion already contains it, every deleted orbital is in C+O.
+Otherwise orient the deleted pair as (p, i) with i in C+O. This bounds
+the two-body RI projections by (nmo * (ncore + nopen))² elements each.
 """
 from itertools import combinations
+from typing import NamedTuple
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .._cache import array_cache
 from .._memory import workspace_bytes
 from ..solvers import LinearOperator
 
 
-def _deletions(determinants, nmo):
-    one, two = [], []
-    singles, pairs = {}, {}
+class _Panel(NamedTuple):
+    width: int
+    strings: int
+    links: np.ndarray
+    reverse: np.ndarray | None
+
+    def apply(self, x, y, direct, exchange=None):
+        """Gather amplitudes by spectator, act on removed indices and scatter."""
+        row, column, index, phase = self.links
+        count = x.shape[1]
+        # One extra zero column for a missing reversed-spin partner.
+        panel = jnp.zeros((self.width, self.strings + 1, count), x.dtype)
+        panel = panel.at[index, column].set(phase[:, None] * x[row], unique_indices=True)
+        matrix = direct[:self.width, :self.width]
+        result = matrix @ panel[:, :self.strings].reshape(self.width, -1)
+        if exchange is not None:
+            swapped = panel[:, self.reverse].reshape(self.width, -1)
+            result -= exchange[:self.width, :self.width] @ swapped
+        gathered = result.reshape(self.width, self.strings, count)[index, column]
+        return y.at[row].add(phase[:, None] * gathered)
+
+
+@array_cache(maxsize=12, max_bytes=24_000_000)
+def _deletions(determinants, nmo, occupied):
+    """Group one- and two-electron deletions by V occupancy of the spectator."""
+    # The four groups are singles without/with a V spectator, then pairs.
+    links = [[], [], [], []]
+    ids = [{}, {}, {}, {}]
+    virtual = (1 << nmo) - (1 << occupied)
+    virtual |= virtual << nmo
     for row, det in enumerate(determinants):
-        occ = [p for p in range(2 * nmo) if (det >> p) & 1]
+        occ = []
+        bits = det
+        while bits:
+            occ.append((bits & -bits).bit_length() - 1)
+            bits &= bits - 1
         for i, p in enumerate(occ):
             rest = det ^ (1 << p)
-            one.append((row, singles.setdefault(rest, len(singles)), p % nmo, (-1)**i))
+            group = int(bool(rest & virtual))
+            column = ids[group].setdefault(rest, len(ids[group]))
+            links[group].append((row, column, p % nmo, (-1)**i))
         for (i, p), (j, q) in combinations(enumerate(occ), 2):
             rest = det ^ (1 << p) ^ (1 << q)
-            two.append((row, pairs.setdefault(rest, len(pairs)), p % nmo, q % nmo,
-                        (-1)**(i+j-1), int(p // nmo == q // nmo)))
-    return (len(singles), np.asarray(one, np.int32).reshape(-1, 4).T,
-            len(pairs), np.asarray(two, np.int32).reshape(-1, 6).T)
+            group = 2 + int(bool(rest & virtual))
+            phase = (-1)**(i+j-1)
+            if q % nmo >= occupied:
+                p, q, phase = q, p, -phase
+            key = (rest, p // nmo, q // nmo)
+            column = ids[group].setdefault(key, len(ids[group]))
+            links[group].append((row, column, (p % nmo) * occupied + q % nmo, phase))
+
+    panels = []
+    for group, (table, entries) in enumerate(zip(ids, links)):
+        if not entries:
+            continue
+        width = occupied if group % 2 else nmo
+        reverse = None
+        if group >= 2:
+            width *= occupied
+            # For equal spins both contractions use the same column. For
+            # opposite spins only the reversed ordering contributes exchange.
+            reverse = np.asarray([table.get((k, t, s), len(table)) for k, s, t in table],
+                                 dtype=np.int32)
+        panels.append(_Panel(width, len(table), np.asarray(entries, np.int32).T, reverse))
+    return panels
 
 
 def _charge_vertices(model, basis):
@@ -50,50 +101,52 @@ def _charge_vertices(model, basis):
 
 
 def tensor_operator(model, basis, *, max_memory):
-    """Project H_eff - E_ref into one spin block without constructing H or U."""
+    """Project H_eff - E_ref without a pair panel over two virtual indices."""
     h, left, right = model.h_screened, model.factors, model.screened_factors
     n, size = h.shape[0], basis.size
     if not size:
         raise ValueError("Empty target-spin sector")
     ndet = len(basis.determinants)
-    nelec = 2 * model.ncore + model.nopen
-    available = workspace_bytes(max_memory, resident_bytes=left.nbytes + right.nbytes)
-    if 4 * ndet * (4 * nelec + 3 * nelec * (nelec - 1)) > available:
-        raise ValueError("X-BSE deletion maps exceed max_memory")
-    ns, (d, k, p, sign), npair, (e, pair_id, a, b, phase, same) = _deletions(basis.determinants, n)
+    m = model.ncore + model.nopen
+    nelec = model.ncore + m
+    # Charge the static topology and the two (pi,qj) contractions before
+    # allocating either.  Derivatives use GEMMs of these same dimensions.
+    maps = 4 * ndet * (4 * nelec + 5 * (nelec * (nelec - 1) // 2))
+    pair_size = n * m if nelec >= 2 else 0
+    selective = model.kernel == "selective" and basis.reference_index is not None
+    vertices = 2 * len(left) * size if selective else 0
+    reserved = (left.nbytes + right.nbytes + maps
+                + (4 * pair_size**2 + vertices) * h.dtype.itemsize)
+    available = workspace_bytes(max_memory, resident_bytes=reserved)
+    panels = _deletions(basis.determinants, n, m)
+    direct = exchange = None
+    if pair_size:
+        # <p i|q j> = (p q|i j), <p i|j q> = (p j|q i).
+        direct = jnp.einsum("Ppq,Pij->piqj", left, right[:, :m, :m]).reshape(pair_size, pair_size)
+        exchange = jnp.einsum("Ppj,Pqi->piqj", left[:, :, :m],
+                              right[:, :, :m]).reshape(pair_size, pair_size)
     weights = jnp.asarray(basis.values, dtype=h.dtype)
     rows, cols = basis.rows, basis.cols
+    workspace = sum(4 * p.width * (p.strings + 1) + 2 * p.links.shape[1] for p in panels)
 
     # Diagonal orbital gaps are only a Davidson preconditioner.
     labels = np.asarray([(p, q) for _, p, q in basis.labels], dtype=np.int32)
     eps = jnp.diag(model.f0)
     diagonal = eps[labels[:, 0]] - eps[labels[:, 1]]
-    selective = model.kernel == "selective" and basis.reference_index is not None
     if selective:
         bare, diff, cv0 = _charge_vertices(model, basis)
         diagonal = diagonal + cv0 * jnp.sum(bare * diff, axis=0)
 
     def apply(block):
-        count = block.shape[1]
-        if (2 * ns * n + 4 * npair * n * n) * count * h.dtype.itemsize > available:
+        if workspace * block.shape[1] * h.dtype.itemsize > available:
             raise ValueError("X-BSE intermediate strings exceed max_memory. Reduce block_size.")
-        x = jnp.zeros((ndet, count), h.dtype).at[rows].add(weights[:, None] * block[cols])
-        singles = jnp.zeros((ns, n, count), h.dtype).at[k, p].add(sign[:, None] * x[d])
-        one = (h @ singles)[k, p]
-        y = jnp.zeros_like(x).at[d].add(sign[:, None] * one)
-        if npair:
-            pair = jnp.zeros((npair, n, n, count), h.dtype)
-            values = phase[:, None] * x[e]
-            pair = pair.at[pair_id, a, b].add(values)
-            pair = pair.at[pair_id, b, a].add(-same[:, None] * values)
-
-            # Stream auxiliary indices, keeping only one pair-amplitude panel.
-            def contract(i, result):
-                temp = jnp.einsum("pq,kqsv->kpsv", left[i], pair)
-                return result + jnp.einsum("rs,kpsv->kprv", right[i], temp)
-
-            acted = jax.lax.fori_loop(0, left.shape[0], contract, jnp.zeros_like(pair))
-            y = y.at[e].add(phase[:, None] * acted[pair_id, a, b])
+        x = jnp.zeros((ndet, block.shape[1]), h.dtype).at[rows].add(weights[:, None] * block[cols])
+        y = jnp.zeros_like(x)
+        for panel in panels:
+            if panel.reverse is None:
+                y = panel.apply(x, y, h)
+            else:
+                y = panel.apply(x, y, direct, exchange)
         projected = jnp.zeros_like(block).at[cols].add(weights[:, None] * y[rows])
         if selective:
             # Include either CV(0) endpoint, counting the intersection once.
