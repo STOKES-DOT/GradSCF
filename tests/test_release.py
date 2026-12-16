@@ -79,7 +79,8 @@ def test_disallow_extra_distributions(bundle):
         release.missing_files(TAG, bundle, {})
 
 
-def test_reject_different_pypi_sdist(bundle, monkeypatch):
+@pytest.mark.parametrize("failure", ["wrong_hash", "wrong_name", "yanked"])
+def test_reject_different_pypi_sdist(bundle, monkeypatch, failure):
     dist = bundle / "packages"
     path = dist / "gradscf-1.2.3.tar.gz"
     sdist = dict(packagetype="sdist", filename=path.name, digests={"sha256": release.digest(path)})
@@ -90,7 +91,59 @@ def test_reject_different_pypi_sdist(bundle, monkeypatch):
         return io.BytesIO(json.dumps({"urls": [sdist]}).encode())
 
     monkeypatch.setattr(release, "urlopen", response)
-    release.check_pypi(TAG, dist)
-    path.write_bytes(b"changed")
+    assert release.published(TAG, dist, "gradscf")
+    assert not release.published(TAG, dist, "gradscf-cuda")
+    if failure == "wrong_hash":
+        path.write_bytes(b"changed")
+    elif failure == "wrong_name":
+        sdist["filename"] = "gradscf-1.0.0.tar.gz"
+    else:
+        sdist["yanked"] = True
     with pytest.raises(ValueError, match="PyPI"):
-        release.check_pypi(TAG, dist)
+        release.stage_pypi(TAG, dist, "gradscf-cuda", bundle / "out")
+
+
+@pytest.mark.parametrize("project,core_available,expected", [
+    ("gradscf", False, "gradscf-1.2.3.tar.gz"),
+    ("gradscf-cuda", True, "gradscf_cuda-1.2.3.tar.gz"),
+    ("gradscf", True, None),
+])
+def test_pypi_stages_one_project_or_skips_replay(bundle, monkeypatch, project, core_available, expected):
+    queries = []
+
+    def published(tag, dist, name):
+        queries.append(name)
+        return name == "gradscf" and core_available
+
+    monkeypatch.setattr(release, "published", published)
+    output = bundle / "out"
+    release.stage_pypi(TAG, bundle / "packages", project, output)
+    assert queries == (["gradscf"] if project == "gradscf" else ["gradscf", "gradscf-cuda"])
+    assert list(output.iterdir()) == ([output / expected] if expected else [])
+    if expected:
+        assert (output / expected).read_bytes() == (bundle / "packages" / expected).read_bytes()
+
+
+def test_cuda_requires_published_core_and_fresh_destination(bundle, monkeypatch):
+    dist = bundle / "packages"
+    output = bundle / "out"
+    monkeypatch.setattr(release, "published", lambda *args: False)
+    with pytest.raises(ValueError, match="before gradscf-cuda"):
+        release.stage_pypi(TAG, dist, "gradscf-cuda", output)
+    with pytest.raises(ValueError, match="Expected gradscf"):
+        release.stage_pypi(TAG, dist, "other", output)
+    assert not output.exists()
+    output.mkdir()
+    (output / "unexpected.whl").touch()
+    with pytest.raises(FileExistsError):
+        release.stage_pypi(TAG, dist, "gradscf", output)
+
+
+def test_confirm_retries_missing_distribution(bundle, monkeypatch):
+    monkeypatch.setattr(release.time, "sleep", lambda _: None)
+    replies = iter([False, False, True])
+    monkeypatch.setattr(release, "published", lambda *args: next(replies))
+    release.confirm_pypi(TAG, bundle / "packages", "gradscf")
+    monkeypatch.setattr(release, "published", lambda *args: False)
+    with pytest.raises(RuntimeError, match="no sdist"):
+        release.confirm_pypi(TAG, bundle / "packages", "gradscf")

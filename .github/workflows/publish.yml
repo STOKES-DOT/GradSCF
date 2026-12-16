@@ -9,6 +9,14 @@ on:
         description: Existing stable release to resume (vMAJOR.MINOR.PATCH)
         required: true
         type: string
+      project:
+        description: Publish one project. CUDA requires the same core release on PyPI.
+        required: true
+        type: choice
+        default: gradscf
+        options:
+          - gradscf
+          - gradscf-cuda
 
 permissions:
   contents: read
@@ -30,6 +38,7 @@ jobs:
     outputs:
       commit: ${{ steps.packages.outputs.commit }}
       tools: ${{ steps.packages.outputs.tools }}
+      artifact: ${{ steps.archive.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -49,9 +58,10 @@ jobs:
           python -m twine check bundle/packages/*.tar.gz
           echo "commit=$(cat release-commit)" >> "$GITHUB_OUTPUT"
           echo "tools=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - id: archive
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: release-packages
+          name: release-packages-${{ github.run_attempt }}
           path: bundle/
           if-no-files-found: error
           retention-days: 7
@@ -69,7 +79,8 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: release-packages
+          artifact-ids: ${{ needs.prepare.outputs.artifact }}
+          merge-multiple: true
           path: bundle
       - name: Verify release again and attach missing files
         env:
@@ -78,9 +89,12 @@ jobs:
         run: python3 tools/release.py upload "$TAG" "$EXPECTED"
 
   pypi:
+    name: Publish ${{ inputs.project || 'gradscf' }} to PyPI
     needs: [prepare, attach]
     runs-on: ubuntu-latest
     environment: pypi
+    env:
+      PROJECT: ${{ github.event_name == 'workflow_dispatch' && inputs.project || 'gradscf' }}
     permissions:
       contents: read
       id-token: write
@@ -92,15 +106,18 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: release-packages
+          artifact-ids: ${{ needs.prepare.outputs.artifact }}
+          merge-multiple: true
           path: bundle
-      - name: Recheck the live release and any existing PyPI files after approval
+      - name: Check the live release and stage only the requested distribution
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED: ${{ needs.prepare.outputs.commit }}
-        run: python3 tools/release.py verify "$TAG" "$EXPECTED"
-      - name: Publish only the two verified GradSCF source distributions
+        run: python3 tools/release.py stage "$TAG" "$EXPECTED" "$PROJECT"
+      - name: Upload one verified source distribution
+        if: hashFiles('pypi-dist/*.tar.gz') != ''
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
-          packages-dir: bundle/packages/
-          skip-existing: true
+          packages-dir: pypi-dist/
+      - name: Confirm the PyPI filename and SHA-256
+        run: python3 tools/release.py confirm "$TAG" "$PROJECT"

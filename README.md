@@ -250,7 +250,8 @@ python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download
 
 For versions available on PyPI, use `python -m pip install gradscf` or
 `python -m pip install 'gradscf[model]'`. The [publishing workflow](.github/RELEASING.md)
-uses the same two source distributions for GitHub and PyPI.
+publishes the core package first. Until the matching CUDA plugin is on
+PyPI, use the GitHub release installation files for GPU support.
 
 The Apple silicon command pairs the GradSCF CPU wheel with JAX 0.8.1 and a
 community build of [JAX-XC 0.0.11](https://github.com/sail-sg/jax_xc/tree/v0.0.11)
