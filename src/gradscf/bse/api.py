@@ -3,6 +3,7 @@
 from dataclasses import fields
 import jax
 import numpy as np
+from gradscf.io._hooks import recorded
 from .._cache import static_controls
 from .types import BSEConfig
 from .space import make_bse_space, SpinBSESpace
@@ -61,6 +62,7 @@ class BSE:
             self.screening_virtual,
         )
 
+    @recorded("bse")
     def kernel(self):
         self._state_key = None
         self.converged = None

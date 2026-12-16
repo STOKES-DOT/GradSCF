@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Literal
 from dataclasses import replace
 
+from gradscf.io._hooks import recorded
 from ..scf.reference import as_reference
 from ..tools import spectra
 from ..tools.spectra import HARTREE_TO_EV
@@ -296,6 +297,7 @@ class TDA(_BaseTD):
             return UnrestrictedTDA(**kwargs)
         return RestrictedCasidaTDDFT(**self._restricted_solver_kwargs(molecule))
 
+    @recorded("td")
     def kernel(self, nstates: int | None = None) -> Any:
         nroots = self.nstates if nstates is None else nstates
         self._solver = self._build_solver()
@@ -327,6 +329,7 @@ class TDDFT(_BaseTD):
             return UnrestrictedCasidaTDDFT(**self._unrestricted_solver_kwargs(molecule))
         return RestrictedCasidaTDDFT(**self._restricted_solver_kwargs(molecule))
 
+    @recorded("td")
     def kernel(self, nstates: int | None = None) -> Any:
         nroots = self.nstates if nstates is None else nstates
         self._solver = self._build_solver()

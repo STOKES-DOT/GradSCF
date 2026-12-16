@@ -6,10 +6,11 @@ from dataclasses import replace
 from typing import Any
 from typing import Literal
 
+import jax
 import jax.numpy as jnp
 from jaxtyping import Array
 
-from ..solvers import EigenSolverConfig, LinearOperator, solve_rpa
+from ..solvers import EigenSolverConfig, LinearOperator, RPAResult, solve_rpa
 from ..solvers.eigen.rpa import implicit_differential_davidson_lowest_tdhf
 from .defaults import (
     FULL_TDDFT_DAVIDSON_MAX_CYCLE,
@@ -58,6 +59,7 @@ def _finalize_casida_result(
     nocc: int,
     nvir: int,
     converged=True,
+    rpa: RPAResult | None = None,
 ) -> TDDFTResult:
     valid = jnp.isfinite(w) & (w > excitation_threshold)
     order = jnp.argsort(jnp.where(valid, w, jnp.inf))
@@ -74,11 +76,20 @@ def _finalize_casida_result(
     x = x * scale[jnp.newaxis, :]
     y = y * scale[jnp.newaxis, :]
 
+    residual_norms = root_converged = response_valid = None
+    if rpa is not None:
+        converged = jnp.all(rpa.converged)
+        residual_norms = jnp.where(keep_mask, jax.lax.stop_gradient(rpa.residual_norms[keep]), jnp.inf)
+        root_converged = keep_mask & rpa.converged[keep]
+        response_valid = keep_mask & rpa.response_valid[keep]
     return TDDFTResult(
         excitation_energies=energies,
         x_amplitudes=x.T.reshape(-1, nocc, nvir),
         y_amplitudes=y.T.reshape(-1, nocc, nvir),
         converged=jnp.asarray(converged) & jnp.all(keep_mask),
+        residual_norms=residual_norms,
+        root_converged=root_converged,
+        response_valid=response_valid,
     )
 
 
@@ -164,7 +175,7 @@ def solve_casida_from_tdhf_operator(
         return _finalize_casida_result(
             solved.values, solved.x, solved.y, nroots=nroots,
             excitation_threshold=excitation_threshold, matrix_eps=matrix_eps,
-            nocc=nocc, nvir=nvir, converged=jnp.all(solved.converged),
+            nocc=nocc, nvir=nvir, rpa=solved,
         )
 
     w, x_vecs, y_vecs, converged = implicit_differential_davidson_lowest_tdhf(

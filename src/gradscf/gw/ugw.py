@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import weakref
 
+from gradscf.io._hooks import recorded
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -187,6 +188,7 @@ class UGW:
         self._ri_key = self._ri_factors = None
         return self
 
+    @recorded("gw")
     def kernel(self, orbs: Sequence[int] | None = None):
         self.result, self._source_key, self.converged = None, None, False
         self._bse_factors = None

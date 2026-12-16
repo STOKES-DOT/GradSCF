@@ -37,6 +37,7 @@ dependencies = [
 Repository = "https://github.com/STOKES-DOT/GradSCF"
 
 [project.optional-dependencies]
+io = ["h5py>=3.8"]
 cuda12 = ["gradscf-cuda==1.0.0", "jax[cuda12]>=0.6.2"]
 cuda13 = ["gradscf-cuda==1.0.0", "jax[cuda13]>=0.8.1"]
 model = [
@@ -49,6 +50,7 @@ scgw = ["sparse-ir>=1.1.7,<2"]
 nnao = ["gradscf[model]"]
 comparison-tests = ["pytest>=8.0", "pyscf>=2.3.0"]
 dev = [
+  "h5py>=3.8",
   "pytest>=8.0",
   "gradscf[model]",
 ]
@@ -76,6 +78,7 @@ exclude = ["gradscf.integrals._native.*", "gradscf.integrals.basis.data.pyscf_ba
            "gradscf.model.nnao.tests*", "gradscf.model.nnao.vendor*"]
 
 [tool.setuptools.package-data]
+"gradscf.io" = ["README.md"]
 "gradscf.model" = ["README.md"]
 "gradscf.model.autoxc" = ["*.md"]
 "gradscf.model.autoxc.workflows.xc100" = ["prompts/*.md", "swarm_campaign.json"]

@@ -8,6 +8,7 @@ from threading import RLock
 import jax
 import jax.numpy as jnp
 
+from gradscf.io._hooks import recorded
 from gradscf._cache import array_cache, static_controls
 from gradscf._memory import (
     compiled_memory_mb, resolve_memory_mb, tree_storage_bytes, validate_memory_mb, workspace_bytes,
@@ -116,6 +117,7 @@ class CASCI:
     def converged(self):
         return False if self.result is None else self.result.converged
 
+    @recorded("mc")
     def run(self, *, ci0=None):
         """Solve in the supplied MO frame and store an independent result."""
         from gradscf.scf.facade import RKS

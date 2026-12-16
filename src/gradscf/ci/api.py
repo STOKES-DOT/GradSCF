@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from gradscf.io._hooks import recorded
 from .._memory import resolve_memory_mb, tree_storage_bytes, workspace_bytes
 from .integrals import reference_from_source, from_orbitals
 from .space import make_ci_space, make_uci_space, _selected_ranks
@@ -70,6 +71,7 @@ class CI:
                         gradient_mode=self.gradient_mode, adjoint_tol=self.adjoint_tol,
                         adjoint_max_cycle=self.adjoint_max_cycle)
 
+    @recorded("ci")
     def kernel(self):
         return self._determinant_kernel(is_unrestricted_source(self.mf))
 
@@ -192,6 +194,7 @@ class CISDTQ(CI):
 
 class UCI(CI):
     """Variational CI in a fixed (Nalpha,Nbeta) sector, not spin adapted."""
+    @recorded("ci")
     def kernel(self):
         return self._determinant_kernel(True)
 
@@ -231,6 +234,7 @@ class UCIS(UCI):
         super().__init__(mf, max_excitation=1, **kwargs)
         self.e = self.amplitudes = None
 
+    @recorded("cis")
     def kernel(self):
         if self.excitation_ranks is not None:
             raise ValueError("UCIS has a fixed singles space; excitation_ranks is not supported")
@@ -295,6 +299,7 @@ class CIS(CI):
         self.singlet = None if is_unrestricted_source(mf) else (True if singlet is None else singlet)
         self.e = self.amplitudes = None
 
+    @recorded("cis")
     def kernel(self):
         return self._kernel()
 
@@ -365,6 +370,7 @@ class CIS_D(CIS):
         self.denominator_tol = denominator_tol
         self.e_cis = self.correction = self.cis_result = None
 
+    @recorded("cis_d")
     def kernel(self):
         self._kernel(include_df=True)
         self.cis_result = self.result

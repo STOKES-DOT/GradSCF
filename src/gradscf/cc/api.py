@@ -3,6 +3,7 @@
 from dataclasses import fields
 import jax
 import jax.numpy as jnp
+from gradscf.io._hooks import recorded
 from .._memory import array_device, resolve_memory_mb, tree_storage_bytes
 from ..scf.reference import (reference_from_source, UnrestrictedReference,
                              unrestricted_reference_from_source, is_unrestricted_source)
@@ -88,6 +89,7 @@ class CC:
                 # Only the selected representation is ever materialized.
                 return prepare(mode)
 
+    @recorded("cc")
     def kernel(self, t1=None, t2=None):
         # A failed rebuild cannot leave a previous snapshot available to
         # Lambda/properties/EOM, including when source validation raises.
@@ -180,6 +182,7 @@ class CC:
     def eaccsd(self, **kwargs):
         return self.EOMEA(**kwargs).kernel()
 
+    @recorded("cc_lambda")
     def solve_lambda(self, *, _extra=()):
         ref = self._ready()
         self.lambda_result = (solve_lambda_from_integrals(
@@ -193,6 +196,7 @@ class CC:
         self.converged_lambda = bool(self.lambda_result.converged)
         return self.l1, self.l2
 
+    @recorded("cc_triples")
     def triples(self, *, variant=None, orbital_basis="canonical",
                 max_triples_elements=2_000_000, algorithm="auto",
                 max_workspace_elements=2_000_000):

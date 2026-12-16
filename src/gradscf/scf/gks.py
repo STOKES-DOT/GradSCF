@@ -14,7 +14,8 @@ from jaxtyping import Array
 from ..dft.xc import grid_energy, grid_value_and_grad, hybrid_coeff, parse_recipe, xc_type
 from .core import _contains_jax_tracer, _host_float_unless_traced
 from .facade import _BaseKS
-from .iteration import _spin_program
+from .iteration import _HistoryFields, _diagnostics, _spin_program
+from gradscf.io._hooks import recorded
 from gradscf.scf.inputs.assembly import build_uks_integral_inputs
 from ..solvers.scf import SCFConfig, SCFState, orbital_gradient_norm, orbital_orthogonalizer, solve_scf
 from .rks import RKSResult
@@ -36,6 +37,11 @@ class GKSResult(RKSResult):
     """Spinor orbitals/density/Fock of size 2*nao and single occupations."""
 
     orbital_gradient_norm: float
+
+
+@dataclass(frozen=True)
+class _RecordedGKSResult(GKSResult, _HistoryFields):
+    """GKS result with scalar diagnostics from the spinor scan."""
 
 
 def _hermitian(a: Array) -> Array:
@@ -452,14 +458,16 @@ def run_gks_from_integrals(
     eps0, c0 = _spinor_diagonalize(h, x)
     dm0 = _spinor_density(c0, occ) if init_density is None else jnp.asarray(init_density, dtype=complex_dtype)
     _validate_hermitian(dm0, (2*n, 2*n), "init_density")
-    final, converged, cycles, gradient = _run_gks_iterations(
+    final, converged, cycles, gradient, diagnostics = _run_gks_iterations(
         h=h, s2=s2, x=x, occ=occ, nocc=int(nelectron), dm0=dm0, c0=c0, eps0=eps0,
         eri=eri, eri_lr=eri_lr, df_factors=df_factors, df_factors_lr=df_factors_lr, direct_basis=direct_basis,
         ao=ao, deriv=deriv, weights=weights, grid_ao=grid_ao, cfg=cfg, kind=kind,
         nuclear_repulsion=nuclear_repulsion, dispersion_energy=dispersion_energy,
     )
     traced = _contains_jax_tracer((converged, cycles))
-    return GKSResult(
+    result_type = _RecordedGKSResult if cfg.record_history else GKSResult
+    return result_type(
+        **diagnostics,
         converged=converged if traced else bool(converged),
         cycles=cycles if traced else int(cycles),
         total_energy=_host_float_unless_traced(final.energy),
@@ -538,9 +546,11 @@ def _run_gks_iterations(
             f+cfg.level_shift*(s2-s2 @ state.density @ s2)),
         config=SCFConfig(max_cycle=cfg.max_cycle, conv_tol=cfg.conv_tol,
             conv_tol_density=cfg.conv_tol_density, conv_tol_grad=cfg.conv_tol_grad,
-            damping=cfg.damping, fock_damping_cycles=2,
+            damping=cfg.damping, fock_damping_cycles=2, record_energy=cfg.record_history,
+            cycle_observer=cfg.cycle_observer,
             energy_only=cfg.convergence_metric == "energy", refresh_on_convergence=incremental))
-    return result.state, result.converged, result.cycles, result.metrics.gradient
+    diagnostics = _diagnostics(result) if cfg.record_history else {}
+    return result.state, result.converged, result.cycles, result.metrics.gradient, diagnostics
 
 
 @dataclass
@@ -562,6 +572,7 @@ class GKS(_BaseKS):
         return GKSConfig(xc_spec=self.xc, collinear=self.collinear,
                          df_max_rank=self.df_max_rank, **self._molecular_controls())
 
+    @recorded("scf")
     def kernel(self, dm0: Array | None = None) -> Any:
         cfg = self._config()
         _validate_mode(cfg)
@@ -575,7 +586,7 @@ class GKS(_BaseKS):
                 cart=mol.cart, grids_level=self.grids_level, max_l=self.max_l,
                 integral_backend=self.integral_backend, grid_ao_backend=self.grid_ao_backend,
                 libcint_geometry_grad_policy=self.geometry_grad_policy,
-                init_guess=init_guess if supplied is None else "hcore", chkfile=self.chkfile,
+                init_guess=init_guess if supplied is None else "hcore", chkfile=None,
                 init_guess_sap_basis=self.sap_basis,
                 init_guess_chkfile_project=self.init_guess_chkfile_project, verbose=mol.verbose,
                 scf_history_matrices=48,

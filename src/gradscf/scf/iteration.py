@@ -6,14 +6,30 @@ conventions without maintaining another iteration or DIIS implementation.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import wraps
 
 import jax
 import jax.numpy as jnp
 
 from .._cache import static_controls
-from ..solvers.scf import SCFConfig, SCFState, orbital_gradient_norm, solve_scf
+from ..solvers.scf import SCFConfig, SCFHistory, SCFState, orbital_gradient_norm, solve_scf
 from .core import _build_density_from_occ, _diagonalize_fock, _orthogonalizer
+
+
+@dataclass(frozen=True, kw_only=True)
+class _HistoryFields:
+    """Extra fields only for recorded results. Counts exclude seed preparation."""
+
+    history: SCFHistory
+    advance_evaluations: jax.Array
+    fresh_evaluations: jax.Array
+
+
+def _diagnostics(result):
+    return dict(history=result.history._replace(iterates=()),
+                advance_evaluations=result.advance_evaluations,
+                fresh_evaluations=result.fresh_evaluations)
 
 
 def _spin_program(*controls):
@@ -58,6 +74,7 @@ def run_restricted_scf(
     skip_first_fock_damping, density, mo_coeff, mo_occ, mo_energy, raw_fock,
     j_mat, k_mat, force_density_damping=False, density_convergence_tol=None,
     eigenvalue_jitter=0., refresh_on_convergence=False, store_iterates=True, prepare=None,
+    record_history=False,
 ):
     """Adapt restricted Fock data and optional iterate histories to solve_scf."""
     use_fock_damping = jnp.finfo(h.dtype).bits >= 64 and not force_density_damping
@@ -79,6 +96,7 @@ def run_restricted_scf(
         density_damping=("all" if force_density_damping else
                          "none" if use_fock_damping else "initial"),
         energy_only=cfg.convergence_metric == "energy", store_iterates=store_iterates,
+        record_energy=record_history, cycle_observer=getattr(cfg, "cycle_observer", None),
         refresh_on_convergence=refresh_on_convergence or cfg.jk_backend == "direct")
     zero = jnp.asarray(0., dtype=h.dtype)
     initial = SCFState(density, mo_coeff, mo_energy, zero, raw_fock, (zero, j_mat, k_mat))
@@ -91,9 +109,10 @@ def run_restricted_scf(
         config=config, initial_last_fock=h)
     state = result.state
     histories = result.history.iterates if store_iterates else ((), (), ())
-    return (result.converged, result.cycles, state.density, state.mo_coeff,
-            state.mo_energy, state.energy, state.aux[0], state.fock,
-            state.aux[1], state.aux[2], *histories, result.history.density_rms)
+    legacy = (result.converged, result.cycles, state.density, state.mo_coeff,
+              state.mo_energy, state.energy, state.aux[0], state.fock,
+              state.aux[1], state.aux[2], *histories, result.history.density_rms)
+    return (*legacy, _diagnostics(result)) if record_history else legacy
 
 
 def run_unrestricted_scf(
@@ -102,6 +121,7 @@ def run_unrestricted_scf(
     conv_tol_grad=1e-7, orthogonalization_eps, convergence_metric="energy_and_residual",
     level_shift=0., eigenvalue_jitter=0., iterate_selection="final", orthogonalizer=None,
     state_evaluator=None, initial_aux=(), refresh_on_convergence=False, return_state=False, prepare=None,
+    record_history=False, cycle_observer=None,
 ):
     """Adapt fixed spin occupations; retain the historical eleven-value result.
 
@@ -129,7 +149,8 @@ def run_unrestricted_scf(
         conv_tol=float(conv_tol_density**2 if conv_tol is None else conv_tol),
         conv_tol_density=float(conv_tol_density), conv_tol_grad=float(conv_tol_grad),
         damping=float(damping), energy_only=convergence_metric == "energy",
-        refresh_on_convergence=bool(refresh_on_convergence))
+        refresh_on_convergence=bool(refresh_on_convergence), record_energy=record_history,
+        cycle_observer=cycle_observer)
     initial = SCFState(density_spin, mo_coeff_spin, mo_energy_spin, energy, raw, initial_aux)
     result = solve_scf(initial, evaluate=evaluate, prepare=prepare,
         diagonalize=jax.vmap(lambda f: _diagonalize_fock(f, x, eigenvalue_jitter=eigenvalue_jitter)),
@@ -156,4 +177,6 @@ def run_unrestricted_scf(
     legacy = (state.density, state.mo_coeff, state.mo_energy, state.fock,
               result.converged, result.cycles, rms, selected_index+1, best_index+1,
               rms[selected_index], rms[best_index])
-    return (*legacy, state) if return_state else legacy
+    if return_state:
+        legacy = (*legacy, state)
+    return (*legacy, _diagnostics(result)) if record_history else legacy

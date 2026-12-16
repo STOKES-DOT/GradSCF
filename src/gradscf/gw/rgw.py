@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 
+from gradscf.io._hooks import recorded
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -388,6 +389,7 @@ class GW:
         self._ri_key = self._ri_factors = None
         return self
 
+    @recorded("gw")
     def kernel(self, orbs: Sequence[int] | None = None):
         self.result = None
         self.converged = False

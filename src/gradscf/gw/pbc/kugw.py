@@ -22,6 +22,7 @@ import jax.numpy as jnp
 from jax.lax import Precision
 from jaxtyping import Array
 
+from gradscf.io._hooks import recorded
 from ...integrals.periodic.fft import get_jk
 from ..freq import scaled_legendre_grid
 from ..g0w0 import _qp_loop, _requested_orbitals
@@ -161,6 +162,7 @@ class KUGW:
         self.converged = None
         self.result = None
 
+    @recorded("gw")
     def kernel(self, orbs: Sequence[int] | None = None):
         mf = self._scf
         _validate_gw_reference(mf)

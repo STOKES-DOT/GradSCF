@@ -36,10 +36,18 @@ class TDAResult:
 @_pytree_dataclass
 @dataclass(frozen=True)
 class TDDFTResult:
-    """Excitation energies and (X, Y) amplitudes from Casida TDDFT."""
+    """Casida energies and amplitudes with optional shared RPA diagnostics.
+
+    Per-root diagnostics refer to the solver's original normalization before
+    amplitude rescaling or posthoc corrections. Filtered slots have infinite
+    residuals and false flags. Legacy solvers omit the diagnostics.
+    """
 
     excitation_energies: Array
     x_amplitudes: Array
     y_amplitudes: Array
     posthoc_correction: Optional[Array] = None
     converged: Array | bool = True
+    residual_norms: Array | None = None
+    root_converged: Array | None = None
+    response_valid: Array | None = None

@@ -28,6 +28,13 @@ Cartesian AO tensors or using legacy local HFX grid features. Local AO
 screening on a basis with d or higher shells currently requires `cart=True`.
 The molecular spherical XC grid supports s, p, d, f and g shells.
 
+## Calculation records
+
+Use [gradscf.io](src/gradscf/io/README.md) to capture SCF progress, post-HF
+energy components, excitation diagnostics and derivatives. The
+[LiH example](examples/io/post_hf.py) shows MP3 spin contributions and the
+separate CCSD(T) correction. Install the `io` extra for HDF5 archives.
+
 ## Ownership and naming
 
 The root exports domain namespaces. The previous 144 flat symbol exports

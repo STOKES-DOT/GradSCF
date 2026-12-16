@@ -4,6 +4,7 @@ from dataclasses import fields
 
 import jax
 import numpy as np
+from gradscf.io._hooks import recorded
 from ..._cache import static_controls
 from ..._memory import array_device, compiled_memory_mb, resolve_memory_mb, tree_storage_bytes
 from ...scf.reference import _array_signature
@@ -86,6 +87,7 @@ class _EOM:
         if self._key() != self._state_key:
             raise RuntimeError("EOM source or settings changed; run kernel again")
 
+    @recorded("eom")
     def kernel(self, *, probes=None):
         """Return legacy roots, or the invariant result in explicit subspace mode."""
         self._state_key = None

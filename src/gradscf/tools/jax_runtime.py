@@ -13,6 +13,18 @@ DEFAULT_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS = 0.0
 DEFAULT_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES = 0
 
 
+def tracing():
+    """Detect active transforms even if all arguments are closed constants."""
+    if hasattr(jax.core, "trace_state_clean"):
+        return not jax.core.trace_state_clean()
+    from jax.extend import core
+    state = getattr(core, "get_opaque_trace_state", None) or jax.core.get_opaque_trace_state
+    take = getattr(core, "take_current_trace", None) or jax.core.take_current_trace
+    active = state()
+    with take():
+        return active != state()
+
+
 def _memory_mapping_usage():
     """Linux executable mappings are limited independently of RSS/cgroup RAM."""
     try:

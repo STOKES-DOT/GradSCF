@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import jax
 import jax.numpy as jnp
@@ -27,7 +27,7 @@ from .core import (
 from .execution import ExecutionPlan
 from .energy import XCContribution, unrestricted_energy, unrestricted_fock
 from .rsh import local_xc_spec, validate_rsh_inputs
-from .iteration import _spin_program, orthonormal_diis_error, run_unrestricted_scf
+from .iteration import _HistoryFields, _spin_program, orthonormal_diis_error, run_unrestricted_scf
 from ..solvers.scf import orbital_orthogonalizer
 from .rks import (
     _build_jk,
@@ -76,6 +76,8 @@ class UKSConfig:
     grid_screen_tol: float = 0.
     max_memory: float = field(default=DEFAULT_MAX_MEMORY_MB, kw_only=True)
     execution_plan: ExecutionPlan | None = field(default=None, kw_only=True)
+    record_history: bool = field(default=False, kw_only=True)
+    cycle_observer: Callable | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self):
         if not 0 <= self.grid_screen_tol < float('inf'):
@@ -116,6 +118,12 @@ class UKSResult:
     def fock_matrix(self) -> Array:
         """Spin-stacked Fock for consumers of the raw or reference state."""
         return jnp.stack([self.fock_matrix_alpha, self.fock_matrix_beta])
+
+
+@dataclass(frozen=True)
+class _RecordedUKSResult(UKSResult, _HistoryFields):
+    """UKS result with chronological diagnostics, even when selecting the best RMS state."""
+
 
 def _default_spin_mo_occ(nao: int, nelec: int, dtype) -> Array:
     return jnp.zeros((nao,), dtype=dtype).at[:nelec].set(1.0)
@@ -765,7 +773,7 @@ def run_uks_from_integrals(
         )
 
     (density_spin, coeff_spin, energy_spin, fock_a, fock_b, energy, xc_energy,
-     converged_arr, cycles_arr) = _run_uks_iterations(
+     converged_arr, cycles_arr, diagnostics) = _run_uks_iterations(
         s=s, h=h, x=x, eri=eri, eri_lr=eri_lr, df_factors_arr=df_factors_arr,
         df_factors_lr=df_factors_lr,
         direct_basis=direct_basis, enuc=enuc, alpha=alpha, cfg=cfg, xc_kind=xc_kind,
@@ -784,7 +792,9 @@ def run_uks_from_integrals(
     converged = bool(converged_arr) if not traceable_inputs else converged_arr
     cycles = int(cycles_arr) if not traceable_inputs else cycles_arr
 
-    return UKSResult(
+    result_type = _RecordedUKSResult if cfg.record_history else UKSResult
+    return result_type(
+        **diagnostics,
         converged=converged,
         total_energy=_host_float_unless_traced(energy),
         electronic_energy=_host_float_unless_traced(energy - enuc - (0. if dispersion_energy is None else dispersion_energy)),
@@ -912,6 +922,7 @@ def _run_uks_iterations(
         _selected_rms,
         _best_rms,
         selected_state,
+        *record,
     ) = run_unrestricted_scf(
         fock_builder=fock_builder,
         density_spin=density_spin,
@@ -931,6 +942,7 @@ def _run_uks_iterations(
         orthogonalizer=x, state_evaluator=evaluator,
         prepare=prepare_xc if incremental and bound_xc is None else None,
         initial_aux=seed[2], refresh_on_convergence=incremental, return_state=True,
+        record_history=cfg.record_history, cycle_observer=cfg.cycle_observer,
     )
     density_a, density_b = density_spin[0], density_spin[1]
     mo_coeff_a, mo_coeff_b = mo_coeff_spin[0], mo_coeff_spin[1]
@@ -959,4 +971,4 @@ def _run_uks_iterations(
         mo_energy_a = jnp.diag(mo_coeff_a.T @ fock_a @ mo_coeff_a)
         mo_energy_b = jnp.diag(mo_coeff_b.T @ fock_b @ mo_coeff_b)
     return (density_spin, mo_coeff_spin, (mo_energy_a, mo_energy_b), fock_a,
-            fock_b, energy, xc_energy, converged_arr, cycles_arr)
+            fock_b, energy, xc_energy, converged_arr, cycles_arr, record[0] if record else {})

@@ -12,6 +12,7 @@ from gradscf.integrals.basis import CartesianBasis
 from gradscf.integrals import build_hcore, eri_tensor, overlap_matrix
 from .gks import GKS, GKSConfig, GKSResult, run_gks_from_integrals
 from .rhf import nuclear_repulsion_energy
+from .iteration import _HistoryFields
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,11 @@ class GHFConfig(GKSConfig):
 @dataclass(frozen=True)
 class GHFResult(GKSResult):
     """Generalized HF spinor orbitals, density, and Fock matrix."""
+
+
+@dataclass(frozen=True)
+class _RecordedGHFResult(GHFResult, _HistoryFields):
+    """GHF result retaining the optional GKS scan diagnostics."""
 
 
 def run_ghf_from_integrals(
@@ -46,7 +52,8 @@ def run_ghf_from_integrals(
         grid_weights=jnp.zeros((0,), dtype=s.dtype), config=cfg,
         df_factors=df_factors, direct_basis=direct_basis,
     )
-    return GHFResult(**{f.name: getattr(result, f.name) for f in fields(result)})
+    result_type = _RecordedGHFResult if cfg.record_history else GHFResult
+    return result_type(**{f.name: getattr(result, f.name) for f in fields(result)})
 
 
 def run_ghf(

@@ -2,6 +2,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+from gradscf.io._hooks import recorded
 from ._kpoint import energy_and_fock,_named_xc_spec
 from .scf import validate_reference as _validate_reference
 from ..dft.xc import parse_recipe
@@ -86,6 +87,7 @@ class TDA:
         identity=jnp.eye(n,dtype=complex)
         return jax.vmap(a,in_axes=1,out_axes=1)(identity),jax.vmap(b,in_axes=1,out_axes=1)(identity)
 
+    @recorded("pbc_td")
     def kernel(self):
         a,b,gap=self._get_operators();n=len(gap);roots=min(self.nstates,n)
         gamma=not np.any(np.asarray(self._scf.kpts))

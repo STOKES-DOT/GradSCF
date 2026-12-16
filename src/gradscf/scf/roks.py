@@ -15,10 +15,14 @@ from .core import _build_density_from_occ, _contains_jax_tracer, _host_float_unl
 from .core import _diagonalize_fock, _orthogonalizer, _validate_density_matrix
 from .facade import _BaseKS
 from gradscf.scf.inputs.assembly import build_uks_integral_inputs
+from gradscf.io._hooks import recorded
+from ..solvers.scf import SCFHistory
+from ..solvers.scf.iterate import observe_cycle
 from ..solvers.scf.metrics import convergence_reached
 from ..solvers.nonlinear.diis import DIIS_SPACE as _PYSCF_LIKE_DIIS_SPACE, diis_extrapolate as _diis_extrapolate
 from .rks import RKSResult
 from .iteration import (
+    _HistoryFields,
     _spin_program,
     apply_level_shift as _apply_level_shift,
     orthonormal_diis_error as _orthonormal_diis_error,
@@ -51,6 +55,11 @@ class ROKSResult(RKSResult):
     mo_energy_alpha: Array
     mo_energy_beta: Array
     orbital_gradient_norm: float
+
+
+@dataclass(frozen=True)
+class _RecordedROKSResult(ROKSResult, _HistoryFields):
+    """ROKS result with scalar diagnostics from the common-orbital scan."""
 
 
 def roothaan_fock(fock_alpha: Array, fock_beta: Array,
@@ -175,7 +184,7 @@ def run_roks_from_integrals(
         (s, eri, ao, deriv, init_density_alpha, init_density_beta, init_mo_coeff),
         with_k=abs(fraction) > 1e-14, density_dtype=h.dtype, df_factors=df_factors,
     )
-    (coeff, occ, dm, energy, exc, fs, fock, cycles, converged, gradient) = _run_roks_iterations(
+    (coeff, occ, dm, energy, exc, fs, fock, cycles, converged, gradient, diagnostics) = _run_roks_iterations(
         h=h, s=s, x=x, eri=eri, direct_basis=direct_basis, df_factors=df_factors, cfg=cfg, kind=kind,
         alpha=alpha, enuc=enuc, ao=ao, deriv=deriv, weights=weights, grid_ao=grid_ao,
         nalpha=nalpha, nbeta=nbeta, init_density_alpha=init_density_alpha,
@@ -185,7 +194,9 @@ def run_roks_from_integrals(
     # Unshifted orbital energies are evaluated in the returned common orbitals.
     eps = jnp.diag(coeff.T @ fock @ coeff)
     eps_spin = jax.vmap(lambda f: jnp.diag(coeff.T @ f @ coeff))(fs)
-    return ROKSResult(
+    result_type = _RecordedROKSResult if cfg.record_history else ROKSResult
+    return result_type(
+        **diagnostics,
         converged=converged if traced else bool(converged),
         cycles=cycles if traced else int(cycles),
         total_energy=_host_float_unless_traced(energy),
@@ -284,15 +295,24 @@ def _run_roks_iterations(
             conv_tol_density=cfg.conv_tol_density, conv_tol_grad=cfg.conv_tol_grad,
             energy_only=cfg.convergence_metric == "energy", has_prior_cycle=old.cycles > 0,
         )
-        return _ROIteration(coeff, occ, density, energy, exc, fs, effective, f,
-                            fh, eh, head, count, old.cycles + 1, converged, gradient)
+        current = _ROIteration(coeff, occ, density, energy, exc, fs, effective, f,
+                               fh, eh, head, count, old.cycles + 1, converged, gradient)
+        observe_cycle(cfg.cycle_observer, current.cycles, delta_dm, gradient)
+        return current, delta_dm if cfg.record_history else None
 
     def step(old, _):
-        return jax.lax.cond(old.converged, lambda x: x, advance, old), None
+        pad = jnp.zeros_like(old.energy) if cfg.record_history else None
+        current, rms = jax.lax.cond(old.converged, lambda x: (x, pad), advance, old)
+        if not cfg.record_history:
+            return current, None
+        return current, SCFHistory(rms, jnp.abs(current.energy - old.energy), current.gradient,
+                                   current.converged, (), current.energy)
 
-    final, _ = jax.lax.scan(step, state, xs=None, length=cfg.max_cycle)
+    final, history = jax.lax.scan(step, state, xs=None, length=cfg.max_cycle)
+    diagnostics = (dict(history=history, advance_evaluations=final.cycles,
+                        fresh_evaluations=jnp.zeros_like(final.cycles)) if cfg.record_history else {})
     return (final.coeff, final.occ, final.density, final.energy, final.xc_energy,
-            final.fock_spin, final.fock, final.cycles, final.converged, final.gradient)
+            final.fock_spin, final.fock, final.cycles, final.converged, final.gradient, diagnostics)
 
 
 @dataclass
@@ -313,6 +333,7 @@ class ROKS(_BaseKS):
     def _config(self) -> ROKSConfig:
         return ROKSConfig(xc_spec=self.xc, df_max_rank=self.df_max_rank, **self._molecular_controls())
 
+    @recorded("scf")
     def kernel(self) -> Any:
         self._configure_jax_cache()
         self._reset_scf_result()
@@ -324,7 +345,7 @@ class ROKS(_BaseKS):
                 grids_level=self.grids_level, max_l=self.max_l,
                 integral_backend=self.integral_backend, grid_ao_backend=self.grid_ao_backend,
                 libcint_geometry_grad_policy=self.geometry_grad_policy,
-                init_guess=init_guess, chkfile=self.chkfile, init_guess_sap_basis=self.sap_basis,
+                init_guess=init_guess, chkfile=None, init_guess_sap_basis=self.sap_basis,
                 init_guess_chkfile_project=self.init_guess_chkfile_project, verbose=mol.verbose,
             )
             kwargs = dict(overlap=inputs.overlap, hcore=inputs.hcore, eri=inputs.eri,
