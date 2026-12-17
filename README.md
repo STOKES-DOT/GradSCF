@@ -1,4 +1,10 @@
-# GradSCF
+<h1><picture><source
+  media="(prefers-color-scheme: dark)"
+  srcset="https://raw.githubusercontent.com/STOKES-DOT/GradSCF/f3a0c83b50ce2bb6c974ab01a95d825db293b535/assets/brand/gradscf-symbol-dark.svg"><source
+  media="(prefers-color-scheme: light)"
+  srcset="https://raw.githubusercontent.com/STOKES-DOT/GradSCF/f3a0c83b50ce2bb6c974ab01a95d825db293b535/assets/brand/gradscf-symbol.svg"><img
+  src="https://raw.githubusercontent.com/STOKES-DOT/GradSCF/f3a0c83b50ce2bb6c974ab01a95d825db293b535/assets/brand/gradscf-symbol.png"
+  alt="" width="64" height="64" align="center"></picture>GradSCF</h1>
 
 **Differentiable electronic structure in JAX.**
 
