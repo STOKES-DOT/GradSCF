@@ -180,6 +180,7 @@ def qsgw_cd_restricted(
     screening_config: LinearSolverConfig | None = None,
     retarded_config: LinearSolverConfig | None = None,
     _on_iteration=None,
+    _progress=None,
 ) -> GWResult:
     """Spin-restricted qsGW with contour deformation.
 
@@ -258,7 +259,11 @@ def qsgw_cd_restricted(
     initial_coeff = coeff
     energy = mo_energy
     last_delta = None
-    for _ in range(int(max_iter)):
+    start = _progress.step if _progress is not None else 0
+    if start:
+        energy = _progress.take("spectrum", energy.shape, energy.dtype)
+        coeff = _progress.take("coefficients", coeff.shape, coeff.dtype)
+    for _ in range(start, int(max_iter)):
         require_occupation_gap(energy, nocc, "qsGW")
         b_mn = transform_df_factors(df_factors, coeff, coeff, max_memory=max_memory,
             reserved_bytes=reserved_bytes+array_storage_bytes(mo_energy, hcore, initial_coeff, energy))
@@ -307,6 +312,8 @@ def qsgw_cd_restricted(
                 method="qsgw",
             )
         energy, coeff = new_energy, new_coeff
+        if _progress is not None:
+            _progress.save(spectrum=energy, coefficients=coeff)
     raise ArithmeticError(
         f"qsGW did not converge in {max_iter} iterations "
         f"(max|undamped de|={last_delta[0]:.3e}, max|drho|={last_delta[1]:.3e}, "

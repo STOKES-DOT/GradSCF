@@ -1,5 +1,6 @@
 """Versioned host snapshots. Only data arrays and scalar metadata cross this boundary."""
 from dataclasses import dataclass, field
+from contextlib import contextmanager
 from math import prod
 import os
 from pathlib import Path
@@ -46,17 +47,25 @@ def _open(path, mode):
     return h5py.File(path, mode)
 
 
-def _write_blocks(dataset, value, prefix=()):
+def _blocks(value, itemsize):
     """Keep trailing dimensions whole while they fit, then split one axis."""
+    if not value.shape or not prod(value.shape):
+        yield (), np.asarray(value)
+        return
     axis = len(value.shape) - 1
-    width = max(1, _TRANSFER_BYTES // max(value.dtype.itemsize, dataset.dtype.itemsize))
+    width = max(1, _TRANSFER_BYTES // itemsize)
     while axis and value.shape[axis] <= width:
         width //= value.shape[axis]
         axis -= 1
     for leading in np.ndindex(value.shape[:axis]):
         for start in range(0, value.shape[axis], width):
             index = leading + (slice(start, start + width),)
-            dataset[prefix + index] = np.asarray(value[index])
+            yield index, np.asarray(value[index])
+
+
+def _write_blocks(dataset, value, prefix=()):
+    for index, block in _blocks(value, max(value.dtype.itemsize, dataset.dtype.itemsize)):
+        dataset[prefix + index] = block
 
 
 def _put(group, name, value):
@@ -84,7 +93,7 @@ def _put(group, name, value):
         group[name] = np.asarray(value)
 
 
-def _append(handle, snapshot):
+def _append(handle, snapshot, *, primary=True):
     handle.attrs["gradscf_schema"] = 1
     root = handle.require_group("methods")
     group = root.create_group(snapshot.key)
@@ -96,19 +105,38 @@ def _append(handle, snapshot):
         for key, value in getattr(snapshot, name).items():
             _put(target, key, value)
     group.attrs["complete"] = True
-    handle.attrs["last"] = snapshot.key
+    if primary or "last" not in handle.attrs:
+        handle.attrs["last"] = snapshot.key
 
 
-def write_snapshot(path, snapshot):
+@contextmanager
+def atomic_file(path):
     """Replace a standalone file only after all data has been written and closed."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=path.parent) as folder:
         tmp = Path(folder) / "checkpoint"
         with _open(tmp, "x") as handle:
-            _append(handle, snapshot)
+            yield handle
         os.replace(tmp, path)
-    return path
+
+
+def write_snapshot(path, snapshot):
+    if Path(path).exists():
+        with _open(path, "r") as old:
+            if "gradscf_progress" in old.attrs:
+                raise ValueError("Keep accepted snapshots separate from solver progress files")
+    with atomic_file(path) as handle:
+        _append(handle, snapshot)
+    return Path(path)
+
+
+def _read(group, names=None):
+    data = {}
+    for name in group if names is None else names:
+        value = group[name][()]
+        data[name] = value.decode() if isinstance(value, bytes) else value
+    return data
 
 
 def load(path, key=None, *, arrays=None):
@@ -122,13 +150,5 @@ def load(path, key=None, *, arrays=None):
         if not group.attrs.get("complete"):
             raise ValueError("Incomplete calculation record")
 
-        def read(section, names=None):
-            source = group[section]
-            data = {}
-            for name in source if names is None else names:
-                value = source[name][()]
-                data[name] = value.decode() if isinstance(value, bytes) else value
-            return data
-
-        return Snapshot(key, group.attrs["method"], read("fields"), read("arrays", arrays),
-                        read("history"), group.attrs.get("parent_id"))
+        return Snapshot(key, group.attrs["method"], _read(group["fields"]), _read(group["arrays"], arrays),
+                        _read(group["history"]), group.attrs.get("parent_id"))

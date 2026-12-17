@@ -20,7 +20,7 @@ from gradscf.integrals.molecular.factorization import eri_pair_matrix_to_df_fact
 from .._memory import array_device, tree_storage_bytes, workspace_bytes
 from ..scf.reference import as_reference, reference_state_signature, _array_signature
 from .g0w0 import g0w0_cd_unrestricted, _mo_factors, _requested_orbitals
-from ._iterations import run_driver
+from ._iterations import progress_options, run_driver
 
 
 class UGW:
@@ -191,10 +191,12 @@ class UGW:
         return self
 
     @recorded("gw")
-    def kernel(self, orbs: Sequence[int] | None = None):
+    def kernel(self, orbs: Sequence[int] | None = None, *, resume=None, progress_file=None,
+               checkpoint_interval=None):
         self.iteration_history = {}
         self.result, self._source_key, self.converged = None, None, False
         self._bse_factors = None
+        progress = progress_options(self, resume, progress_file, checkpoint_interval)
         if self.method not in {"g0w0", "evgw", "evgw0"}:
             raise ValueError("GW method must be g0w0, evgw or evgw0")
         if self.screening_config is not None and self.method != "g0w0":
@@ -253,7 +255,7 @@ class UGW:
                 and cpu_resolvent_inputs((mo_energy, mo_coeff, df_factors, fock,
                     reference.h1e, rdm1, potential), jax.config.jax_default_device))
         with jax.default_device(array_device(reference.mo_energy)):
-            res = run_driver(self, driver,
+            res = run_driver(self, driver, progress=progress,
                 mo_energy=(jnp.asarray(mo_energy[0]), jnp.asarray(mo_energy[1])),
                 mo_coeff=(jnp.asarray(mo_coeff[0]), jnp.asarray(mo_coeff[1])),
                 nocc=(nocc_a, nocc_b),
@@ -275,8 +277,11 @@ class UGW:
         self._source_key = signature
         return self.mo_energy
 
-    def run(self, orbs: Sequence[int] | None = None) -> "UGW":
-        self.kernel(orbs)
+    def run(self, orbs: Sequence[int] | None = None, *, resume=None, progress_file=None,
+            checkpoint_interval=None) -> "UGW":
+        """Resume or checkpoint the eager outer iteration with an absolute max_cycle budget."""
+        self.kernel(orbs, resume=resume, progress_file=progress_file,
+                    checkpoint_interval=checkpoint_interval)
         return self
 
 

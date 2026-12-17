@@ -80,6 +80,7 @@ def _evgw_loop(
     differentiation: SCFDifferentiationConfig | None = None,
     residual_driver: Callable[..., Array] | None = None,
     _on_iteration=None,
+    _progress=None,
     **kwargs,
 ) -> GWResult:
     """Shared fixed-point iteration around a G0W0 driver.
@@ -165,7 +166,13 @@ def _evgw_loop(
             energy = attach_root(residual, jax.lax.stop_gradient(energy), config=config, converged=done, **memory)
         result = driver(mo_energy_poles=energy, evaluate_only=True, **kwargs)
         return _converged_result(result, computed, tol, done)
-    for _ in range(int(max_iter)):
+    start = _progress.step if _progress is not None else 0
+    if start:
+        restored = _progress.take("spectrum", e_old.shape, e_old.dtype)
+        if not bool(jnp.all(computed | (restored == e_old))):
+            raise ValueError("Invalid evGW progress spectrum for frozen orbitals")
+        e_old = restored
+    for _ in range(start, int(max_iter)):
         if occupations is not None:
             require_occupation_gap(e_old, occupations, "evGW")
         if residual_driver is None:
@@ -184,6 +191,8 @@ def _evgw_loop(
         if delta < tol:
             return _converged_result(result, computed, tol, True)
         e_old = e_old - (1.0 - damping) * residual
+        if _progress is not None:
+            _progress.save(spectrum=e_old)
     raise ArithmeticError(
         f"evGW did not converge in {max_iter} iterations (last max|Dyson residual| = "
         f"{float(delta):.3e} > {tol}). Increase max_iter or damping; "
@@ -225,6 +234,7 @@ def evgw_cd_restricted(
     direct_basis=None,
     _preparation=None,
     _on_iteration=None,
+    _progress=None,
 ) -> GWResult:
     """Spin-restricted evGW with contour deformation.
 
@@ -306,6 +316,7 @@ def evgw_cd_restricted(
         mo_energy,
         residual_driver=_run_g0w0_residual,
         _on_iteration=_on_iteration,
+        _progress=_progress,
         mo_energy=mo_energy,
         mo_coeff=mo_coeff,
         nocc=int(nocc),
@@ -359,6 +370,7 @@ def evgw_cd_unrestricted(
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     reserved_bytes: int = 0,
     _on_iteration=None,
+    _progress=None,
 ) -> GWResult:
     """Spin-unrestricted evGW; ``update_w=False`` keeps the initial W spectra.
 
@@ -389,6 +401,7 @@ def evgw_cd_unrestricted(
         e0,
         residual_driver=_run_ugw_residual,
         _on_iteration=_on_iteration,
+        _progress=_progress,
         **inputs,
         eta=float(eta),
         diff_mode=diff_mode,

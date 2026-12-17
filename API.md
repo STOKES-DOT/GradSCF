@@ -34,6 +34,10 @@ Use [gradscf.io](src/gradscf/io/README.md) to capture SCF progress, post-HF
 energy components, excitation diagnostics and derivatives. The
 [LiH example](examples/io/post_hf.py) shows MP3 spin contributions and the
 separate CCSD(T) correction. Install the `io` extra for HDF5 archives.
+The [continuation example](examples/io/continuation.py) starts and resumes
+CCSD and evGW0 in separate Python processes. A `progress_file` stores
+unfinished numerical state for `resume`. A converged `restart` snapshot
+supplies a new initial guess.
 
 ## Ownership and naming
 

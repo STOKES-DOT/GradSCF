@@ -4,6 +4,7 @@ Only the required spin integral blocks are assembled from spatial integrals.
 UHF and ROHF orbitals are accepted without canonicalization; no spin-adapted
 ROCCSD claim is made. The integral blocks and amplitudes remain dense.
 """
+from functools import partial
 from typing import NamedTuple
 
 import jax
@@ -71,7 +72,7 @@ def prepare_ucc_integrals(h1, eri, *, nocc, frozen=None, nuclear_repulsion=0.):
 
 
 def run_ucc(h1, eri, *, nocc, nuclear_repulsion=0., frozen=None, config=None, t1=None, t2=None,
-            max_memory=None, reserved_bytes=0, return_history=False):
+            max_memory=None, reserved_bytes=0, return_history=False, _progress=None):
     """Solve UCCSD or UCCD; return t1=(ta,tb), t2=(taa,tab,tbb).
 
     Differentiation includes amplitude response at a converged isolated root.
@@ -88,11 +89,12 @@ def run_ucc(h1, eri, *, nocc, nuclear_repulsion=0., frozen=None, config=None, t1
                                                    nuclear_repulsion=nuclear_repulsion)
     return run_ucc_from_integrals(ints, occupied, virtual, config=cfg, t1=t1, t2=t2,
                                  max_memory=max_memory, reserved_bytes=reserved_bytes,
-                                 return_history=return_history)
+                                 return_history=return_history, _progress=_progress)
 
 
 def _solve_ground(ints, initial, safe, valid, *, layout, config, linear_config,
-                  max_memory=None, reserved_bytes=0, operator_min_bytes=0):
+                  max_memory=None, reserved_bytes=0, operator_min_bytes=0,
+                  _carry=None, _stop=None):
     """Keep the amplitudes, denominators and all spin blocks dynamic."""
     # Only the spin counts and model key the trace. SpinAmplitudeSpace itself
     # can own large cached host-side gather maps after pack_blocks.
@@ -106,17 +108,17 @@ def _solve_ground(ints, initial, safe, valid, *, layout, config, linear_config,
         observable=lambda x: packed_correlation_energy(x, space, ints),
         config=config, linear_config=linear_config, valid_inputs=valid,
         max_memory=max_memory, reserved_bytes=reserved_bytes,
-        operator_min_bytes=operator_min_bytes,
+        operator_min_bytes=operator_min_bytes, _carry=_carry, _stop=_stop,
     )
 
 
-_compiled_ground = jax.jit(_solve_ground, static_argnames=(
+_compiled_ground = jax.jit(_solve_ground, donate_argnames=("_carry",), static_argnames=(
     "layout", "config", "linear_config", "max_memory", "reserved_bytes", "operator_min_bytes",
 ))
 
 
 def run_ucc_from_integrals(ints, occupied, virtual, *, config=None, t1=None, t2=None,
-                           max_memory=None, reserved_bytes=0, return_history=False):
+                           max_memory=None, reserved_bytes=0, return_history=False, _progress=None):
     """Reuse the UCC equations/implicit solver with an already prepared frame.
 
     ``occupied`` and ``virtual`` are the active alpha/beta counts returned by
@@ -158,6 +160,8 @@ def run_ucc_from_integrals(ints, occupied, virtual, *, config=None, t1=None, t2=
         max_memory, reserved_bytes, no, sum(virtual), cfg.method, spin=True)
     layout = (tuple(occupied), tuple(virtual), cfg.method)
     solve = _compiled_ground if static_controls(layout, numerical, response) else _solve_ground
+    if _progress is not None:
+        solve = partial(_progress, solve)
     solved = solve(ints, initial, safe, valid, layout=layout, config=numerical,
                    linear_config=response, **budget)
     if return_history:

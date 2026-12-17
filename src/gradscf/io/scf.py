@@ -1,34 +1,17 @@
 """Molecular SCF diagnostics and validated, fixed-basis density warm starts."""
-from dataclasses import fields, is_dataclass
-import hashlib
-import json
-
 import jax
 import numpy as np
 
 from .archive import load
+from .progress import fingerprint as _fingerprint
 from ._hooks import tracing
-
-
-def _canonical(value):
-    if is_dataclass(value):
-        return {f.name: _canonical(getattr(value, f.name)) for f in fields(value)}
-    if isinstance(value, dict):
-        return {str(k): _canonical(v) for k, v in value.items()}
-    if isinstance(value, (tuple, list)):
-        return [_canonical(x) for x in value]
-    if isinstance(value, (np.ndarray, np.generic, jax.Array)):
-        a = np.asarray(value)
-        return [str(a.dtype), a.shape, hashlib.sha256(a.tobytes()).hexdigest()]
-    return value
 
 
 def fingerprint(mf, spec):
     # Match the AO density's physical frame. Solver tolerances and placement may change.
     identity = (type(mf).__name__, spec.symbols, spec.coords_bohr, spec.charge,
                 spec.spin, mf.mol.cart, mf.mol.basis)
-    data = json.dumps(_canonical(identity), sort_keys=True, allow_nan=False)
-    return hashlib.sha256(data.encode()).hexdigest()
+    return _fingerprint(*identity)
 
 
 def warm_density(mf, spec):

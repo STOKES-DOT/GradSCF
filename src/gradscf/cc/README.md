@@ -90,6 +90,32 @@ Spin blocks are restored separately. DIIS starts fresh, and the new solve
 checks its own convergence. To supply amplitudes explicitly use
 `model.kernel(t1=t1, t2=t2)` without `restart`.
 
+## Resuming interrupted DIIS iterations
+
+For a long eager calculation, write a separate progress file at intervals.
+The following example deliberately stops at an absolute iteration limit.
+
+```python
+partial = cc.CCSD(mf, max_cycle=4, diis_space=3).run(
+    progress_file="cc.progress", checkpoint_interval=2)
+continued = cc.CCSD(mf, max_cycle=100, diis_space=3).run(resume="cc.progress")
+```
+
+The progress file contains one packed iterate, the trial and error rings
+in physical slot order, their head and count, and the scalar convergence
+history. The default write interval is five cycles. A final shorter segment
+is also saved. After an interruption, work since the last completed write
+is lost. `resume` alone leaves the file unchanged. Pass `progress_file` too
+to keep saving the continuation. Keep these files separate from accepted
+checkpoints and result archives.
+
+Use the same method, reference, orbital ordering, frozen space, precision,
+backend and solver controls. The absolute `max_cycle` limit may be increased
+if the planned DIIS capacity stays unchanged. The packed state alone takes
+approximately `(2 * capacity + 1) * packed_size * itemsize` bytes. Progress
+I/O synchronizes at segment boundaries and is available only outside JAX
+transformations. Use the functional JAX drivers below for implicit derivatives.
+
 ## Functional JAX interface
 
 ```python

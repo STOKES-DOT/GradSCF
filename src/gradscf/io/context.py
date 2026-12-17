@@ -14,6 +14,7 @@ from ._hooks import _current, tracing
 from .archive import Snapshot, write_snapshot
 from .davidson import davidson
 from .derivatives import DerivativeRecorder
+from .properties import record_property
 
 
 def _preview(stream, interval):
@@ -52,6 +53,11 @@ def _memory_stats(values):
 def _host(fields):
     return {k: v.item() if isinstance(v, np.ndarray) and not v.ndim else v
             for k, v in jax.device_get(fields).items() if v is not None}
+
+
+def _result_id(obj):
+    state = getattr(obj, "__dict__", {})
+    return id(state.get("result", state.get("scf_result", obj)))
 
 
 def _level(level):
@@ -122,6 +128,7 @@ def summary(obj):
 class Recording(DerivativeRecorder):
     """Isolated, append-only event stream and optional archive for one calculation."""
     davidson = davidson
+    property = record_property
 
     def __init__(self, directory, *, verbose=4, ad_verbose=None, save="summary", checkpoint=None,
                  timings=True, memory=False, callback=None, output=None, log_interval=1,
@@ -182,14 +189,19 @@ class Recording(DerivativeRecorder):
         self._stack.close()
 
     def _event(self, row, text, level, *, verbose=None):
+        # Solver histories already arrive as a completed batch. Flush their
+        # rows together with the result or error, leaving training events live.
+        flush = row["event"] != "cycle"
         if self._events is not None:
-            print(logger.encode(row), file=self._events, flush=True)
+            print(logger.encode(row), file=self._events, flush=flush)
         if self.callback is not None:
             self.callback(dict(row))
         if (self.verbose if verbose is None else verbose) < level:
             return
+        if callable(text):
+            text = text()
         if self._log is not None:
-            print(text, file=self._log, flush=True)
+            print(text, file=self._log, flush=flush)
         if self.output is None:
             print(text, flush=True)
         elif hasattr(self.output, "write"):
@@ -210,9 +222,16 @@ class Recording(DerivativeRecorder):
                     f"{method} failed with {type(exc).__name__} {exc}", 1)
 
     def training(self, fields, *, final):
-        self._event(dict(event="training", method="Trainer", **fields), logger.training_line(fields), 4)
+        self._event(dict(event="training", method="Trainer", **fields),
+                    lambda: logger.training_line(fields), 4)
         if final and self.directory is not None:
             self._record("training", "Trainer", fields, {})
+
+    def _source_key(self, obj):
+        known = self._parents.get(id(obj))
+        if known is not None and known[0]() is obj and known[2] == _result_id(obj):
+            return known[1]
+        return None
 
     def _parent(self, family, obj):
         if family in ("cc_lambda", "cc_triples", "rogw", "xbse"):
@@ -221,9 +240,9 @@ class Recording(DerivativeRecorder):
             state = getattr(obj, "__dict__", {})
             candidates = [state.get(k) for k in ("mf", "_scf", "source", "ground", "cc", "_cc")]
         for parent in candidates:
-            known = self._parents.get(id(parent))
-            if known and known[0]() is parent:
-                return known[1]
+            key = self._source_key(parent)
+            if key is not None:
+                return key
         return None
 
     def capture(self, family, obj, output, start, stages=None):
@@ -254,7 +273,7 @@ class Recording(DerivativeRecorder):
         if family not in ("cc_lambda", "cc_triples"):
             owner = output if family in ("rogw", "xbse") else obj
             try:
-                self._parents[id(owner)] = (weakref.ref(owner), item.key)
+                self._parents[id(owner)] = (weakref.ref(owner), item.key, _result_id(owner))
             except TypeError:
                 pass
         if _completed(item.fields):
@@ -269,6 +288,8 @@ class Recording(DerivativeRecorder):
         return f"{family}_{index:04d}"
 
     def _cycles(self, family, header, history):
+        if self.verbose < 4 and self._events is None and self.callback is None:
+            return
         count = len(next(iter(history.values())))
         for i in range(count):
             if i and (i + 1) % self.log_interval and i + 1 != count:
@@ -277,8 +298,8 @@ class Recording(DerivativeRecorder):
             if not i and family == "scf":
                 row["energy_change"] = None
             row.update(header, event="cycle", cycle=i + 1)
-            text = logger.cycle_line(row) if family == "scf" else logger.iteration_line(row, history)
-            self._event(row, text, 4)
+            self._event(row, lambda: logger.cycle_line(row) if family == "scf"
+                        else logger.iteration_line(row, history), 4)
 
     def _record(self, family, method, fields, arrays, history=None, parent=None, *, adjoints=()):
         key = self._next_key(family)
@@ -286,7 +307,7 @@ class Recording(DerivativeRecorder):
             self._record("adjoint", solve["solver"], solve, {}, parent=key)
         item = Snapshot(key, method, _host(fields), arrays, history or {}, parent)
         if self._archive is not None:
-            archive._append(self._archive, item)
+            archive._append(self._archive, item, primary=family not in ("property", "adjoint"))
             self._archive.flush()
         # Never keep large device arrays alive through the record index.
         self.records.append(replace(item, arrays={}))
@@ -295,5 +316,5 @@ class Recording(DerivativeRecorder):
             self._cycles(family, header, item.history)
         verbose = self.ad_verbose if family in ("derivative", "adjoint") else self.verbose
         self._event(dict(header, event="result", fields=item.fields),
-                    f"[{key}] {item.summary()}", 3 if _completed(item.fields) else 2, verbose=verbose)
+                    lambda: f"[{key}] {item.summary()}", 3 if _completed(item.fields) else 2, verbose=verbose)
         return item

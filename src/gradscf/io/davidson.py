@@ -12,6 +12,7 @@ class _Workload:
     def __init__(self):
         self.solvers = set()
         self.actions = Counter()
+        self.resumed = 0
         self.columns = self.effective_columns = self.restart_reuses = 0
         self.seconds = 0.
         self.history = defaultdict(list)
@@ -24,10 +25,12 @@ class _Workload:
             self.columns += event["columns"]
             self.effective_columns += event["effective_columns"]
             self.seconds += event["elapsed_seconds"]
+        elif kind == "resume":
+            self.resumed += 1
         elif kind == "reuse" and purpose == "restart":
             self.restart_reuses += 1
         elif kind == "iteration":
-            self.history["solve"].append(self.actions["initial"])
+            self.history["solve"].append(self.actions["initial"] + self.resumed)
             for key in ("iteration", "subspace_dim", "subspace_capacity", "requested_roots",
                         "active_roots", "converged_roots", "locked_roots", "total_elapsed_seconds"):
                 self.history[key].append(event[key])
@@ -35,7 +38,8 @@ class _Workload:
 
     def flush(self, job, name):
         history = {key: np.asarray(values) for key, values in self.history.items()}
-        fields = dict(solves=self.actions["initial"], iterations=len(history.get("iteration", ())),
+        fields = dict(solves=self.actions["initial"] + self.resumed, resumed_solves=self.resumed,
+                      iterations=len(history.get("iteration", ())),
                       applications=sum(self.actions.values()), columns=self.columns,
                       effective_columns=self.effective_columns, restart_reuses=self.restart_reuses,
                       action_seconds=self.seconds, timing_kind="ordered_host_callbacks")

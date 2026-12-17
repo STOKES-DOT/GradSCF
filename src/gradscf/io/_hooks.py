@@ -69,6 +69,8 @@ def recorded(family):
             job = _session(self)
             if job is None or id(self) in _running.get() or tracing():
                 return fn(*args, **kwargs)
+            if family not in ("cc_lambda", "cc_triples", "rogw", "xbse"):
+                job._parents.pop(id(self), None)
             token = _running.set((*_running.get(), id(self)))
             stages = {} if job.profile == "detailed" else None
             scope = _stages.set(stages)

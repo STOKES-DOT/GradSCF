@@ -218,6 +218,7 @@ def scgw_matsubara_restricted(
     charge_response_tol: float = 1e-10,
     phonons=None,
     _on_iteration=None,
+    _progress=None,
 ) -> SCGWResult:
     """Solve the restricted matrix scGW equations at finite inverse temperature.
 
@@ -323,12 +324,21 @@ def scgw_matsubara_restricted(
             config=differentiation, charge_response_tol=charge_response_tol,
             phonons=phonons, initial_fock=fock, reference=reference,
         )
-    sigma = jnp.zeros((2 * grid.nw, energy.size, energy.size), dtype=jnp.complex128)
-    moment = jnp.zeros_like(fock)
-    mu = float(0.5 * (energy[nocc - 1] + energy[nocc]))
+    start = _progress.step if _progress is not None else 0
+    sigma_shape = (2 * grid.nw, energy.size, energy.size)
+    if start:
+        # Keep the initial-frame IR reference above. Restore only the mixed Dyson state.
+        fock = _progress.take("fock", fock.shape, fock.dtype)
+        sigma = _progress.take("self_energy", sigma_shape, jnp.complex128)
+        moment = _progress.take("moment", fock.shape, fock.dtype)
+        mu = float(_progress.take("mu", (), jnp.float64))
+    else:
+        sigma = jnp.zeros(sigma_shape, dtype=jnp.complex128)
+        moment = jnp.zeros_like(fock)
+        mu = float(0.5 * (energy[nocc - 1] + energy[nocc]))
     last_residual = np.inf
 
-    for iteration in range(1, int(max_iter) + 1):
+    for iteration in range(start + 1, int(max_iter) + 1):
         mu, green, per_spin_density, count = _solve_chemical_potential(
             fock, sigma, mu, grid, 2 * nocc, particle_tol, reference, return_count=True
         )
@@ -357,6 +367,8 @@ def scgw_matsubara_restricted(
         fock = (1 - mixing) * fock + mixing * new_fock
         sigma = (1 - mixing) * sigma + mixing * new_sigma
         moment = (1 - mixing) * moment + mixing * new_moment
+        if _progress is not None:
+            _progress.save(fock=fock, self_energy=sigma, moment=moment, mu=mu)
     raise ArithmeticError(
         f"scGW did not converge in {max_iter} iterations "
         f"(unmixed matrix/tail residual {last_residual:.3e} Ha > {tol}). "

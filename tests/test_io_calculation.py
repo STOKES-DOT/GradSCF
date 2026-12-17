@@ -218,3 +218,18 @@ def test_ofdft_reports_component_energies(tmp_path):
     np.testing.assert_allclose(saved.energy, calculation.e_tot)
     np.testing.assert_allclose(saved.kinetic_energy, calculation.result.components.kinetic)
     np.testing.assert_array_equal(saved.coefficients, calculation.result.coefficients)
+
+
+def test_buffered_cycles_flush_at_method_boundary(tmp_path, monkeypatch):
+    from gradscf.io import logger
+
+    def unexpected(*args):
+        pytest.fail("Quiet recording should not format human-readable output")
+
+    monkeypatch.setattr(logger, "cycle_line", unexpected)
+    monkeypatch.setattr(logger, "summary", unexpected)
+    with io.record(tmp_path, verbose=0, save="none") as job:
+        mf = scf.RHF(h2()).run()
+        rows = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+        assert [r["event"] for r in rows] == ["cycle"] * mf.cycles + ["result"]
+        assert rows[-1]["key"] == job.records[-1].key

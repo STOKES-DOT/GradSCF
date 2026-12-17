@@ -28,8 +28,7 @@ errors, 3 includes result summaries and 4 includes SCF and training progress.
 SCF histories are opt-in and contain valid cycles only. Inspect
 `mf.last_record.fields` for the captured summary and `mf.timings` for the
 observed time. Existing stationarity diagnostics keep their original API.
-The first displayed
-energy difference is unavailable. Later differences are absolute. A failed
+The first displayed energy difference is unavailable. Later differences are absolute. A failed
 solve can have a returned best state different from the last attempted cycle.
 The two Fock evaluation counters exclude the initial guess.
 
@@ -63,10 +62,12 @@ Use a fresh directory for each context. Files are `manifest.json`,
 In schema 1, `methods/<key>` contains `fields`, `history` and `arrays`.
 The record index retains summaries and histories only. Read named arrays
 with `io.load(path, key=key, arrays=("t1",))`. Omit the key for the last
-completed record. Use `arrays=()` to skip all tensor data. Use `variables()`
+primary result. Use `arrays=()` to skip all tensor data. Use `variables()`
 or the fields on the returned snapshot to inspect its contents. All reported
 electronic energies and corrections are in Hartree. Nonfinite numerical
 entries in JSONL become `null`. HDF5 preserves IEEE values and complex dtypes.
+Buffered cycle rows flush together with the enclosing result or error.
+Training updates and the opt-in live preview remain immediately visible.
 
 | Setting | Content |
 | --- | --- |
@@ -104,6 +105,87 @@ and the CI vector and checks the active space, spin sector, orthogonality and
 normalization. An already stationary CASSCF input can need zero macroiterations.
 These are warm starts from converged states. They do not restore intermediate
 DIIS rings, line searches or a running Davidson basis.
+
+### Continuing an interrupted solve
+
+| Goal | Input | Behavior |
+| --- | --- | --- |
+| Inspect a result | `io.load(path, key=...)` | Read the named record |
+| Reuse a solution | `init_guess="chkfile"` or `restart=...` | Start a fresh solve with a compatible density, amplitudes or orbitals |
+| Continue solver iterations | `resume=...` | Restore the state at the last complete algorithm-specific boundary |
+
+Run the [two-process example](../../../examples/io/continuation.py) from
+the repository root with the same environment. It compares resumed CCSD
+and evGW0 trajectories against uninterrupted calculations.
+
+```sh
+python examples/io/continuation.py start artifacts/h2-job
+python examples/io/continuation.py resume artifacts/h2-job
+```
+
+Use a separate progress path for each calculation. The eager drivers write
+at completed iteration boundaries, every five steps by default. Set
+`checkpoint_interval` only with `progress_file`. Passing just `resume`
+reads without writing. Specify both paths to continue saving. `max_cycle`
+is the absolute limit including the steps already completed. Recreate the
+same system, reference frame, integral representation and numerical settings.
+An incompatible state causes an error.
+
+```python
+partial = cc.CCSD(mf, max_cycle=4, diis_space=3).run(
+    progress_file="cc.progress", checkpoint_interval=2)
+continued = cc.CCSD(mf, max_cycle=100, diis_space=3).run(resume="cc.progress")
+```
+
+- [CC and UCC](../cc/README.md) retain the packed iterate, both DIIS rings,
+  the cursor, ring occupancy and convergence monitors.
+- CASSCF saves accepted macrosteps, including orbitals, CI, reduced density
+  matrices, orbital gradients and the Davidson guard when applicable. A
+  partially executed line search is repeated from the last saved boundary.
+- The real symmetric Davidson branch of `solvers.solve_hermitian` saves the
+  active basis, cached operator images, projected matrix, mask and best Ritz
+  state. Pass `progress_file`, `checkpoint_interval` and `resume` as above.
+  Here the absolute limit is `EigenSolverConfig.maxiter`. For a matrix-free
+  `LinearOperator`, also supply a stable `operator_id` that changes with the
+  operator's physical inputs and implementation. The diagonal alone cannot
+  identify a callable. Explicit matrices are hashed automatically. Keep the
+  same subspace capacity and batching on resume. Dense solvers, thresholded
+  root searches (`value_min`) and RPA do not use this progress interface.
+- [Molecular GW](../gw/README.md) stores the next damped spectrum for evGW0
+  and evGW, the spectrum and orbital frame for qsGW, or the mixed frequency
+  state for scGW. G0W0 has no outer iteration. Rebuilding fixed inputs or
+  compiled programs may still be necessary.
+
+Progress files use their own HDF5 schema with atomic replacement. Allow
+space for the old file and one temporary copy. Use one writer per file.
+Reading materializes the saved state in host memory. Do not pass a progress
+file to `io.load` or `restart`. Disk continuation is restricted to eager
+execution. It does not save a JAX derivative tape. SCF still uses a density
+warm start. To resume training, use the separate Adam checkpoint interface.
+
+### Requested properties
+
+```python
+from gradscf import tdscf
+
+with io.record("optics", save="summary") as job:
+    td = tdscf.TDA(mf, nstates=1)
+    td.kernel()
+    dipoles = td.transition_dipole()
+    strengths = td.oscillator_strength()
+    property_key = job.records[-1].key
+
+roots = io.load("optics/results.h5")
+osc = io.load("optics/results.h5", key=property_key)
+assert osc.parent_id == roots.key
+```
+
+Molecular TDA, TDDFT and BSE record transition dipoles (e a0) and
+oscillator strengths (dimensionless) only when requested. The records
+do not overwrite the main result or create additional method checkpoints.
+Pass an existing small observable to
+`job.property(source, "spin_square", value, unit="hbar^2")` for explicit
+recording. The original value is returned and JAX transforms skip host I/O.
 
 ### Iteration histories
 

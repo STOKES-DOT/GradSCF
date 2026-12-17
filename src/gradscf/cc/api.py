@@ -105,7 +105,7 @@ class CC:
         return tree_storage_bytes(getattr(self.mf, '__dict__', {}), vars(self), extra,
                                   exclude=exclude)
 
-    def _restricted_integrals(self, ref, cfg, t1, t2, reservation):
+    def _restricted_integrals(self, ref, cfg, t1, t2, reservation, *, history=False):
         def prepare(mode):
             return from_orbitals(
                 ref.coefficients, ref.focks[0], ref.nocc, ref.reference_energy,
@@ -114,7 +114,6 @@ class CC:
 
         if 'direct_basis' not in ref.ao_kwargs or cfg.method == 'ccs':
             return prepare('auto')
-        history = recording(self)
         for mode in ('dense', 'direct'):
             try:
                 # Separate preparation and ground peaks: do not charge their
@@ -133,8 +132,9 @@ class CC:
                 return prepare(mode)
 
     @recorded("cc")
-    def kernel(self, t1=None, t2=None, *, restart=None, key=None):
-        """Optionally start from T amplitudes in a saved snapshot, with fresh DIIS."""
+    def kernel(self, t1=None, t2=None, *, restart=None, key=None, resume=None,
+               progress_file=None, checkpoint_interval=None):
+        """Warm-start T with restart, or continue a packed DIIS state with resume."""
         # A failed rebuild cannot leave a previous snapshot available to
         # Lambda/properties/EOM, including when source validation raises.
         self.result = self.reference = self._integrals = self._nmo = None
@@ -147,7 +147,13 @@ class CC:
             raise ValueError("Choose either restart or explicit CC amplitudes")
         if key is not None and restart is None:
             raise ValueError("A checkpoint key requires restart")
-        history = recording(self)
+        progress = None
+        if resume is not None or progress_file is not None or checkpoint_interval is not None:
+            from ._continuation import continuation
+            if restart is not None or (resume is not None and (t1 is not None or t2 is not None)):
+                raise ValueError("CC progress and resume cannot be mixed with a warm restart or new seed")
+            progress = continuation(self, resume, progress_file, checkpoint_interval)
+        history = recording(self) or progress is not None
         cfg = self._config()
         unrestricted = is_unrestricted_source(self.mf)
         from ..scf.facade import RKS, UKS
@@ -164,9 +170,10 @@ class CC:
                                     if unrestricted else reference_from_source(
                                         self.mf, max_memory=self.max_memory))
             self._nmo = ref.h1[0].shape[0] if unrestricted else ref.h1.shape[0]
-        if restart is not None:
+        if restart is not None or progress is not None:
             # Reuse the checkpoint validation hashes for downstream consumers.
             self._state_key = self._physical_state_key()
+        if restart is not None:
             t1, t2 = self._warm_amplitudes(restart, key, unrestricted)
         if from_scf:
             paid = jax.tree.leaves((ref.coefficients, ref.focks, ref.reference_energy, ref.ao_kwargs))
@@ -180,18 +187,21 @@ class CC:
                 end_stage("reference_and_ao2mo", self._integrals)
                 self.result = run_ucc_from_integrals(self._integrals, occupied, virtual,
                     config=cfg, t1=t1, t2=t2, max_memory=self.max_memory, return_history=history,
+                    _progress=progress,
                     reserved_bytes=self._held_bytes(self._integrals, t1, t2))
             else:
-                self._integrals = self._restricted_integrals(ref, cfg, t1, t2, reservation)
+                self._integrals = self._restricted_integrals(ref, cfg, t1, t2, reservation,
+                                                              history=history)
                 end_stage("reference_and_ao2mo", self._integrals)
                 self.result = run_cc_from_integrals(self._integrals, config=cfg, t1=t1, t2=t2,
-                    max_memory=self.max_memory, return_history=history,
+                    max_memory=self.max_memory, return_history=history, _progress=progress,
                     reserved_bytes=self._held_bytes(self._integrals, t1, t2))
         else:
             self.result = (run_ucc if unrestricted else run_cc)(
                 ref.h1, ref.eri, nocc=ref.nocc,
                 nuclear_repulsion=ref.nuclear_repulsion, frozen=self.frozen,
                 config=cfg, t1=t1, t2=t2, max_memory=self.max_memory, return_history=history,
+                _progress=progress,
                 reserved_bytes=self._held_bytes(ref.h1, ref.eri, ref.nuclear_repulsion, t1, t2))
         if history:
             self.result, raw = self.result
@@ -209,8 +219,10 @@ class CC:
             self._state_key = self._physical_state_key()
         return self.e_corr, self.t1, self.t2
 
-    def run(self, *, restart=None, key=None):
-        self.kernel(restart=restart, key=key)
+    def run(self, *, restart=None, key=None, resume=None, progress_file=None, checkpoint_interval=None):
+        """Solve eagerly, optionally writing DIIS progress every five cycles by default."""
+        self.kernel(restart=restart, key=key, resume=resume, progress_file=progress_file,
+                    checkpoint_interval=checkpoint_interval)
         return self
 
     def _ready(self):

@@ -119,17 +119,30 @@ class CASCI:
         return False if self.result is None else self.result.converged
 
     @recorded("mc")
-    def run(self, *, ci0=None, restart=None, key=None):
+    def run(self, *, ci0=None, restart=None, key=None, resume=None, progress_file=None,
+            checkpoint_interval=None):
         """Solve in the supplied frame, optionally warming CASSCF from a path or Snapshot.
 
         A restart restores both MO and CI guesses for the same molecule, basis,
         spin sector and ordered core/active space. Select an archive entry with key.
+        CASSCF resume continues an accepted macrostep with an absolute max_cycle
+        budget. A separate progress_file saves such states every five steps by
+        default and at the final accepted boundary.
         """
         from gradscf.scf.facade import RKS
         from gradscf.scf.roks import ROKS
 
         self.result = None
         self.iteration_history = {}
+        progress = {}
+        if resume is not None or progress_file is not None or checkpoint_interval is not None:
+            from ..io.progress import checked_interval
+            if not isinstance(self, CASSCF):
+                raise ValueError("CASCI has no CASSCF macrosteps to continue")
+            if restart is not None or (resume is not None and ci0 is not None):
+                raise ValueError("CASSCF continuation cannot mix restart or a new seed with resume")
+            interval = checked_interval(self, self.mf, resume, progress_file, checkpoint_interval)
+            progress["_progress"] = (resume, progress_file, interval)
         if restart is None and key is not None:
             raise ValueError("A restart archive is required with key")
         if restart is not None and (not isinstance(self, CASSCF) or ci0 is not None or tracing()):
@@ -164,7 +177,7 @@ class CASCI:
         ao = read_ao_representation(inputs, c, max_memory=self.max_memory, owner=mf)
         end_stage("active_space", c, s, ci0)
         state, c, gradient = self._solve(
-            s, inputs.hcore, c, inputs.nuclear_repulsion, space, core, active, ao, ci0,
+            s, inputs.hcore, c, inputs.nuclear_repulsion, space, core, active, ao, ci0, **progress,
         )
         self.result = MCResult(
             state.total_energy, state.active_energy, c, state.ci_coeff, space,
@@ -225,10 +238,10 @@ def _casscf_program(space):
     from .orbitals import solve_casscf
 
     def run(s, h, c, enuc, ao, ci0, *, core, active, config, max_cycle, conv_tol,
-            conv_tol_grad, max_memory, record_history):
+            conv_tol_grad, max_memory, record_history, _carry=None, _stop=None):
         return solve_casscf(s, h, c, enuc, space, core=core, active=active, config=config,
             ci0=ci0, max_cycle=max_cycle, conv_tol=conv_tol, conv_tol_grad=conv_tol_grad,
-            max_memory=max_memory, _record_history=record_history, **ao)
+            max_memory=max_memory, _record_history=record_history, _carry=_carry, _stop=_stop, **ao)
 
     keys = ("core", "active", "config", "max_cycle", "conv_tol", "conv_tol_grad", "max_memory",
             "record_history")
@@ -272,16 +285,20 @@ class CASSCF(CASCI):
             raise ValueError("Invalid CASSCF restart orbital frame or CI coefficients")
         return jnp.asarray(mo, dtype=c.dtype, device=c.device), jnp.asarray(ci, dtype=c.dtype, device=c.device)
 
-    def _solve(self, s, h, c, enuc, space, core, active, ao, ci0):
+    def _solve(self, s, h, c, enuc, space, core, active, ao, ci0, *, _progress=None):
         # Device-dependent budget planning runs while tracing the loop.
         with jax.default_device(c.device):
             eager, compiled = _casscf_program(space)
             options = dict(core=core, active=active, config=self.config, max_cycle=self.max_cycle,
                            conv_tol=self.conv_tol, conv_tol_grad=self.conv_tol_grad,
                            max_memory=compiled_memory_mb(self.max_memory, c.device),
-                           record_history=recording(self))
+                           record_history=recording(self) or _progress is not None)
             solve = compiled if static_controls(*options.values()) else eager
-            state = solve(s, h, c, enuc, ao, ci0, **options)
+            if _progress is None:
+                state = solve(s, h, c, enuc, ao, ci0, **options)
+            else:
+                from ._progress import continue_macrosteps
+                state = continue_macrosteps(self, space, solve, (s, h, c, enuc, ao, ci0), options, *_progress)
         if options["record_history"]:
             state, history = state
             cycles, history = jax.device_get((state.iterations, history))

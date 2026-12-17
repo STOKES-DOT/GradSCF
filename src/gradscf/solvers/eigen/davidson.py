@@ -157,6 +157,7 @@ def _davidson_lowest_symmetric(
     orth_eps: float = 1e-10,
     return_basis: bool = False,
     workload_callback: Callable[[dict], None] | None = None,
+    _progress=None,
 ) -> tuple[Array, Array, Array]:
     """Approximate the lowest eigenpairs of a Hermitian matrix with Davidson.
 
@@ -217,47 +218,61 @@ def _davidson_lowest_symmetric(
             residual_norms=residual_norms,
         )
 
-    if initial_vectors is None:
-        guess_dim = min(dim, max_subspace, guess_count)
-        guess_idx = jnp.argsort(diag)[:guess_dim]
-        guess_basis = jax.nn.one_hot(guess_idx, dim, dtype=dtype).T
-    else:
-        guess_basis = jnp.asarray(initial_vectors, dtype=dtype)
-        if (guess_basis.ndim != 2 or guess_basis.shape[0] != dim
-                or not nroots <= guess_basis.shape[1] <= max_subspace):
-            raise ValueError("initial_vectors must have shape (size, m), nroots <= m <= max_subspace")
-        guess_dim = guess_basis.shape[1]
-        guess_basis = jax.lax.stop_gradient(guess_basis)
-    guess_basis, _ = jnp.linalg.qr(guess_basis, mode="reduced")
-    guess_abasis = _apply_columns(
-        guess_basis, iteration=0, purpose="initial", effective_columns=guess_dim,
-        subspace_dim=0, residual_norms=missing_residuals,
-    )
-
-    basis = jnp.zeros((dim, max_subspace), dtype=dtype)
-    abasis = jnp.zeros((dim, max_subspace), dtype=dtype)
-    basis = jax.lax.dynamic_update_slice(basis, guess_basis, (0, 0))
-    abasis = jax.lax.dynamic_update_slice(abasis, guess_abasis, (0, 0))
-    heff0 = _symmetrize(_matmul(basis.T.conj(), abasis))
-
-    active_mask = jnp.zeros((max_subspace,), dtype=bool)
-    active_mask = jax.lax.dynamic_update_slice(
-        active_mask,
-        jnp.ones((guess_dim,), dtype=bool),
-        (0,),
-    )
     tol_arr = jnp.asarray(tol, dtype=dtype)
     orth_eps_arr = jnp.asarray(orth_eps, dtype=dtype)
     if positive_eig_threshold is None:
         positive_threshold_arr = None
     else:
         positive_threshold_arr = jnp.asarray(positive_eig_threshold, dtype=dtype)
-    basis_dim0 = jnp.asarray(guess_dim, dtype=index_dtype)
-    best_theta0 = jnp.zeros((nroots,), dtype=dtype)
-    best_vecs0 = jnp.zeros((dim, nroots), dtype=dtype)
-    best_residual0 = jnp.asarray(jnp.inf, dtype=dtype)
-    converged0 = jnp.asarray(False)
-    done0 = jnp.asarray(False)
+
+    def _initial_state():
+        if initial_vectors is None:
+            guess_dim = min(dim, max_subspace, guess_count)
+            guess_idx = jnp.argsort(diag)[:guess_dim]
+            guess_basis = jax.nn.one_hot(guess_idx, dim, dtype=dtype).T
+        else:
+            guess_basis = jnp.asarray(initial_vectors, dtype=dtype)
+            if (guess_basis.ndim != 2 or guess_basis.shape[0] != dim
+                    or not nroots <= guess_basis.shape[1] <= max_subspace):
+                raise ValueError("initial_vectors must have shape (size, m), nroots <= m <= max_subspace")
+            guess_dim = guess_basis.shape[1]
+            guess_basis = jax.lax.stop_gradient(guess_basis)
+        guess_basis, _ = jnp.linalg.qr(guess_basis, mode="reduced")
+        guess_abasis = _apply_columns(
+            guess_basis, iteration=0, purpose="initial", effective_columns=guess_dim,
+            subspace_dim=0, residual_norms=missing_residuals,
+        )
+
+        basis = jnp.zeros((dim, max_subspace), dtype=dtype)
+        abasis = jnp.zeros((dim, max_subspace), dtype=dtype)
+        basis = jax.lax.dynamic_update_slice(basis, guess_basis, (0, 0))
+        abasis = jax.lax.dynamic_update_slice(abasis, guess_abasis, (0, 0))
+        heff0 = _symmetrize(_matmul(basis.T.conj(), abasis))
+
+        active_mask = jnp.zeros((max_subspace,), dtype=bool)
+        active_mask = jax.lax.dynamic_update_slice(
+            active_mask,
+            jnp.ones((guess_dim,), dtype=bool),
+            (0,),
+        )
+        basis_dim0 = jnp.asarray(guess_dim, dtype=index_dtype)
+        best_theta0 = jnp.zeros((nroots,), dtype=dtype)
+        best_vecs0 = jnp.zeros((dim, nroots), dtype=dtype)
+        best_residual0 = jnp.asarray(jnp.inf, dtype=dtype)
+        converged0 = jnp.asarray(False)
+        done0 = jnp.asarray(False)
+        return (
+            basis,
+            abasis,
+            heff0,
+            active_mask,
+            basis_dim0,
+            best_theta0,
+            best_vecs0,
+            best_residual0,
+            converged0,
+            done0,
+        )
 
     def _orthogonalize_against(vector: Array, columns: Array) -> Array:
         return vector - _matmul(columns, _matmul(columns.T.conj(), vector))
@@ -663,23 +678,11 @@ def _davidson_lowest_symmetric(
 
         return jax.lax.cond(done_cur, lambda s: s, _do_iteration, state)
 
-    final_state = jax.lax.fori_loop(
-        0,
-        int(max_iter),
-        _step,
-        (
-            basis,
-            abasis,
-            heff0,
-            active_mask,
-            basis_dim0,
-            best_theta0,
-            best_vecs0,
-            best_residual0,
-            converged0,
-            done0,
-        ),
-    )
+    if _progress is None:
+        final_state = jax.lax.fori_loop(0, int(max_iter), _step, _initial_state())
+    else:
+        final_state = _progress.run(_step, _initial_state, dim, max_subspace, nroots,
+                                    dtype, index_dtype, int(max_iter), diag.device, workload)
     (
         _basis,
         _abasis,

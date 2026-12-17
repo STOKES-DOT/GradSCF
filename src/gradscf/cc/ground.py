@@ -25,7 +25,7 @@ def linear_config(config):
 
 def run_cc(
     h1, eri, *, nocc, nuclear_repulsion=0.0, frozen=None, config=None, t1=None, t2=None,
-    max_memory=None, reserved_bytes=0, return_history=False
+    max_memory=None, reserved_bytes=0, return_history=False, _progress=None
 ):
     """Solve a restricted model in static active space, with implicit response.
 
@@ -42,7 +42,7 @@ def run_cc(
     )
     return run_cc_from_integrals(ints, config=config, t1=t1, t2=t2,
                                 max_memory=max_memory, reserved_bytes=reserved_bytes,
-                                return_history=return_history)
+                                return_history=return_history, _progress=_progress)
 
 
 def _prepare_ground(ints, cfg, t1, t2, max_memory, reserved_bytes, *, preview=False,
@@ -98,12 +98,12 @@ def _prepare_ground(ints, cfg, t1, t2, max_memory, reserved_bytes, *, preview=Fa
     return space, initial, safe_diagonal, minimum, valid, ints, numerical, response, budget
 
 
-@partial(jax.jit, static_argnames=(
+@partial(jax.jit, donate_argnames=("_carry",), static_argnames=(
     "space", "config", "linear_config", "max_memory", "reserved_bytes", "operator_min_bytes",
 ))
 def _solve_ground(ints, initial, safe_diagonal, valid, *, space, config,
                   linear_config, max_memory=None, reserved_bytes=0,
-                  operator_min_bytes=0):
+                  operator_min_bytes=0, _carry=None, _stop=None):
     """Keep the nonlinear executable stable across prepared integral objects.
 
     Physical blocks, amplitudes and the preconditioner stay dynamic; only the
@@ -120,12 +120,12 @@ def _solve_ground(ints, initial, safe_diagonal, valid, *, space, config,
         update=lambda x, rx: x + rx / safe_diagonal,
         observable=energy, config=config, linear_config=linear_config,
         valid_inputs=valid, max_memory=max_memory, reserved_bytes=reserved_bytes,
-        operator_min_bytes=operator_min_bytes,
+        operator_min_bytes=operator_min_bytes, _carry=_carry, _stop=_stop,
     )
 
 
 def run_cc_from_integrals(ints, *, config=None, t1=None, t2=None,
-                          max_memory=None, reserved_bytes=0, return_history=False):
+                          max_memory=None, reserved_bytes=0, return_history=False, _progress=None):
     """Solve a restricted model from prepared blocks using the shared CC body.
 
     The caller owns the integral snapshot and all reference/frozen-space
@@ -136,7 +136,8 @@ def run_cc_from_integrals(ints, *, config=None, t1=None, t2=None,
     (space, initial, safe_diagonal, minimum, valid,
      ints, numerical, response, budget) = _prepare_ground(
          ints, cfg, t1, t2, max_memory, reserved_bytes, return_history=return_history)
-    solved = _solve_ground(
+    solve = _solve_ground if _progress is None else partial(_progress, _solve_ground)
+    solved = solve(
         ints, initial, safe_diagonal, valid, space=space,
         config=numerical, linear_config=response,
         **budget,

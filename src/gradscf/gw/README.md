@@ -43,9 +43,40 @@ the same columns through `io.load(path).history`.
 | qsGW | Maximum absolute entry of the effective MO Fock matrix minus the diagonal spectrum | `energy_change` (largest undamped orbital energy change in Ha) and `density_change` (largest absolute AO density matrix change) |
 | scGW | Maximum unmixed Fock, self-energy and frequency-scaled moment residual | `chemical_potential` (Ha) and signed `particle_number_error` (electrons) |
 
-G0W0 has no outer history. An unrecorded run clears prior values. The eager
+G0W0 has no outer history. A run without recording or continuation clears
+prior values. The eager
 records reuse convergence checks without saving intermediate matrices or
 introducing callbacks into compiled response calculations.
+
+### Continue an interrupted outer iteration
+
+```python
+from gradscf import gw
+
+def calculation():
+    return gw.GW(mf, method="evgw0", nw=40, max_cycle=80, conv_tol=1e-9)
+
+calculation().run(progress_file="evgw0.h5", checkpoint_interval=2)
+# In a later process with the same prepared mean-field reference
+continued = calculation().run(resume="evgw0.h5")
+```
+
+The eager `run` and `kernel` interfaces accept `progress_file` for evGW and
+evGW0 on GW/UGW and for restricted qsGW and scGW. Each progress file stores
+the next outer iterate and cumulative scalar history. Writes occur every
+five nonconverged steps by default and at an exhausted cycle budget.
+A converged calculation leaves the last progress file in place. Use a
+separate path for its final result. To continue writing, pass
+`progress_file` together with `resume`. Reading alone leaves the file unchanged.
+
+`max_cycle` counts from the original start and must exceed the saved step.
+The molecular frame, orbital arrays, integral source, orbital windows and
+numerical controls must match. Fixed input preparation, including W0, is
+rebuilt. Previously completed outer self-energy cycles are skipped. evGW
+stores the spectrum and qsGW also stores the MO coefficients. scGW stores
+the mixed Fock, frequency-dependent self-energy, moment and chemical
+potential. Its progress file and restoration require host storage of order
+`nw * nmo**2`. File access is unavailable inside JAX transformations.
 
 For a complete, ordered G0W0 target space on CPU, the UGW facade can
 factor one retarded RPA matrix in the combined spin transition space.
