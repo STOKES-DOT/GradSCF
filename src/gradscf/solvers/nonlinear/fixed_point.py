@@ -165,6 +165,7 @@ def implicit_fixed_point_solution(
         lambda_flat = solve_implicit_linear_system(
             _adjoint_op,
             -rhs.reshape(-1),
+            adjoint=True,
             tol=cfg.tolerance,
             max_iter=cfg.max_iter,
             restart=cfg.restart,

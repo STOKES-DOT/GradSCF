@@ -23,7 +23,7 @@ class RitzResult(NamedTuple):
 
 def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
                batch_size=None, workload_callback=None, return_residual_inf=False,
-               include_guard=True):
+               include_guard=True, _progress=None):
     """Reserve a boundary root for spectral response, optional for primal search directions."""
     n, k = operator.shape[0], config.nroots
     count = min(k + int(include_guard), n)
@@ -70,7 +70,7 @@ def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
         workload = _workload_reporter(
             workload_callback, solver='symmetric_davidson', nroots=count,
             max_subspace=width, tolerance=config.atol)
-        if initial_vectors is None:
+        if initial_vectors is None and (_progress is None or _progress.resume is None):
             guess_count = min(
                 width,
                 max(
@@ -89,7 +89,7 @@ def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
                 jax.random.PRNGKey(config.seed), (n, guess_count), dtype=operator.dtype
             ) / jnp.sqrt(float(n))
             initial_vectors = initial_vectors.at[:, :count].add(guesses)
-        elif jnp.iscomplexobj(initial_vectors):
+        elif initial_vectors is not None and jnp.iscomplexobj(initial_vectors):
             raise NotImplementedError("Public solvers require real initial vectors")
         scale = jnp.maximum(1.0, jnp.max(jnp.abs(operator.diagonal)))
         numerical = _davidson_lowest_symmetric(
@@ -107,6 +107,7 @@ def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
             positive_eig_threshold=config.value_min,
             return_basis=config.value_min is not None,
             workload_callback=workload,
+            _progress=_progress,
         )
         if config.value_min is None:
             _, x, _ = numerical

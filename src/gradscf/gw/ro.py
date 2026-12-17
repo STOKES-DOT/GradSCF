@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from gradscf.io._hooks import recorded
 from .._memory import (DEFAULT_MAX_MEMORY_MB, array_device, array_storage_bytes,
                        resolve_memory_mb, workspace_bytes)
 from ..ao2mo.active import read_ao_representation
@@ -306,6 +307,7 @@ def _common_factors(mf, c, auxbasis, max_aux, max_memory):
     return _mo_factors(factors, c, max_memory=max_memory)
 
 
+@recorded("rogw")
 def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis=None,
          nvir=None, nbranches=0, max_aux=1024, max_memory=None, **controls):
     """Build the shared RO-GW inputs from a converged ROHF/ROKS or RHF/RKS.

@@ -3,6 +3,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+from gradscf.io._hooks import recorded
 from ..integrals.periodic.fft import build_inputs
 from ..dft.xc import parse_recipe
 from .kpoints import weights_for,time_reversal_plan
@@ -125,6 +126,7 @@ class _SCF:
         self.time_reversal=bool(time_reversal);self.symmetry=bool(symmetry);self.reduction=None
         self.exxdiv=exxdiv;self.controls=controls;self.inputs=None;self.result=None
 
+    @recorded("pbc_scf")
     def kernel(self,dm0=None):
         if not jax.config.x64_enabled:raise ValueError('Periodic SCF requires JAX float64.')
         self.xc,self.functional=_xc_arguments(self.xc,self.functional)

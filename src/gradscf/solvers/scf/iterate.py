@@ -9,6 +9,13 @@ from .metrics import convergence_reached
 from .types import SCFConfig, SCFHistory, SCFMetrics, SCFResult, SCFState
 
 
+def observe_cycle(observer, cycle, rms, gradient):
+    """Optional preview, independent of the reliable returned history."""
+    if observer is not None:
+        jax.debug.callback(observer, *jax.tree.map(jax.lax.stop_gradient,
+                           (cycle, rms, gradient)), ordered=True)
+
+
 class _Carry(NamedTuple):
     state: SCFState
     last_fock: jax.Array
@@ -135,6 +142,7 @@ def solve_scf(initial_state, *, evaluate, diagonalize, density_from_coeff,
                 return fresh, fresh_metrics, fresh_passed
             state, metrics, passed = jax.lax.cond(
                 refreshed, refresh, lambda unchanged: unchanged, (state, metrics, passed))
+        observe_cycle(cfg.cycle_observer, old.cycles + 1, metrics.density_rms, metrics.gradient)
         return old._replace(state=state, last_fock=effective, focks=focks,
             errors=errors, head=head, count=count, cycles=old.cycles+1,
             converged=passed, metrics=metrics,
@@ -164,7 +172,9 @@ def solve_scf(initial_state, *, evaluate, diagonalize, density_from_coeff,
                                    rebased_best | old.best_is_fresh))
         iterates = ((current.state.density, current.state.mo_coeff, current.state.mo_energy)
                     if cfg.store_iterates else ())
-        return current, SCFHistory(rms, delta, current.metrics.gradient, current.converged, iterates)
+        energy = current.state.energy if cfg.record_energy else None
+        return current, SCFHistory(rms, delta, current.metrics.gradient, current.converged,
+                                   iterates, energy)
 
     final, history = jax.lax.scan(step, initial, xs=None, length=cfg.max_cycle)
     # A wholly invalid history must expose the failed iterate, not the seed.

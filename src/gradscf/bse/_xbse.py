@@ -11,6 +11,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from gradscf.io._hooks import recorded
 from .._memory import DEFAULT_MAX_MEMORY_MB
 from ..gw.ro import ROGWResult, real_symmetric
 from ..scf._pytree import pytree_dataclass
@@ -192,6 +193,7 @@ def _tensor_guesses(diagonal, count, reference_index):
     return jnp.concatenate((low, probes), axis=1)
 
 
+@recorded("xbse")
 def xbse(source, *, kernel=None, one_electron="qp", solver="dense", nroots=None, tol=1e-9,
          maxiter=100, block_size=8, max_memory=DEFAULT_MAX_MEMORY_MB):
     """Solve the allowed total-spin sectors of a ROGWResult or XBSEModel.

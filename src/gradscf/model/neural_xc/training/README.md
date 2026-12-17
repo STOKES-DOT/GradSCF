@@ -190,6 +190,46 @@ including Adam state. Learning rate must be a finite positive scalar.
 Registered array PyTrees use JIT. Legacy opaque molecule-like test/workflow
 objects retain the eager shared path; the mathematical loss is the same.
 
+## Progress and training checkpoints
+
+```python
+def report(row):
+    print(f"Step {row['step']}  loss={row['loss']:.8g}", flush=True)
+
+trainer.callback = report
+trainer.log_interval = 10
+trainer.checkpoint_dir = "run"
+trainer.checkpoint_interval = 50
+trainer.run(data, steps=100)
+
+resumed = training.Trainer(functional, params=params)
+resumed.load_checkpoint("run/last.msgpack").run(data, steps=20)
+```
+
+The callback receives a host-side dictionary for step zero, each logging
+interval, the final step and rejected updates. Consecutive calls omit the
+duplicate boundary. The same records feed `verbose`, `output` and an active
+`gradscf.io.record` context without an additional SCF or gradient evaluation.
+The scalar `energy` is available for a single sample in Hartree. For a batch,
+see `history['energy']` for individual predictions.
+
+Row k reports the current `loss`. For k > 0, `gradient_step` is k − 1.
+`gradient_loss`, `param_norm` and `grad_norm` describe that previous state,
+and `param_update_norm` measures the applied change. The gradient norm uses
+sanitized gradients. `nonfinite_grad_fraction` counts invalid components
+before sanitizing them. Step zero has no preceding update.
+
+Set `checkpoint_dir` to write `last.msgpack` atomically at the end of a run
+and optionally every `checkpoint_interval` attempts. Use
+`trainer.save_checkpoint(path)` to choose a file explicitly. These snapshots
+preserve parameters, Adam moments, counters, history and numerical settings.
+The functional and training data stay with the caller. Restore the same model
+and samples for continuation. Supply a matching `params` template to check
+shapes and dtypes or reconstruct custom parameter PyTrees. The checkpoint
+checks the functional class and name but cannot verify callback code or data
+identity. Output settings remain local. For weights alone, use
+`training.save_params_checkpoint` and `training.load_params_checkpoint`.
+
 ## Migration and reuse
 
 The old `NeuralXCTrainer` implementation and separate `TrainingResult` carrier

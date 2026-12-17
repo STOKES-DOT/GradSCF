@@ -20,6 +20,7 @@ def solve_hermitian(
     matrix_or_operator, *, config=None, response=None, probes=None, initial_vectors=None,
     max_memory=None, reserved_bytes=0, _batch_size=None,
     workload_callback=None, _return_residual_inf=False,
+    resume=None, progress_file=None, checkpoint_interval=None, operator_id=None,
 ):
     """Solve once; differentiate isolated eigenpairs or an isolated subspace.
 
@@ -33,6 +34,14 @@ def solve_hermitian(
     a response retains returned Ritz data, not the primal Krylov workspace.
     reserved_bytes declares caller data and opaque operator scratch. Compilation,
     library scratch and arbitrary outer derivative storage are not a cap.
+
+    Optional eager Davidson progress stores the bounded basis and its operator
+    images every five iterations by default. Supply resume to reload a previous
+    boundary, and progress_file to keep writing. A LinearOperator requires a
+    stable operator_id identifying every parameter of the action. An explicit
+    matrix is hashed directly. The diagonal and numerical controls must match.
+    New initial vectors, dense solves, value_min and JAX transformations are
+    incompatible with resume. The final Ritz verification still runs.
     """
     reserved_bytes = validate_reserved_bytes(reserved_bytes)
     cfg = EigenSolverConfig() if config is None else config
@@ -91,9 +100,15 @@ def solve_hermitian(
         structure = jnp.all(jnp.isfinite(a)) & (
             jnp.linalg.norm(a - a.T) <= symmetry_tol
         )
+    continuation = None
+    if any(x is not None for x in (resume, progress_file, checkpoint_interval, operator_id)):
+        from ._continuation import davidson_progress
+        continuation = davidson_progress(a, op, cfg, structure, _batch_size, initial_vectors,
+                                         operator_id, resume, progress_file, checkpoint_interval)
     roots = solve_ritz(
         op, cfg, initial_vectors=initial_vectors, structure_valid=structure,
         batch_size=_batch_size,
+        _progress=continuation,
         workload_callback=workload_callback,
         return_residual_inf=_return_residual_inf,
     )

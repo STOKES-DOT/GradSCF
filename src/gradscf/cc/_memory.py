@@ -56,7 +56,11 @@ def residual_workspace(ints, no, nv, method, *, spin=False, dtype=None):
 
 def _native_scratch(provider):
     native, per_rhs = _native_action_workspace(provider.basis, provider.coefficients.shape[1])
-    return native+per_rhs
+    # Repeated basis parameters can be a single array on the host but distinct
+    # input tracers at the native action boundary. Budget that difference once.
+    leaves = jax.tree.leaves(provider)
+    aliases = sum(array_storage_bytes(x) for x in leaves) - array_storage_bytes(*leaves)
+    return native + per_rhs + aliases
 
 
 def source_reservation(ints):
@@ -88,7 +92,10 @@ def ground_budget(ints, initial, owners, nonlinear, linear, max_memory,
         return ints, nonlinear, linear, {}
     memory = resolve_memory_mb(max_memory)
     external = validate_reserved_bytes(reserved_bytes)+source_reservation(ints)
-    resident = external+tree_storage_bytes(ints, owners, exclude=(initial,))
+    # The solver itself bills its optional diagnostics. Include the same bytes
+    # in both planning phases and the native action reservation, exactly once.
+    payload = external+tree_storage_bytes(ints, owners, exclude=(initial,))
+    resident = payload + nonlinear.history_bytes(initial.dtype)
     item = initial.dtype.itemsize
     scratch = residual_workspace(ints, no, nv, method, spin=spin, dtype=initial.dtype)
     native_min = _native_scratch(ints.vvvv) if isinstance(ints.vvvv, VirtualERI) else 0
@@ -104,7 +111,7 @@ def ground_budget(ints, initial, owners, nonlinear, linear, max_memory,
     phase = max(initial.size*item+primal, 3*initial.size*item+response)
     planned = _action_budget(ints, resident, phase, native_min, no, nv, item, memory)
     return planned, nonlinear, linear, dict(max_memory=memory,
-        reserved_bytes=resident, operator_min_bytes=scratch)
+        reserved_bytes=payload, operator_min_bytes=scratch)
 
 
 def preparation_reservation(prepare, inputs, max_memory, reserved_bytes, *, owners=(), consumer_owned=()):

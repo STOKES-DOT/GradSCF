@@ -24,6 +24,9 @@ from .types import TriplesResult
 from ._memory import preparation_reservation, triples_budget
 
 
+TRIPLES_VARIANTS = ("ccsd+t(ccsd)", "ccsd(t)", "qcisd(t)")
+
+
 def _r3(w):
     return (
         4 * w
@@ -50,9 +53,8 @@ def _check_options(orbital_basis, algorithm, max_workspace_elements, variant):
 
 def _restricted_model(variant, denominator_tol, residual_tol, canonical_tol,
                       max_virtual_triples, orbital_basis, algorithm, max_triples_elements):
-    variants = ("ccsd+t(ccsd)", "ccsd(t)", "qcisd(t)")
-    if variant not in variants:
-        raise ValueError(f"Unknown triples variant {variant!r}; choose {variants}")
+    if variant not in TRIPLES_VARIANTS:
+        raise ValueError(f"Unknown triples variant {variant!r}; choose {TRIPLES_VARIANTS}")
     for value in (denominator_tol, residual_tol, canonical_tol):
         if not isfinite(value) or value <= 0:
             raise ValueError("Triples tolerances must be finite and positive")
@@ -162,7 +164,6 @@ def evaluate_triples_from_integrals(
             orbital_basis=orbital_basis, max_triples_elements=max_triples_elements,
             algorithm=algorithm, max_workspace_elements=max_workspace_elements,
             max_memory=max_memory, reserved_bytes=reserved_bytes)
-    variants = ("ccsd+t(ccsd)", "ccsd(t)", "qcisd(t)")
     model = _restricted_model(variant, denominator_tol, residual_tol, canonical_tol,
         max_virtual_triples, orbital_basis, algorithm, max_triples_elements)
     no, nv = ints.nocc, ints.nvir
@@ -227,7 +228,7 @@ def evaluate_triples_from_integrals(
             cc_norm,
             canonical_error,
             valid,
-            jnp.asarray(variants.index(variant), dtype=jnp.int32 if general else None),
+            jnp.asarray(TRIPLES_VARIANTS.index(variant), dtype=jnp.int32 if general else None),
         )
 
     if no < 2 or nv < 2:

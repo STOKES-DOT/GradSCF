@@ -24,6 +24,8 @@ code from `reproducibility/` or the development archive.
 
 | Directory | Examples |
 | --- | --- |
+| [io](io/post_hf.py) | LiH SCF, MP3 and CCSD(T) energy records, CCSD warm starts and [implicit adjoint diagnostics](io/adjoint.py). |
+| [io/continuation](io/continuation.py) | Resume CCSD and evGW0 in another Python process and archive a requested oscillator strength. |
 | [basis](basis/README.md) | Basis optimization, counterpoise and neural basis assembly. |
 | [geometry](geometry/) | Nuclear gradients and independent derivative checks. |
 | [response](response/) | Electric-field derivatives and static polarizabilities. |

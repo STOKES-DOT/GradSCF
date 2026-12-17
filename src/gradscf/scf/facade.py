@@ -9,6 +9,7 @@ import jax.numpy as jnp
 
 from .._memory import DEFAULT_MAX_MEMORY_MB, validate_memory_mb
 from ..data.molecule import MoleculeSpec
+from ..io._hooks import cycle_observer, recorded, recording
 from ..integrals.basis.cartesian import DEFAULT_GRID_MAX_L
 from ..tools.jax_runtime import configure_jax_persistent_cache
 from .builders import (
@@ -30,6 +31,7 @@ from .uks import UKSConfig, UKSResult
 
 
 _SCF_RESULT_FIELDS = (
+    '_last_record',
     'reference', 'scf_result', '_scf_inputs', '_cached_scf_key', '_cached_response_key', '_cached_orbital_key',
     'e_tot', 'mo_energy', 'mo_coeff', 'mo_occ', 'cycles', 'converged',
 )
@@ -88,6 +90,8 @@ class _BaseKS:
     integral_storage: Literal["auto", "device", "packed", "host"] = field(default="auto", kw_only=True)
     init_guess: Any = "hcore"
     chkfile: str | None = None
+    output: Any = field(default=None, kw_only=True, repr=False)
+    verbose: int | None = field(default=None, kw_only=True)
     sap_basis: Any | None = None
     init_guess_chkfile_project: bool | None = None
     jax_compilation_cache_dir: str | None = None
@@ -138,9 +142,11 @@ class _BaseKS:
     def _scf_signature(self, *, spec=None, config=None):
         spec = self._spec() if spec is None else spec
         config = self._config() if config is None else config
+        if getattr(config, "record_history", False):
+            config = replace(config, record_history=False, cycle_observer=None)
         return _cache_signature((spec, self.mol.basis, self.mol.cart, config, self.xc, self.params, self.grids_level,
             self.max_l, self.integral_backend, self.geometry_grad_policy, self.grid_ao_backend,
-            self.init_guess, self.chkfile, self.sap_basis, self.init_guess_chkfile_project))
+            self.init_guess, self.sap_basis, self.init_guess_chkfile_project))
 
     def density_fit(self: _MolecularKS, auxbasis: str | None = None, *,
                     only_dfj: bool = False) -> _MolecularKS:
@@ -158,6 +164,8 @@ class _BaseKS:
     def _molecular_controls(self):
         plan = self.execution_plan
         return dict(
+            record_history=recording(self),
+            cycle_observer=cycle_observer(self),
             max_cycle=self.max_cycle,
             conv_tol=self.conv_tol,
             conv_tol_density=self.conv_tol_density,
@@ -180,7 +188,7 @@ class _BaseKS:
         return dict(mol=mol, xc=config.xc_spec, grids_level=self.grids_level,
             max_l=self.max_l, integral_backend=self.integral_backend,
             geometry_grad_policy=self.geometry_grad_policy, grid_ao_backend=self.grid_ao_backend,
-            init_guess=init_guess, chkfile=self.chkfile, sap_basis=self.sap_basis,
+            init_guess=init_guess, chkfile=None, sap_basis=self.sap_basis,
             init_guess_chkfile_project=self.init_guess_chkfile_project)
 
     def _complete_reference_inputs(self, spec, mol, config, needs_ao_laplacian):
@@ -290,6 +298,29 @@ class _BaseKS:
     def run(self) -> "_BaseKS":
         self.kernel()
         return self
+
+    @property
+    def history(self):
+        from ..io.scf import history
+        return history(self)
+
+    @property
+    def last_record(self):
+        """The last recorded summary, independent of the stationarity diagnostics."""
+        return getattr(self, "_last_record", None)
+
+    @property
+    def timings(self):
+        fields = self.last_record.fields if self.last_record is not None else {}
+        return {k: v for k, v in fields.items() if k.endswith("_seconds")}
+
+    def save(self, path, *, level="restart"):
+        from ..io import save
+        return save(path, self, level=level)
+
+    def summary(self):
+        from ..io import summary
+        return summary(self)
 
     def make_rdm1(self):
         """Density in the facade convention: total RKS or alpha/beta UKS."""
@@ -405,12 +436,16 @@ class _BaseKS:
         """Place live inputs and the solve together without mutating user arrays."""
         config = self._config() if config is None else config
         policy = config.execution_plan or self.execution_plan
-        policy.check_scf(config, self.init_guess)
+        guess = self.init_guess
+        if isinstance(guess, str) and guess.lower() == "chkfile":
+            from ..io.scf import warm_density
+            guess = warm_density(self, spec) if self.scf_result is None else "hcore"
+        policy.check_scf(config, guess)
         if policy.strict_gpu and getattr(self, "compute_local_hfx_features", False):
             raise NotImplementedError("Strict GPU cannot evaluate local HFX Rinv features")
         explicit_ri = self.jk_backend == "df" and self.auxbasis is not None
         if policy.mode == "auto" and not explicit_ri:
-            yield spec, self.mol, self.init_guess
+            yield spec, self.mol, guess
             return
         from ..integrals.molecular.density_fitting import _ri_device
 
@@ -426,7 +461,7 @@ class _BaseKS:
         spec = replace(spec, coords_bohr=put(spec.coords_bohr), charges=put(spec.charges))
         mol = replace(self.mol, basis=put(self.mol.basis))
         with jax.default_device(device):
-            yield spec, mol, put(self.init_guess)
+            yield spec, mol, put(guess)
 
     def _response_device(self):
         from ..tools.device import resolve_execution_device
@@ -578,6 +613,7 @@ class RKS(_BaseKS):
 
         return restricted_stability(self, **kwargs)
 
+    @recorded("scf")
     def kernel(self) -> Any:
         self._configure_jax_cache()
         self._reset_scf_result()
@@ -694,6 +730,7 @@ class UKS(_BaseKS):
                 orbital_arrays=None if self.scf_result is None else
                     (self.mo_coeff, self.mo_occ, self.mo_energy))
 
+    @recorded("scf")
     def kernel(self) -> Any:
         from ..dft.xc import xc_type
         from .rsh import local_xc_spec

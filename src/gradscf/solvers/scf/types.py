@@ -29,6 +29,8 @@ class SCFConfig:
     energy_only: bool = False
     store_iterates: bool = False
     refresh_on_convergence: bool = False
+    record_energy: bool = False
+    cycle_observer: Any = None
 
     def __post_init__(self):
         if self.max_cycle < 1 or self.diis_space < 1 or self.diis_start_cycle < 0:
@@ -46,11 +48,14 @@ class SCFMetrics(NamedTuple):
 
 
 class SCFHistory(NamedTuple):
+    """Scan outputs. Only the first SCFResult.cycles entries are physical steps."""
+
     density_rms: jax.Array
     energy_change: jax.Array
     gradient: jax.Array
     converged: jax.Array
     iterates: tuple
+    energy: jax.Array | None = None
 
 
 class SCFResult(NamedTuple):

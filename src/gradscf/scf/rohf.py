@@ -11,6 +11,7 @@ from jaxtyping import Array
 from gradscf.integrals.basis import CartesianBasis
 from gradscf.integrals import build_hcore, eri_tensor, overlap_matrix
 from .rhf import nuclear_repulsion_energy
+from .iteration import _HistoryFields
 from .roks import ROKS, ROKSConfig, ROKSResult, run_roks_from_integrals
 
 
@@ -24,6 +25,11 @@ class ROHFConfig(ROKSConfig):
 @dataclass(frozen=True)
 class ROHFResult(ROKSResult):
     """ROHF common orbitals and spin densities; semilocal XC energy is zero."""
+
+
+@dataclass(frozen=True)
+class _RecordedROHFResult(ROHFResult, _HistoryFields):
+    """ROHF result retaining the optional ROKS scan diagnostics."""
 
 
 def run_rohf_from_integrals(
@@ -49,7 +55,8 @@ def run_rohf_from_integrals(
         init_mo_coeff=init_mo_coeff, config=cfg, direct_basis=direct_basis,
         df_factors=df_factors,
     )
-    return ROHFResult(**{f.name: getattr(result, f.name) for f in fields(result)})
+    result_type = _RecordedROHFResult if cfg.record_history else ROHFResult
+    return result_type(**{f.name: getattr(result, f.name) for f in fields(result)})
 
 
 def run_rohf(

@@ -8,13 +8,15 @@ from ..operators import as_operator, validate_real_square
 from ..types import LinearSolverConfig, LinearResult
 from .direct import direct_solve
 from .gmres import gmres_solve
+from ._observation import adjoint_observer
 from gradscf._memory import array_storage_bytes, validate_reserved_bytes
 
 
 def checked_linear_solve(matvec, rhs, *, config, converged=True,
                          preconditioner=None, transpose_preconditioner=None,
                          cholesky=None, diagonal_factor=None,
-                         max_memory=None, reserved_bytes=0, operator_min_bytes=0):
+                         max_memory=None, reserved_bytes=0, operator_min_bytes=0,
+                         adjoint=False):
     """Internal vector/block kernel; validity is checked inside the opaque solve.
 
     Placing a nonlinear residual predicate in a linear tangent map would break
@@ -30,6 +32,20 @@ def checked_linear_solve(matvec, rhs, *, config, converged=True,
             operator_min_bytes=operator_min_bytes,
             nrhs=1 if rhs.ndim == 1 else rhs.shape[1], structure=structure,
             device=getattr(rhs, "device", None))
+    # Most adjoints enter via transpose_solve. A custom VJP can instead
+    # supply an already transposed action and call the ordinary solve.
+    observer = adjoint_observer()
+
+    def observed(solve, method, *, transpose):
+        if observer is None or transpose == adjoint:
+            return solve
+
+        def run(operator, value):
+            result, (norm, valid) = solve(operator, value)
+            observer.record(config, method, value, norm, valid)
+            return result, (norm, valid)
+        return run
+
     if diagonal_factor is not None:
         if cholesky is not None:
             raise ValueError("Supply either an exact diagonal or Cholesky factor")
@@ -53,8 +69,8 @@ def checked_linear_solve(matvec, rhs, *, config, converged=True,
 
         # The stopped factor is numerical only. AD differentiates the original
         # action, including RHS response at zero and all off-diagonal tangents.
-        return jax.lax.custom_linear_solve(action, rhs, solve=solve,
-            transpose_solve=solve, has_aux=True)
+        return jax.lax.custom_linear_solve(action, rhs, solve=observed(solve, "diagonal", transpose=False),
+            transpose_solve=observed(solve, "diagonal", transpose=True), has_aux=True)
 
     if rhs.size == 0:
         return rhs, (jnp.asarray(0., dtype=rhs.real.dtype), jnp.asarray(converged))
@@ -75,8 +91,8 @@ def checked_linear_solve(matvec, rhs, *, config, converged=True,
                 rtol=config.rtol, atol=config.atol, converged=converged)
             return jnp.where(valid, candidate, jnp.nan), (norm, valid)
 
-        return jax.lax.custom_linear_solve(action, rhs, solve=solve,
-            transpose_solve=solve, has_aux=True)
+        return jax.lax.custom_linear_solve(action, rhs, solve=observed(solve, "cholesky", transpose=False),
+            transpose_solve=observed(solve, "cholesky", transpose=True), has_aux=True)
 
     if rhs.ndim == 2 and config.method == "direct":
         if rhs.shape[0] > config.max_dense:
@@ -91,18 +107,26 @@ def checked_linear_solve(matvec, rhs, *, config, converged=True,
                 return jnp.where(valid, candidate, jnp.nan), (norm, valid)
             return solve
         return jax.lax.custom_linear_solve(lambda x: matrix @ x, rhs,
-            solve=block_solve(False), transpose_solve=block_solve(True), has_aux=True)
+            solve=observed(block_solve(False), "direct", transpose=False),
+            transpose_solve=observed(block_solve(True), "direct", transpose=True), has_aux=True)
 
-    def factory(precond):
+    def factory(precond, *, transposed=False):
+        monitor = observer if transposed != adjoint else None
+
         def solve(operator, value):
+            attempts = None
             if config.method == "direct":
                 result = direct_solve(operator, value, max_dense=config.max_dense)
             else:
                 result = gmres_solve(operator, value, rtol=config.rtol, atol=config.atol,
                                      maxiter=config.maxiter, restart=config.restart,
-                                     preconditioner=precond)
+                                     preconditioner=precond, record_attempts=monitor is not None)
+                if monitor is not None:
+                    result, attempts = result
             norm, valid = linear_residual(operator, result, value, rtol=config.rtol,
                                            atol=config.atol, converged=converged)
+            if monitor is not None:
+                monitor.record(config, config.method, value, norm, valid, attempts)
             return jnp.where(valid, result, jnp.full_like(result, jnp.nan)), (norm, valid)
         return solve
 
@@ -111,10 +135,10 @@ def checked_linear_solve(matvec, rhs, *, config, converged=True,
         # solves outside it breaks linear_transpose of the block action.
         transpose = jax.linear_transpose(matvec, jnp.zeros(rhs.shape[0], rhs.dtype))
 
-        def block_factory(vector_operator, precond):
+        def block_factory(vector_operator, precond, *, transposed=False):
             def solve(operator, value):
                 solution, (norms, valid) = jax.lax.map(
-                    lambda column: factory(precond)(vector_operator, column), value.T
+                    lambda column: factory(precond, transposed=transposed)(vector_operator, column), value.T
                 )
                 return solution.T, (jnp.linalg.norm(norms), jnp.all(valid))
             return solve
@@ -122,12 +146,13 @@ def checked_linear_solve(matvec, rhs, *, config, converged=True,
         return jax.lax.custom_linear_solve(
             lambda x: jax.vmap(matvec, in_axes=1, out_axes=1)(x), rhs,
             solve=block_factory(matvec, preconditioner),
-            transpose_solve=block_factory(lambda x: transpose(x)[0], transpose_preconditioner),
+            transpose_solve=block_factory(lambda x: transpose(x)[0], transpose_preconditioner,
+                                          transposed=True),
             has_aux=True,
         )
 
     return jax.lax.custom_linear_solve(matvec, rhs, solve=factory(preconditioner),
-        transpose_solve=factory(transpose_preconditioner), has_aux=True)
+        transpose_solve=factory(transpose_preconditioner, transposed=True), has_aux=True)
 
 
 def solve_linear(matrix_or_operator, rhs, *, config=None, preconditioner=None,
@@ -164,11 +189,11 @@ def solve_linear(matrix_or_operator, rhs, *, config=None, preconditioner=None,
     return LinearResult(solution, norm, valid, jnp.where(valid, 0, 1))
 
 
-def solve_implicit_linear_system(matvec, b_flat, *, tol, max_iter, restart=None, converged=True,
+def solve_implicit_linear_system(matvec, b_flat, *, tol, max_iter, restart=None, converged=True, adjoint=False,
                                  max_memory=None, reserved_bytes=0, operator_min_bytes=0):
     """Compatibility contract used by implicit SCF and scGW responses."""
     config = LinearSolverConfig(rtol=float(tol), maxiter=max(1, int(max_iter)),
                                  restart=20 if restart is None else max(1, int(restart)))
     return checked_linear_solve(matvec, b_flat, config=config, converged=converged,
         max_memory=max_memory, reserved_bytes=reserved_bytes,
-        operator_min_bytes=operator_min_bytes)[0]
+        operator_min_bytes=operator_min_bytes, adjoint=adjoint)[0]

@@ -1,4 +1,5 @@
 """Small eager facades; differentiable callers use run_ofdft with explicit inputs."""
+from ..io._hooks import recorded
 from .types import OFDFTConfig, OFDFTInputs
 from .problem import run_ofdft
 from .representations import gaussian_inputs, inputs_from_cell
@@ -28,6 +29,7 @@ class OFDFT:
         """Read-only provenance of molecular Gaussian integrals."""
         return 'libcint'
 
+    @recorded("ofdft")
     def kernel(self, initial=None):
         if isinstance(self.system,OFDFTInputs):
             self.inputs = self.system

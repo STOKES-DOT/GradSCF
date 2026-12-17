@@ -3,6 +3,8 @@
 from dataclasses import fields
 import jax
 import numpy as np
+from gradscf.io._hooks import recorded
+from gradscf.io.properties import recorded_property
 from .._cache import static_controls
 from .types import BSEConfig
 from .space import make_bse_space, SpinBSESpace
@@ -61,6 +63,7 @@ class BSE:
             self.screening_virtual,
         )
 
+    @recorded("bse")
     def kernel(self):
         self._state_key = None
         self.converged = None
@@ -131,10 +134,12 @@ class BSE:
         if self.reference.dipole_mo is None:
             raise ValueError("BSE optical properties require dipole_mo inputs")
 
+    @recorded_property("e a0")
     def transition_dipole(self):
         self._ready()
         return transition_dipoles(self.result, self.reference.dipole_mo, self.space)
 
+    @recorded_property("dimensionless")
     def oscillator_strength(self):
         self._ready()
         return oscillator_strengths(self.result, self.reference.dipole_mo, self.space)

@@ -49,7 +49,7 @@ class _DavidsonWorkload:
                  residual_norms, action_norm, tolerance, *, event, purpose, columns):
         now = perf_counter()
         iteration = None if iteration is None else int(iteration)
-        if event == "apply_start" and purpose == "initial":
+        if (event == "apply_start" and purpose == "initial") or event == "resume":
             # A compiled diagnostic solve can be invoked more than once.
             self._started = now
             self._action_starts.clear()

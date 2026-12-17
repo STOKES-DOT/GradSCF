@@ -15,7 +15,7 @@ print(mygw.result.qp_weight)      # local frequency derivative, dimensionless
 response = bse.BSE(mygw, nroots=1, tda=False).run()
 ```
 
-The restricted facade supports `g0w0`, `evgw` and `evgw0`. The latter two
+The restricted facade supports `qsgw`, `scgw`, `g0w0`, `evgw` and `evgw0`. The latter two
 reuse the existing eigenvalue fixed-point loop. `evgw0` fixes the original
 mean-field spectrum in W while updating G; `evgw` updates both. Orbitals and
 mean-field exchange subtraction stay fixed. W0 is built once per evGW0 call
@@ -25,11 +25,58 @@ molecular drivers accept `differentiation=SCFDifferentiationConfig()` for
 [outer implicit JVP/VJP](OUTER_RESPONSE.md). The inner QP and outer
 fixed-point derivatives have different residuals.
 
-`UGW` accepts the same three methods on a real collinear reference.
+`UGW` accepts `g0w0`, `evgw` and `evgw0` on a real collinear reference.
 It prepares the two orbital frames once per solve. Both spins contribute
 to each dielectric matrix. In evGW0 the static and imaginary-axis
 screening projections are shared across outer steps. Real-axis residue
 frequencies still move with G.
+
+### Outer iteration records
+
+Inside `with io.record(...)`, the molecular `GW` and `UGW` facades keep one
+scalar per metric per outer cycle in `iteration_history`. The archive exposes
+the same columns through `io.load(path).history`.
+
+| Method | `residual_norm` (Ha) | Other columns |
+| --- | --- | --- |
+| evGW and evGW0 | Maximum absolute Dyson residual across requested orbitals and spins, using the full result when checked | None |
+| qsGW | Maximum absolute entry of the effective MO Fock matrix minus the diagonal spectrum | `energy_change` (largest undamped orbital energy change in Ha) and `density_change` (largest absolute AO density matrix change) |
+| scGW | Maximum unmixed Fock, self-energy and frequency-scaled moment residual | `chemical_potential` (Ha) and signed `particle_number_error` (electrons) |
+
+G0W0 has no outer history. A run without recording or continuation clears
+prior values. The eager
+records reuse convergence checks without saving intermediate matrices or
+introducing callbacks into compiled response calculations.
+
+### Continue an interrupted outer iteration
+
+```python
+from gradscf import gw
+
+def calculation():
+    return gw.GW(mf, method="evgw0", nw=40, max_cycle=80, conv_tol=1e-9)
+
+calculation().run(progress_file="evgw0.h5", checkpoint_interval=2)
+# In a later process with the same prepared mean-field reference
+continued = calculation().run(resume="evgw0.h5")
+```
+
+The eager `run` and `kernel` interfaces accept `progress_file` for evGW and
+evGW0 on GW/UGW and for restricted qsGW and scGW. Each progress file stores
+the next outer iterate and cumulative scalar history. Writes occur every
+five nonconverged steps by default and at an exhausted cycle budget.
+A converged calculation leaves the last progress file in place. Use a
+separate path for its final result. To continue writing, pass
+`progress_file` together with `resume`. Reading alone leaves the file unchanged.
+
+`max_cycle` counts from the original start and must exceed the saved step.
+The molecular frame, orbital arrays, integral source, orbital windows and
+numerical controls must match. Fixed input preparation, including W0, is
+rebuilt. Previously completed outer self-energy cycles are skipped. evGW
+stores the spectrum and qsGW also stores the MO coefficients. scGW stores
+the mixed Fock, frequency-dependent self-energy, moment and chemical
+potential. Its progress file and restoration require host storage of order
+`nw * nmo**2`. File access is unavailable inside JAX transformations.
 
 For a complete, ordered G0W0 target space on CPU, the UGW facade can
 factor one retarded RPA matrix in the combined spin transition space.

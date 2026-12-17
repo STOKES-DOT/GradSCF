@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Callable, Sequence
 from collections.abc import Mapping
 from math import isfinite
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -225,6 +226,9 @@ _LOSS_FIELDS = {
 }
 
 
+_UPDATE_FIELDS = ('grad_norm', 'nonfinite_grad_fraction', 'param_update_norm', 'param_norm')
+
+
 class Trainer:
     """Object-style training through the shared loss, SCF and optimizer step.
 
@@ -233,9 +237,16 @@ class Trainer:
     Repeated run calls continue optimizer state and history. Replacing params
     or changing learning_rate restarts the optimizer/history explicitly.
     """
-    def __init__(self, functional, *, params=None):
+    def __init__(self, functional, *, params=None, verbose=None, output=None,
+                 callback=None, log_interval=1, checkpoint_dir=None, checkpoint_interval=None):
         self.functional = functional
         self.params = params
+        self.verbose = verbose
+        self.output = output
+        self.callback = callback
+        self.log_interval = log_interval
+        self.checkpoint_dir = checkpoint_dir
+        self.checkpoint_interval = checkpoint_interval
         self.mode = 'fixed_density'
         self.loss = {'energy': {'mse': 1.}}
         self.learning_rate = 1e-4
@@ -248,7 +259,7 @@ class Trainer:
         self._state = None
         self._state_lr = None
         self._compiled = {}
-        self._last_accepted = None
+        self._last_update = {}
 
     def _configuration(self, mode=None):
         mode = self.mode if mode is None else mode
@@ -308,7 +319,7 @@ class Trainer:
         self.params = self._state.params
         self._state_lr = self.learning_rate
         self.history, self.metrics = {}, {}
-        self.steps, self._last_accepted = 0, None
+        self.steps, self._last_update = 0, {}
 
     def _functions(self, config, data):
         from gradscf.scf.autodiff import _is_traceable_pytree
@@ -365,11 +376,25 @@ class Trainer:
         predictor = make_ground_state_predictor(self.functional, training_config=self._configuration(mode))
         return predictor(params, molecule)
 
+    def save_checkpoint(self, path):
+        """Atomically save the current parameters, Adam state, settings and history."""
+        from .checkpoints import save_trainer_checkpoint
+        return save_trainer_checkpoint(path, self)
+
+    def load_checkpoint(self, path):
+        """Continue from a checkpoint using this trainer's functional and output settings."""
+        from .checkpoints import restore_trainer_checkpoint
+        restore_trainer_checkpoint(path, self)
+        return self
+
     def _record(self, metrics):
-        record = dict(step=self.steps, optimizer_step=int(self._state.step),
-                      update_accepted=self._last_accepted)
-        record.update({k: None if v is None else v.tolist()
-                       for k, v in jax.device_get(metrics).items()})
+        # Row k describes the current state, reached via the update evaluated at k-1.
+        current, previous, optimizer_step = jax.device_get((metrics, self._last_update, self._state.step))
+        record = dict(step=self.steps, optimizer_step=int(optimizer_step),
+                      gradient_step=self.steps - 1 if self.steps else None)
+        record.update({k: None if v is None else v.tolist() for k, v in current.items()})
+        for name in (*_UPDATE_FIELDS, 'gradient_loss', 'update_accepted'):
+            record[name] = previous[name].item() if previous else None
         replace_last = bool(self.history) and self.history['step'][-1] == self.steps
         for key, value in record.items():
             column = self.history.setdefault(key, [])
@@ -378,18 +403,44 @@ class Trainer:
             else:
                 column.append(value)
         self.metrics = metrics
+        if replace_last:
+            return
+        final = self.steps == self._end_step
+        if self.checkpoint_dir is not None and (final or
+                (self.steps and self.checkpoint_interval and self.steps % self.checkpoint_interval == 0)):
+            self.save_checkpoint(Path(self.checkpoint_dir) / 'last.msgpack')
+        if final or self.steps % self.log_interval == 0 or record['update_accepted'] is False:
+            from gradscf.io._hooks import training_event
+            energies = record.pop('energy')
+            record['energy'] = energies[0] if len(energies) == 1 else None
+            record['mode'] = self.mode
+            training_event(self, record)
+            if self.callback is not None:
+                self.callback(record)
 
     def run(self, data, *, steps):
+        from gradscf.io._hooks import training_step
+
         if not isinstance(steps, int) or isinstance(steps, bool) or steps < 0:
             raise ValueError('steps must be a nonnegative integer.')
+        for name in ('log_interval', 'checkpoint_interval'):
+            interval = getattr(self, name)
+            if interval is None and name == 'checkpoint_interval':
+                continue
+            if not isinstance(interval, int) or isinstance(interval, bool) or interval < 1:
+                raise ValueError(f'{name} must be a positive integer.')
+        if self.callback is not None and not callable(self.callback):
+            raise TypeError('callback must be callable.')
         config, data = self._configuration(), self._samples(data)
         self._initialize(data)
+        self._end_step = self.steps + steps
         train_step, evaluate = self._functions(config, data)
         for _ in range(steps):
-            state, raw = train_step(self._state, data)
+            state, raw = training_step(train_step, self._state, data, self.steps)
             self._record(self._metrics(raw, data))
             self._state, self.params = state, state.params
-            self._last_accepted = bool(raw['update_accepted'])
+            self._last_update = {key: raw[key] for key in (*_UPDATE_FIELDS, 'update_accepted')}
+            self._last_update['gradient_loss'] = raw['total_loss']
             self.steps += 1
         _, raw = evaluate(self.params, data)
         self._record(self._metrics(raw, data))

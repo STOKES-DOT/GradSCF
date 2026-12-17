@@ -139,7 +139,8 @@ def _scgw_step(green, fock, mu, b, hcore, density, grid, moment, phonons=None):
     return step
 
 
-def _solve_chemical_potential(fock, sigma, guess, grid, target, particle_tol, reference=None):
+def _solve_chemical_potential(fock, sigma, guess, grid, target, particle_tol, reference=None,
+                              *, return_count=False):
     """Bracketed number solve with density from the interacting Dyson G."""
     def evaluate(mu):
         green, density = _scgw_dyson(fock, sigma, mu, grid, reference)
@@ -148,20 +149,19 @@ def _solve_chemical_potential(fock, sigma, guess, grid, target, particle_tol, re
             raise ArithmeticError("Nonfinite scGW density during the chemical-potential solve.")
         return count, green, density
 
-    count, green, density = evaluate(guess)
-    if abs(count-target) < particle_tol:
-        return guess, green, density
-    # Share the already established canonical bracket/bisection algorithm.
-    # One compiled search avoids per-probe Python dispatch/device round trips;
-    # the common initial-hit case keeps its single original Dyson evaluation.
-    from .scgw_response import _chemical_potential
-    mu, valid = _chemical_potential(fock, sigma, jnp.asarray(guess), grid, target,
-                                     particle_tol, reference)
-    if not bool(valid):
-        refine = "refine the IR cutoff and bandwidth" if reference is not None else "increase nw"
-        raise ArithmeticError(f"scGW chemical potential failed the bracket/particle-number check; {refine}.")
-    _, green, density = evaluate(mu)
-    return float(mu), green, density
+    mu = guess
+    count, green, density = evaluate(mu)
+    if abs(count-target) >= particle_tol:
+        # Keep the single original Dyson evaluation when the initial guess succeeds.
+        from .scgw_response import _chemical_potential
+        mu, valid = _chemical_potential(fock, sigma, jnp.asarray(guess), grid, target,
+                                       particle_tol, reference)
+        if not bool(valid):
+            refine = "refine the IR cutoff and bandwidth" if reference is not None else "increase nw"
+            raise ArithmeticError(f"scGW chemical potential failed the bracket/particle-number check; {refine}.")
+        count, green, density = evaluate(mu)
+        mu = float(mu)
+    return (mu, green, density, count) if return_count else (mu, green, density)
 
 
 def _assemble_scgw_result(*, coeff, hcore, b, nuclear_repulsion, fock, sigma, moment,
@@ -217,6 +217,8 @@ def scgw_matsubara_restricted(
     differentiation: SCFDifferentiationConfig | None = None,
     charge_response_tol: float = 1e-10,
     phonons=None,
+    _on_iteration=None,
+    _progress=None,
 ) -> SCGWResult:
     """Solve the restricted matrix scGW equations at finite inverse temperature.
 
@@ -322,14 +324,23 @@ def scgw_matsubara_restricted(
             config=differentiation, charge_response_tol=charge_response_tol,
             phonons=phonons, initial_fock=fock, reference=reference,
         )
-    sigma = jnp.zeros((2 * grid.nw, energy.size, energy.size), dtype=jnp.complex128)
-    moment = jnp.zeros_like(fock)
-    mu = float(0.5 * (energy[nocc - 1] + energy[nocc]))
+    start = _progress.step if _progress is not None else 0
+    sigma_shape = (2 * grid.nw, energy.size, energy.size)
+    if start:
+        # Keep the initial-frame IR reference above. Restore only the mixed Dyson state.
+        fock = _progress.take("fock", fock.shape, fock.dtype)
+        sigma = _progress.take("self_energy", sigma_shape, jnp.complex128)
+        moment = _progress.take("moment", fock.shape, fock.dtype)
+        mu = float(_progress.take("mu", (), jnp.float64))
+    else:
+        sigma = jnp.zeros(sigma_shape, dtype=jnp.complex128)
+        moment = jnp.zeros_like(fock)
+        mu = float(0.5 * (energy[nocc - 1] + energy[nocc]))
     last_residual = np.inf
 
-    for iteration in range(1, int(max_iter) + 1):
-        mu, green, per_spin_density = _solve_chemical_potential(
-            fock, sigma, mu, grid, 2 * nocc, particle_tol, reference
+    for iteration in range(start + 1, int(max_iter) + 1):
+        mu, green, per_spin_density, count = _solve_chemical_potential(
+            fock, sigma, mu, grid, 2 * nocc, particle_tol, reference, return_count=True
         )
         density = 2 * per_spin_density
         step = _scgw_step(green, fock, mu, b, hcore, density, grid, moment, phonons)
@@ -341,6 +352,9 @@ def scgw_matsubara_restricted(
         # at the lowest Matsubara frequency so the residual is in Ha.
         residual = jnp.maximum(residual, jnp.max(jnp.abs(new_moment - moment)) / (jnp.pi / grid.beta))
         last_residual = float(residual)
+        if _on_iteration is not None:
+            _on_iteration(residual_norm=last_residual, chemical_potential=mu,
+                          particle_number_error=count - 2 * nocc)
         if not np.isfinite(last_residual):
             raise ArithmeticError("Nonfinite scGW update; check dielectric stability and grid resolution.")
         if last_residual < tol:
@@ -353,6 +367,8 @@ def scgw_matsubara_restricted(
         fock = (1 - mixing) * fock + mixing * new_fock
         sigma = (1 - mixing) * sigma + mixing * new_sigma
         moment = (1 - mixing) * moment + mixing * new_moment
+        if _progress is not None:
+            _progress.save(fock=fock, self_energy=sigma, moment=moment, mu=mu)
     raise ArithmeticError(
         f"scGW did not converge in {max_iter} iterations "
         f"(unmixed matrix/tail residual {last_residual:.3e} Ha > {tol}). "

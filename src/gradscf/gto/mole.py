@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..data.molecule import MoleculeSpec, parse_molecule_spec
@@ -17,6 +17,7 @@ class Mole:
     spin: int = 0
     cart: bool = False
     verbose: int = 0
+    output: Any = field(default=None, repr=False, compare=False, kw_only=True)
 
     def to_spec(self) -> MoleculeSpec:
         return parse_molecule_spec(

@@ -22,6 +22,7 @@ _NAMESPACE_EXPORTS = {
     "fci",
     "mc",
     "integrals",
+    "io",
     "gto",
     "scf",
     "dft",

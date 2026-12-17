@@ -43,7 +43,7 @@ from ._pytree import pytree_dataclass
 from .rsh import _combine_df_jk, local_xc_spec, validate_rsh_inputs
 from .execution import ExecutionPlan
 from .energy import XCContribution, restricted_energy, restricted_fock
-from .iteration import run_restricted_scf
+from .iteration import _HistoryFields, run_restricted_scf
 from ..solvers.scf import orbital_gradient_norm, orbital_orthogonalizer
 
 JKBuilder = Callable[
@@ -78,6 +78,8 @@ class RKSConfig:
     grid_screen_tol: float = 0.
     max_memory: float = field(default=DEFAULT_MAX_MEMORY_MB, kw_only=True)
     execution_plan: ExecutionPlan | None = field(default=None, kw_only=True)
+    record_history: bool = field(default=False, kw_only=True)
+    cycle_observer: Callable | None = field(default=None, kw_only=True, repr=False)
     convergence_metric: Literal["energy_and_residual", "energy"] = "energy_and_residual"
 
     def __post_init__(self):
@@ -116,6 +118,12 @@ class RKSResult:
 
 # Preserve the historical import/constructor while sharing the result contract.
 TraceableRKSResult = RKSResult
+
+
+@pytree_dataclass
+@dataclass(frozen=True)
+class _RecordedRKSResult(RKSResult, _HistoryFields):
+    """RKS result with per-cycle scalar diagnostics."""
 
 
 def _closed_shell_mo_occ(nao: int, nocc: int, dtype: Array) -> Array:
@@ -675,7 +683,7 @@ def _run_rks_iterations(
     j_mat, k_mat = jk_builder(density, mo_coeff, mo_occ, None, None, None)
     raw_fock = restricted_fock(h, j_mat, k_mat, prepare_xc(density, mo_coeff, mo_energy))
 
-    return run_restricted_scf(
+    values = run_restricted_scf(
         h=h, s=s, x=x, energy_and_fock_builder=energy_and_fock_builder,
         cfg=cfg, mo_occ_fixed=mo_occ, diis_basis=mo_coeff,
         skip_first_fock_damping=skip_first_fock_damping,
@@ -683,8 +691,9 @@ def _run_rks_iterations(
         mo_energy=mo_energy, raw_fock=raw_fock, j_mat=j_mat, k_mat=k_mat,
         refresh_on_convergence=(direct_basis is not None and eri is None
                                 and eri_pair_matrix is None),
-        store_iterates=False, prepare=prepare_xc,
+        store_iterates=False, prepare=prepare_xc, record_history=cfg.record_history,
     )
+    return (*values[:8], values[-1] if cfg.record_history else {})
 
 
 def _run_rks_from_integrals_shared(
@@ -804,7 +813,7 @@ def _run_rks_from_integrals_shared(
         energy,
         xc_energy,
         fock,
-        *_,
+        diagnostics,
     ) = _run_rks_iterations(
         h=h, s=s, x=x, eri=eri_arr, eri_pair_matrix=eri_pair_arr,
         df_factors=df_factors, df_factors_lr=df_factors_lr,
@@ -823,7 +832,14 @@ def _run_rks_from_integrals_shared(
     if cfg.level_shift != 0.0:
         mo_energy = jnp.real(jnp.diag(mo_coeff.conj().T @ fock @ mo_coeff))
     total_energy = energy if dispersion_energy is None else energy + dispersion_energy
-    return RKSResult(
+    if cfg.record_history and dispersion_energy is not None:
+        history = diagnostics["history"]
+        energies = history.energy + dispersion_energy
+        diagnostics["history"] = history._replace(
+            energy=energies, converged=history.converged & jnp.isfinite(energies))
+    result_type = _RecordedRKSResult if cfg.record_history else RKSResult
+    return result_type(
+        **diagnostics,
         converged=jnp.asarray(converged) & jnp.isfinite(total_energy),
         total_energy=total_energy,
         electronic_energy=energy - enuc,

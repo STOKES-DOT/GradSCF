@@ -398,7 +398,8 @@ def solve_casscf(overlap, hcore, mo_coeff, enuc, operators, *, core, active,
                  eri=None, eri_pair_matrix=None, df_factors=None, direct_basis=None,
                  max_memory=DEFAULT_MAX_MEMORY_MB, config=None, response=None,
                  ci0=None, max_cycle=100, conv_tol=1e-10, conv_tol_grad=1e-7,
-                 with_response=True, workload_callback=None, _recycle_ci=True):
+                 with_response=True, workload_callback=None, _recycle_ci=True, _record_history=False,
+                 _carry=None, _stop=None):
     """Optimize an isolated real-space CASSCF ground state in a spin sector.
 
     Forward orbital steps solve the projected Super-CI eigenproblem. The
@@ -448,11 +449,14 @@ def solve_casscf(overlap, hcore, mo_coeff, enuc, operators, *, core, active,
         )
         return ci, guard, ci.total_energy - previous
 
-    seed = _reorthogonalize(mo_coeff, overlap)
-    ci, seed_guard, _ = evaluate(seed, jnp.asarray(0., dtype=seed.dtype), ci0)
-    seed_density, seed_gradient = density_and_gradient(seed, ci.ci_coeff)
-    initial = _MacroState(seed, ci, seed_guard, seed_density, seed_gradient,
-                          jnp.zeros((), dtype=seed.dtype), jnp.asarray(0), jnp.asarray(True))
+    if _carry is None:
+        seed = _reorthogonalize(mo_coeff, overlap)
+        ci, seed_guard, _ = evaluate(seed, jnp.asarray(0., dtype=seed.dtype), ci0)
+        seed_density, seed_gradient = density_and_gradient(seed, ci.ci_coeff)
+        initial = _MacroState(seed, ci, seed_guard, seed_density, seed_gradient,
+                              jnp.zeros((), dtype=seed.dtype), jnp.asarray(0), jnp.asarray(True))
+    else:
+        initial, history = _carry
 
     def stationary(state):
         return (state.ci.converged
@@ -460,7 +464,8 @@ def solve_casscf(overlap, hcore, mo_coeff, enuc, operators, *, core, active,
                 & (jnp.abs(state.energy_change) <= conv_tol))
 
     def macro_condition(state):
-        return (state.cycles < max_cycle) & state.accepted & state.ci.converged & ~stationary(state)
+        limit = max_cycle if _stop is None else _stop
+        return (state.cycles < limit) & state.accepted & state.ci.converged & ~stationary(state)
 
     def macro_iteration(state):
         density1, density2 = state.density
@@ -499,11 +504,35 @@ def solve_casscf(overlap, hcore, mo_coeff, enuc, operators, *, core, active,
 
     # Forward iterations choose a root only. The coupled equations below
     # provide every derivative of the returned physical state.
-    if pairs:
+    if _record_history:
+        def row(state):
+            return dict(energy=state.ci.total_energy,
+                        energy_change=jnp.where(state.accepted, state.energy_change, 0.),
+                        gradient=jnp.max(jnp.abs(state.gradient), initial=0.),
+                        ci_residual=state.ci.ci_residual, accepted=state.accepted)
+
+        def recorded_step(carry):
+            old, history = carry
+            current = macro_iteration(old)
+            return current, jax.tree.map(lambda a, v: a.at[old.cycles].set(v), history, row(current))
+
+        primal = initial
+        if _carry is None:
+            history = {key: jnp.zeros(max_cycle if pairs else 0, value.dtype)
+                       for key, value in row(initial).items()}
+        # A carry without a stop is finalization only. Do not trace a redundant
+        # orbital step or repeat the CI solve at a completed chunk boundary.
+        if pairs and (_carry is None or _stop is not None):
+            primal, history = jax.lax.while_loop(
+                lambda carry: macro_condition(carry[0]), recorded_step, (initial, history))
+        history = jax.tree.map(jax.lax.stop_gradient, history)
+    elif pairs:
         primal = jax.lax.while_loop(macro_condition, macro_iteration, initial)
     else:
         primal = initial
     primal = jax.tree.map(jax.lax.stop_gradient, primal)
+    if _stop is not None:
+        return (primal, history), stationary(primal)
     valid = stationary(primal) & primal.ci.response_valid
     coeff, ci_coeff, active_energy = (primal.coefficients, primal.ci.ci_coeff, primal.ci.active_energy)
     total_energy = primal.ci.total_energy
@@ -544,6 +573,7 @@ def solve_casscf(overlap, hcore, mo_coeff, enuc, operators, *, core, active,
             (active_energy, total_energy, ci_coeff, coeff),
         )
 
-    return CASSCFState(active_energy, total_energy, ci_coeff, primal.ci.ci_residual,
-                       stationary(primal), primal.ci.gap, primal.cycles, valid,
-                       coeff, primal.gradient, primal.energy_change)
+    result = CASSCFState(active_energy, total_energy, ci_coeff, primal.ci.ci_residual,
+                         stationary(primal), primal.ci.gap, primal.cycles, valid,
+                         coeff, primal.gradient, primal.energy_change)
+    return (result, history) if _record_history else result

@@ -4,6 +4,7 @@ from functools import partial
 import numpy as np
 import jax
 import jax.numpy as jnp
+from gradscf.io._hooks import recorded
 from gradscf._cache import static_controls
 from gradscf._memory import (DEFAULT_MAX_MEMORY_MB, array_device, compiled_memory_mb, resolve_memory_mb,
                              tree_storage_bytes, validate_reserved_bytes)
@@ -69,6 +70,7 @@ class FCISolver:
                 self.max_determinants,self.max_link_elements,self.max_workspace_elements,self.max_memory,
                 *(_array_signature(a) for a in (h,g,ecore)))
 
+    @recorded("fci")
     def kernel(self,h1,eri,norb,nelec,ci0=None,ecore=0.,*,reserved_bytes=0):
         self._reset()
         return self._solve(h1, eri, self._space(norb, nelec), ci0, ecore, reserved_bytes)
@@ -196,6 +198,7 @@ class _MolecularFCI(FCISolver):
         return (super()._key(),orbital_selection(norb,self.core,self.active),
                 source_signature(self.source))
 
+    @recorded("fci")
     def kernel(self,ci0=None):
         self._reset()
         norb,nelec = source_dimensions(self.source,self.spin)

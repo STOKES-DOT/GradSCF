@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from gradscf.io._hooks import recorded
 from .._memory import resolve_memory_mb, tree_storage_bytes
 from ..ao2mo.scf import prepare_scf_source
 from ..ao2mo import frozen_indices, unrestricted_frozen_indices
@@ -46,6 +47,7 @@ class MP:
         self.converged = False
         self.corrections = self.wavefunction_coefficients = self.space = None
 
+    @recorded("mp")
     def kernel(self):
         table = _host_table(self.mf)
         if table is not None:
