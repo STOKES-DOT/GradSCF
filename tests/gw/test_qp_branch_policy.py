@@ -127,3 +127,30 @@ def test_scan_only_root_has_the_physical_derivative(monkeypatch, mode):
 def test_scan_validation(kwargs):
     with pytest.raises(ValueError):
         qp.QPScan(**kwargs)
+
+
+def test_on_shell_pole_does_not_disqualify_a_weight_ranked_root(monkeypatch):
+    # F(reference) diverges, but both true roots have regular local slopes.
+    ref = jnp.array([.20])
+    nearest = qp.solve_quasiparticle_roots(dyson, ref, config=CFG)
+    assert not nearest.converged[0]
+    weighted = jax.jit(lambda r: qp.solve_quasiparticle_roots(
+        dyson, r, config=CFG, policy="largest_weight"))(ref)
+    assert not jnp.isfinite(weighted.on_shell[0])
+    assert weighted.candidate_count[0] == 2
+    assert weighted.converged[0] and weighted.branch_valid[0]
+    np.testing.assert_allclose(weighted.roots, 0., atol=1e-10)
+    np.testing.assert_allclose(weighted.weight, .8, atol=1e-10)
+
+    monkeypatch.setattr(qp, "sigma_cd", lambda w, ctx: .01/(w-.20))
+    def solve(reference, mode):
+        return qp.solve_qp_batch(
+            reference, jnp.array([-.15]), {}, {}, occupied=jnp.array([False]),
+            tol=1e-10, policy="largest_weight", diff_mode=mode)
+
+    assert not solve(ref, "explicit")[1][0]
+    energy = lambda p: solve(p, "implicit")[0][0]
+    direction = jnp.ones_like(ref)
+    tangent = jax.jvp(energy, (ref,), (direction,))[1]
+    gradient = jax.jit(jax.grad(energy))(ref)
+    np.testing.assert_allclose([tangent, gradient[0]], .8, atol=1e-9, rtol=0.)

@@ -191,6 +191,12 @@ differentiating a finite iteration trajectory.
    `1e-6 * max(1, abs(Z_best))` invalidate selection. Exceeding the
    bracket budget also invalidates weight-based selection.
 
+If the reference energy coincides with a self-energy pole, the on-shell
+estimate can be nonfinite. Nearest-on-shell selection and explicit
+trajectory AD reject this case. With implicit differentiation, weight
+ranking can still use regular roots from the other seeds. An optional
+scan then centers on the reference unless a continuation target is given.
+
 `qp_candidates` records stopped diagnostics in original orbital order, with
 a leading spin axis for unrestricted calculations. The last axis of
 `energies`, `residuals` (both in Ha), `weights` and `valid` runs over the six

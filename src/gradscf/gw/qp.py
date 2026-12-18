@@ -311,7 +311,10 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
     unique = _distinct(roots, valid & ~duplicate, tolerance).at[best, columns].set(found)
     count = jnp.sum(unique, axis=0, dtype=jnp.int32)
     branch = found & ~tied & jnp.isfinite(preference)
-    if target is None:
+    # A pole at the reference makes on-shell ranking undefined. Implicit
+    # weight/continuation selection depends only on the regular final root.
+    # Explicit AD also needs a differentiable seed trajectory.
+    if scan or (target is None and not by_weight):
         branch &= jnp.isfinite(on_shell)
     if by_weight:
         branch &= ~truncated
