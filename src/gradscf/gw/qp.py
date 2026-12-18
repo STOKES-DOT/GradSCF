@@ -244,7 +244,10 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
                        reference-cfg.step_cap, reference+cfg.step_cap))
     tolerance = max(cfg.ftol, cfg.xtol)
 
-    def refine(seed, second=None, enabled=None):
+    # The second seed must agree in the candidate search and its AD replay.
+    seconds = seeds + 1e-4
+
+    def refine(seed, second, enabled=None, *, replay=False):
         equation, masked = function, masked_function
         if enabled is not None:
             def equation(w):
@@ -252,7 +255,7 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
                 return jnp.where(enabled, r, 0.)
             if masked_function is not None:
                 masked = lambda w, active: masked_function(w, active & enabled)
-        solved = solve_scalar_roots(equation, seed, x1=second, config=cfg, scan=scan,
+        solved = solve_scalar_roots(equation, seed, x1=second, config=cfg, scan=replay,
                                     masked_function=masked)
         residual, slope = jax.jvp(equation, (solved.roots,), (jnp.ones_like(seed),))
         valid = (solved.converged & jnp.isfinite(solved.roots) & jnp.isfinite(residual)
@@ -263,7 +266,7 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
                       & (solved.roots <= second+tolerance))
         return solved.roots, residual, slope, valid
 
-    trials = jax.lax.map(refine, seeds)
+    trials = jax.lax.map(lambda pair: refine(*pair), (seeds, seconds))
     scanned = truncated = jnp.zeros_like(reference, dtype=bool)
     if root_scan is not None:
         roots, _, slopes, valid = trials
@@ -287,6 +290,10 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
         extra = (*[jnp.where(brackets[2], x, jnp.nan) for x in extra[:3]], extra[3])
         trials = jax.tree.map(lambda a, b: jnp.concatenate((a, b)), trials, extra)
 
+    if scan:
+        # Selection is discrete. Backpropagating even a zero cotangent
+        # through a discarded pole can otherwise produce NaN (0 * inf).
+        trials = jax.tree.map(jax.lax.stop_gradient, trials)
     roots, residuals, slopes, valid = trials
     found = jnp.any(valid, axis=0)
     finite = jnp.isfinite(slopes) & (jnp.abs(slopes) >= cfg.slope_floor)
@@ -318,10 +325,40 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
         branch &= jnp.isfinite(on_shell)
     if by_weight:
         branch &= ~truncated
+    selected_residual = residuals[best, columns]
+    selected_weight = weights[best, columns]
+    if scan:
+        # Replay only the winning finite trajectory for explicit JVPs/VJPs.
+        # The scalar equations are independent, so each lane can choose
+        # its own seed or pair of grid endpoints.
+        first = seeds if root_scan is None else jnp.concatenate((seeds, brackets[0]))
+        second = seconds if root_scan is None else jnp.concatenate((seconds, brackets[1]))
+        start, end = first[best, columns], second[best, columns]
+        replayed, selected_residual, slope, ok = refine(start, end, replay=True)
+        branch &= ok & (jnp.abs(replayed - selected) <= tolerance)
+        selected = replayed
+        if root_scan is not None:
+            # A grid point can hit a root exactly. Secant can then stop
+            # before the tangent has converged. Polish the accepted grid
+            # root by one differentiable Newton step, keeping both guards.
+            step = selected_residual / jnp.where(ok, slope, 1.)
+            polish = branch & (best >= len(seeds)) & (jnp.abs(step) < cfg.xtol)
+            candidate = replayed - step
+            polish &= (candidate >= start-tolerance) & (candidate <= end+tolerance)
+            selected = jnp.where(polish, candidate, replayed)
+            selected_residual, slope = jax.jvp(function, (selected,), (jnp.ones_like(selected),))
+            ok &= ((jnp.abs(selected_residual) < cfg.ftol) & jnp.isfinite(slope)
+                   & (slope >= cfg.slope_floor))
+            branch &= ok
+        selected_weight = jnp.where(ok, 1/jnp.where(ok, slope, 1.), jnp.nan)
+        roots = roots.at[best, columns].set(selected)
+        residuals = residuals.at[best, columns].set(selected_residual)
+        weights = weights.at[best, columns].set(selected_weight)
+
     candidates = QPCandidates(roots.T, residuals.T, weights.T, unique.T,
                               jnp.where(branch, best, -1), tied, scanned, truncated)
-    return QPRootResult(selected, residuals[best, columns], branch,
-                        weights[best, columns], on_shell, linearized, count, branch,
+    return QPRootResult(selected, selected_residual, branch,
+                        selected_weight, on_shell, linearized, count, branch,
                         jax.tree.map(jax.lax.stop_gradient, candidates))
 
 

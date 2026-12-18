@@ -154,3 +154,28 @@ def test_on_shell_pole_does_not_disqualify_a_weight_ranked_root(monkeypatch):
     tangent = jax.jvp(energy, (ref,), (direction,))[1]
     gradient = jax.jit(jax.grad(energy))(ref)
     np.testing.assert_allclose([tangent, gradient[0]], .8, atol=1e-9, rtol=0.)
+
+
+def test_explicit_vjp_ignores_a_discarded_seed_on_a_pole(monkeypatch):
+    # At reference .25 the displaced seed ref - .05 is exactly singular.
+    # A grid interval supplies the accepted root. The other lane selects
+    # an ordinary seed and should have the same local derivative.
+    monkeypatch.setattr(qp, "sigma_cd", lambda w, ctx: (.01/(w-.20)).astype(jnp.complex128))
+
+    def solve(ref):
+        return qp.solve_qp_batch(
+            ref, jnp.array([-.20, -.19]), {}, {}, occupied=jnp.array([False, False]),
+            tol=1e-11, policy="largest_weight", diff_mode="explicit",
+            root_scan=qp.QPScan(half_width=.30, points=25, max_brackets=4),
+            return_diagnostics=True)
+
+    ref = jnp.array([.25, .24])
+    value, done, info = solve(ref)
+    assert done.all()
+    assert info.candidates.selected_index[0] >= 6
+    np.testing.assert_allclose(value, 0., atol=1e-10)
+    energy = lambda r: solve(r)[0]
+    grad = jax.jit(jax.grad(lambda r: energy(r).sum()))(ref)
+    tangent = jax.jvp(energy, (ref,), (jnp.ones_like(ref),))[1]
+    fd = (energy(ref + 1e-5) - energy(ref - 1e-5)) / 2e-5
+    np.testing.assert_allclose([grad, tangent, fd], .8, atol=2e-8, rtol=0.)

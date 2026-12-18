@@ -168,7 +168,10 @@ CD branch of RO-G₀W₀. They are excluded from linearized, evaluation-only and
 outer self-consistent calculations. The lower-level
 `solve_quasiparticle_roots` and `solve_qp_batch` spell them `policy` and
 `root_scan`. The existing `scan=True` flag on the former still refers to
-differentiating a finite iteration trajectory.
+differentiating a finite iteration trajectory. Explicit AD replays only the
+selected trajectory in each lane to keep singular discarded trials out of
+the pullback. For a winning grid interval it also takes one guarded Newton
+step to resolve the tangent when a grid endpoint is already a root.
 
 1. Refine the initial guess, mean-field energy, on-shell and linearized
    estimates, and the two mean-field energies displaced by the step cap.
