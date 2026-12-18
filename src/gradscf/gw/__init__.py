@@ -42,6 +42,7 @@ from .freq import scaled_legendre_grid
 from .g0w0 import g0w0_cd_restricted, g0w0_cd_unrestricted
 from .polarizability import rho_response_iw, rho_response_real
 from .qp import (
+    QPScan,
     solve_qp_orbital,
 )
 from .qsgw import qsgw_cd_restricted
@@ -63,6 +64,7 @@ __all__ = [
     'ro_gw_from_integrals',
     'rogw',
     'GWResult',
+    'QPScan',
     'g0w0_cd_restricted',
     'g0w0_cd_unrestricted',
     'evgw_cd_restricted',

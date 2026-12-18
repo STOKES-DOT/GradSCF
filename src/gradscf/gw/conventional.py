@@ -165,7 +165,8 @@ def residue(omega, ctx):
 
 def g0w0_conventional(*, mo_energy, mo_coeff, nocc, eri, eri_pair_matrix, direct_basis,
                       fock_matrix, hcore_matrix, density_matrix, nw, eta, orbs,
-                      diff_mode, qp_solver, mo_energy_poles, screening_energy,
+                      diff_mode, qp_solver, qp_policy="nearest_on_shell", qp_scan=None,
+                      mo_energy_poles, screening_energy,
                       g_orbitals, screening_occupied, screening_virtual, linearized,
                       evaluate_only, qp_initial, qp_tol, max_memory, reserved_bytes,
                       screening_config, v_mf_matrix, _preparation=None):
@@ -204,7 +205,8 @@ def g0w0_conventional(*, mo_energy, mo_coeff, nocc, eri, eri_pair_matrix, direct
         mo_energy=poles, b_mn=None, channels=(), wmn=None, freqs=frequencies,
         wts=wts, ef=.5*(jnp.max(poles[:nocc])+jnp.min(poles[nocc:])), eta=eta,
         delta_v=data["delta_v"], nocc=nocc, orbs=orbs, diff_mode=diff_mode,
-        qp_solver=qp_solver, e_mf=e, linearized=linearized, evaluate_only=evaluate_only,
+        qp_solver=qp_solver, qp_policy=qp_policy, qp_scan=qp_scan,
+        e_mf=e, linearized=linearized, evaluate_only=evaluate_only,
         g_orbitals=gi, qp_initial=qp_initial, qp_tol=qp_tol, prepared=prepared,
         execution_plan=data["plan"], return_weight=True, return_diagnostics=True,
         transition=dict(matrix=data["matrix"], gap=gap))

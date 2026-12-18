@@ -46,7 +46,10 @@ from jaxtyping import Array
 from gradscf.integrals.molecular.jk import build_j_from_df, build_jk_from_df
 from .freq import scaled_legendre_grid
 from .polarizability import rho_response_iw
-from .qp import _df_dw_batch, qp_residual_batch, sigma_cd_batch, solve_qp_batch
+from .qp import (
+    QPCandidates, QPScan, _df_dw_batch, qp_residual_batch, sigma_cd_batch,
+    solve_qp_batch, validate_qp_selection,
+)
 from .screened import screened_w_imag_axis
 from .poles import (
     rpa_resolvent,
@@ -54,6 +57,38 @@ from .poles import (
 )
 from .types import GWResult
 from .._memory import DEFAULT_MAX_MEMORY_MB, array_storage_bytes
+
+
+def _validate_qp_controls(qp_solver, qp_policy, qp_scan, *, method="g0w0",
+                          linearized=False, evaluate_only=False):
+    if qp_solver not in {"secant", "newton", "hybrid"}:
+        raise ValueError("qp_solver must be secant, newton or hybrid")
+    validate_qp_selection(qp_policy, qp_scan)
+    if qp_solver == "secant" and qp_policy == "nearest_on_shell" and qp_scan is None:
+        return
+    if method != "g0w0":
+        raise ValueError("qp_solver, qp_policy and qp_scan apply to G0W0, not outer iterations")
+    if linearized or evaluate_only:
+        raise ValueError("qp_solver, qp_policy and qp_scan require a nonlinear QP solve")
+
+
+def _candidate_spectrum(candidates: QPCandidates, orbs, nmo: int) -> QPCandidates:
+    """Restore original MO indices for the stopped, per-trial diagnostics."""
+    if len(orbs) == nmo and all(i == orbital for i, orbital in enumerate(orbs)):
+        return candidates
+    indices = jnp.asarray(orbs)
+
+    def expand(values):
+        if values.dtype == jnp.bool_:
+            fill = False
+        elif jnp.issubdtype(values.dtype, jnp.integer):
+            fill = -1
+        else:
+            fill = jnp.nan
+        out = jnp.full((nmo, *values.shape[1:]), fill, dtype=values.dtype)
+        return out.at[indices].set(values)
+
+    return jax.tree.map(expand, candidates)
 
 
 def _requested_orbitals(orbs, nmo):
@@ -142,6 +177,8 @@ def _qp_loop(
     orbs: Sequence[int],
     diff_mode: str,
     qp_solver: str = "secant",
+    qp_policy: str = "nearest_on_shell",
+    qp_scan: QPScan | None = None,
     conjugate: bool = False,
     del00: Array | None = None,
     delP0: Array | None = None,
@@ -168,10 +205,6 @@ def _qp_loop(
     spectrum inside G0/W; ``e_mf`` is the base of the QP equation
     (defaults to ``mo_energy``; the two differ under evGW iterations).
     """
-    if qp_solver not in {"secant", "newton", "hybrid"}:
-        raise ValueError("qp_solver must be secant, newton or hybrid")
-    if qp_solver != "secant" and (linearized or evaluate_only):
-        raise ValueError("qp_solver requires a nonlinear QP solve")
     mo_energy = jnp.asarray(mo_energy)
     if linearized and evaluate_only:
         raise ValueError("linearized and evaluate_only are mutually exclusive.")
@@ -248,6 +281,8 @@ def _qp_loop(
             occupied=occupied,
             diff_mode=diff_mode,
             method=qp_solver,
+            policy=qp_policy,
+            root_scan=qp_scan,
             tol=qp_tol,
             initial_guess=None if qp_initial is None else jnp.asarray(qp_initial)[jnp.asarray(orbs)],
             return_diagnostics=True,
@@ -301,8 +336,13 @@ def _qp_loop(
         branch = branch.at[jnp.asarray(orbs)].set(diagnostics.branch_valid)
     else:
         branch = branch.at[jnp.asarray(orbs)].set(jnp.isfinite(slope) & (slope > 1e-10))
-    return (*result, weights, dict(qp_on_shell=on_shell, qp_linearized=linear,
-                                  qp_candidate_count=count, qp_branch_valid=branch))
+    details = dict(qp_on_shell=on_shell, qp_linearized=linear,
+                   qp_candidate_count=count, qp_branch_valid=branch)
+    # Gamma-point drivers use the same loop with conjugate vertices and
+    # stack scalar diagnostics directly. Trial records are molecular only.
+    if nonlinear and not conjugate:
+        details["qp_candidates"] = _candidate_spectrum(diagnostics.candidates, orbs, e_mf.size)
+    return (*result, weights, details)
 
 
 # Keep validated host inputs and memory planning outside this reusable
@@ -310,8 +350,8 @@ def _qp_loop(
 _run_selected_qp_loop = jax.jit(
     _qp_loop,
     static_argnames=(
-        "nocc", "orbs", "diff_mode", "qp_solver", "conjugate", "linearized",
-        "evaluate_only", "g_orbitals", "return_weight", "return_diagnostics", "qp_tol",
+        "nocc", "orbs", "diff_mode", "qp_solver", "qp_policy", "qp_scan", "conjugate",
+        "linearized", "evaluate_only", "g_orbitals", "return_weight", "return_diagnostics", "qp_tol",
     ),
 )
 
@@ -330,6 +370,8 @@ def g0w0_cd_restricted(
     orbs: Sequence[int] | None = None,
     diff_mode: str = "implicit",
     qp_solver: str = "secant",
+    qp_policy: str = "nearest_on_shell",
+    qp_scan: QPScan | None = None,
     mo_energy_poles: Array | None = None,
     linearized: bool = False,
     evaluate_only: bool = False,
@@ -404,6 +446,14 @@ def g0w0_cd_restricted(
     qp_solver:
         Nonlinear forward root method: secant, newton or hybrid. Alternative
         methods require a nonlinear solve, not linearized/evaluate-only mode.
+    qp_policy:
+        Rank converged candidates by distance to the on-shell energy
+        ("nearest_on_shell", default) or by local Z ("largest_weight").
+        Only tested roots enter the ranking. An explicit continuation
+        target in ``qp_initial`` takes precedence.
+    qp_scan:
+        Optional ``QPScan`` for an additional bounded search on difficult
+        orbitals. Like ``qp_policy``, this is a static argument under JIT.
     qp_initial:
         Optional real ``(nmo,)`` initial QP energies for a nonlinear solve.
         Selected entries seed the requested roots without altering G/W or the
@@ -442,6 +492,8 @@ def g0w0_cd_restricted(
     -------
     :class:`gradscf.gw.types.GWResult`
     """
+    _validate_qp_controls(qp_solver, qp_policy, qp_scan,
+                          linearized=linearized, evaluate_only=evaluate_only)
     if not isfinite(qp_tol) or qp_tol <= 0:
         raise ValueError("qp_tol must be positive and finite")
     if qp_initial is not None:
@@ -461,6 +513,7 @@ def g0w0_cd_restricted(
             eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis,
             fock_matrix=fock_matrix, hcore_matrix=hcore_matrix, density_matrix=density_matrix,
             nw=nw, eta=eta, orbs=orbs, diff_mode=diff_mode, qp_solver=qp_solver,
+            qp_policy=qp_policy, qp_scan=qp_scan,
             mo_energy_poles=mo_energy_poles, screening_energy=screening_energy,
             g_orbitals=g_orbitals, screening_occupied=screening_occupied,
             screening_virtual=screening_virtual, linearized=linearized,
@@ -591,6 +644,8 @@ def g0w0_cd_restricted(
         orbs=orbs,
         diff_mode=diff_mode,
         qp_solver=qp_solver,
+        qp_policy=qp_policy,
+        qp_scan=qp_scan,
         e_mf=mo_energy,
         linearized=linearized,
         evaluate_only=evaluate_only,
@@ -637,6 +692,8 @@ def g0w0_cd_unrestricted(
     orbs: Sequence[int] | None = None,
     diff_mode: str = "implicit",
     qp_solver: str = "secant",
+    qp_policy: str = "nearest_on_shell",
+    qp_scan: QPScan | None = None,
     mo_energy_poles: tuple[Array, Array] | None = None,
     linearized: bool = False,
     evaluate_only: bool = False,
@@ -669,6 +726,8 @@ def g0w0_cd_unrestricted(
     The optional resolvent_expansion requests a bounded shared retarded
     RPA model for complete ordered spin frames. Direct CD is the default.
     """
+    _validate_qp_controls(qp_solver, qp_policy, qp_scan,
+                          linearized=linearized, evaluate_only=evaluate_only)
     inputs = _prepare_unrestricted(
         mo_energy=mo_energy, mo_coeff=mo_coeff, nocc=nocc, df_factors=df_factors,
         fock_matrix=fock_matrix, hcore_matrix=hcore_matrix, density_matrix=density_matrix,
@@ -687,7 +746,8 @@ def g0w0_cd_unrestricted(
             and cpu_resolvent_inputs(arrays, jax.config.jax_default_device, allow_traced=True)
             and spin_resolvent_fits(plan, nmo, df_factors.shape[0], transitions))
     return _run_ugw_numerics(
-        **inputs, resolvent_expansion=resolvent_expansion, eta=eta, diff_mode=diff_mode, qp_solver=qp_solver,
+        **inputs, resolvent_expansion=resolvent_expansion, eta=eta, diff_mode=diff_mode,
+        qp_solver=qp_solver, qp_policy=qp_policy, qp_scan=qp_scan,
         mo_energy_poles=mo_energy_poles, screening_energy=screening_energy,
         linearized=linearized, evaluate_only=evaluate_only)
 
@@ -788,7 +848,8 @@ def _screen_unrestricted(preparation, spectra):
 
 
 def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
-                  diff_mode, qp_solver="secant", mo_energy_poles=None,
+                  diff_mode, qp_solver="secant", qp_policy="nearest_on_shell", qp_scan=None,
+                  mo_energy_poles=None,
                   screening_energy=None, linearized=False, evaluate_only=False,
                   resolvent_expansion=False):
     """Apply the coupled two-spin CD model to dynamic G and W spectra."""
@@ -837,7 +898,8 @@ def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
             mo_energy=energy, b_mn=v.get("b_mn"), channels=channels,
             wmn=wmn, freqs=freqs, wts=wts, ef=ef, eta=eta,
             delta_v=_preparation["delta_v"][spin], nocc=occupied, orbs=orbs,
-            diff_mode=diff_mode, qp_solver=qp_solver, wmn_static=static,
+            diff_mode=diff_mode, qp_solver=qp_solver, qp_policy=qp_policy, qp_scan=qp_scan,
+            wmn_static=static,
             prepared=prepared, execution_plan=plan, e_mf=mo_energy[spin], resolvent_data=model,
             linearized=linearized, evaluate_only=evaluate_only, return_diagnostics=True)
 
@@ -859,8 +921,8 @@ def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
         screening_energy=jnp.stack(spectra), qp_weight=weight, method="g0w0", **diagnostics)
 
 
-_UGW_STATIC_ARGS = ("nocc", "nw", "orbs", "diff_mode", "qp_solver", "linearized",
-                    "evaluate_only", "resolvent_expansion")
+_UGW_STATIC_ARGS = ("nocc", "nw", "orbs", "diff_mode", "qp_solver", "qp_policy",
+                    "qp_scan", "linearized", "evaluate_only", "resolvent_expansion")
 _run_ugw_numerics = jax.jit(_ugw_numerics, static_argnames=_UGW_STATIC_ARGS)
 
 
@@ -876,8 +938,8 @@ __all__ = ["g0w0_cd_restricted", "g0w0_cd_unrestricted"]
 # Shared by the facade and fixed-orbital outer methods. Physical preparation
 # remains a dynamic PyTree; only the declared algorithm/layout is static.
 _G0W0_STATIC_ARGS = (
-    "nocc", "nw", "orbs", "diff_mode", "qp_solver", "linearized", "evaluate_only",
-    "g_orbitals", "screening_occupied", "screening_virtual", "resolvent_expansion", "qp_tol",
+    *_UGW_STATIC_ARGS,
+    "g_orbitals", "screening_occupied", "screening_virtual", "qp_tol",
     "max_memory", "screening_config", "retarded_config", "reserved_bytes",
 )
 _run_g0w0_numerics = jax.jit(g0w0_cd_restricted, static_argnames=_G0W0_STATIC_ARGS)

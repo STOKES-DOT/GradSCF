@@ -146,29 +146,89 @@ No root-iteration trajectory is differentiated in implicit mode. Failed or
 uncertified branches and nonfinite, singular or negative frequency slopes are
 rejected, including under JIT. The numerical scalar solver remains shared.
 
-The GW wrapper now tests the supplied seed, reference energy, on-shell energy,
-AD-linearized energy, and reference plus/minus the scalar step cap. Converged
-positive-slope candidates are deduplicated at the root tolerance and ranked
-by distance to the on-shell energy, or to an explicitly supplied continuation
-target. A distinct tie invalidates the branch. Diagnostics report the tested
-candidate count, on-shell and linearized energies, and selected slope. This
-bounded search can miss roots; it is not a complete interval scan or an
-automatic largest-Z rule. The generic selection helper provides forward
-selection; `solve_qp_batch` supplies the implicit differentiation contract.
+### Selecting a molecular quasiparticle branch
 
-Restricted `g0w0_cd_restricted` additionally accepts `qp_initial`, a real
-full-MO spectrum, and `qp_tol`, the positive absolute root step/residual
-tolerance in Hartree. The defaults preserve the mean-field-offset seed and
-`1e-6` tolerance. `qp_initial` supplies only the requested entries to the
-nonlinear solve; it does not alter the mean-field base or G/W spectra and is
-rejected for linearized/evaluate-only calls. These controls currently belong
-to the restricted array driver, not to the `GW` facade or the evGW outer loop.
+A single Dyson equation can have several converged roots. The numerical
+method (`qp_solver`) refines trial energies. The branch policy (`qp_policy`)
+chooses among distinct, positive-slope solutions. Both controls are static
+under JIT. The defaults keep the original six starting values and select
+the nearest on-shell root. For an already converged molecular reference:
 
-For small geometry displacements, a previously identified root can initialize
-both neighbors. This is conditional continuation, not automatic selection of
-the largest-Z peak. Multiple roots can each have a small Dyson residual while
-independent seeds select different branches. A derivative across that discrete
-selection change is not the local implicit derivative of either root.
+```python
+from gradscf import gw
+
+reference = gw.GW(mf, qp_solver="secant").run()
+weighted = gw.GW(mf, qp_solver="secant", qp_policy="largest_weight").run()
+searched = gw.GW(mf, qp_policy="largest_weight", qp_scan=gw.QPScan()).run()
+c = searched.result.qp_candidates
+```
+
+The same options apply to `UGW`, the molecular CD array drivers and the
+CD branch of RO-G₀W₀. They are excluded from linearized, evaluation-only and
+outer self-consistent calculations. The lower-level
+`solve_quasiparticle_roots` and `solve_qp_batch` spell them `policy` and
+`root_scan`. The existing `scan=True` flag on the former still refers to
+differentiating a finite iteration trajectory.
+
+1. Refine the initial guess, mean-field energy, on-shell and linearized
+   estimates, and the two mean-field energies displaced by the step cap.
+   Require finite energies and slopes, convergence, a positive slope above
+   the numerical floor and a small Dyson residual. Deduplicate energies at
+   the larger of the step and residual tolerances.
+2. With `qp_scan=None` (default), stop searching here. With `gw.QPScan()`,
+   revisit orbitals with zero or multiple distinct roots or a single root
+   whose weight is below 0.5. Probe 65 equally spaced energies within
+   ±0.12 Ha of the on-shell estimate or continuation target. Refine up to
+   eight upward crossings per orbital, prioritizing shallower secant slopes.
+   The two interval endpoints initialize the same local solver. A candidate
+   must stay inside that interval at acceptance and pass the residual,
+   slope and convergence checks. A pole crossing alone is insufficient.
+3. `nearest_on_shell` minimizes the distance to the on-shell estimate.
+   `largest_weight` maximizes the local inverse slope
+   `Z = 1 / (1 - d Re Sigma / d omega)` at fixed G and W. A supplied
+   continuation target takes priority over either policy. Distance ties
+   within the step tolerance and weight ties within
+   `1e-6 * max(1, abs(Z_best))` invalidate selection. Exceeding the
+   bracket budget also invalidates weight-based selection.
+
+`qp_candidates` records stopped diagnostics in original orbital order, with
+a leading spin axis for unrestricted calculations. The last axis of
+`energies`, `residuals` (both in Ha), `weights` and `valid` runs over the six
+seeds and optional scan slots. Mask by `valid` to retain one representative
+per accepted root. `selected_index` is a trial index, or −1 on rejection
+and on unrequested orbitals. Check `ambiguous`, `scanned`, `truncated`,
+`qp_candidate_count` and `qp_branch_valid` before using a result. Invalid
+implicit responses raise. A successful local search can miss narrow or
+distant peaks. At finite broadening even a local Z above one is possible.
+Weights are neither clipped nor interpreted as exact spectral probabilities.
+
+The restricted array driver accepts `qp_initial`, a real full-MO spectrum,
+and `qp_tol`, the absolute step and residual tolerance in Ha (default
+`1e-6`). Supply the converged central root as the initial guess and target
+at both displacements. This leaves the physical G and W inputs unchanged.
+For example, with corresponding orbitals and a problem-specific displacement
+bound of 0.001 Ha:
+
+```python
+center = gw.g0w0_cd_restricted(**inputs, qp_policy="largest_weight")
+neighbor = gw.g0w0_cd_restricted(**displaced, qp_initial=center.mo_energy)
+matched = neighbor.qp_candidates.tracks(center.qp_candidates, max_shift=1e-3)
+```
+
+`tracks` requires mutual unique nearest matches within that bound. Restrict
+the check to the requested orbital mask. A branch can switch between
+independently converged points. Match orbitals separately if their order
+or character changes. A JVP or VJP differentiates the local equation on
+one isolated branch and does not differentiate the ranking decision.
+
+The [MOLGW graphical selector](https://github.com/molgw/molgw/blob/7d5174ec37eeac8f23811ecd16472c6efde175d1/src/m_selfenergy_tools.f90#L286-L326)
+uses grid-based weights. GradSCF evaluates the CD residual and its derivative
+at refined roots. [GW100, sec. 4.1.1](https://doi.org/10.1021/acs.jctc.5b00453)
+discusses multiple solutions. [Véril et al.](https://doi.org/10.1021/acs.jctc.8b00745)
+explain the exchange of spectral weight and discontinuities between branches.
+See [issue #74](https://github.com/STOKES-DOT/GradSCF/issues/74) for a molecular
+example. The separate host-side `gw.branches.pole_seeds` routine uses a
+zero-broadening Hermitian pole model.
 
 The residue `Z=1/(1-Sigma_omega)` is more sensitive to root precision than the
 energy itself. On a smooth branch,
