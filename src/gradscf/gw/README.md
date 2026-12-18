@@ -43,6 +43,14 @@ the same columns through `io.load(path).history`.
 | qsGW | Maximum absolute entry of the effective MO Fock matrix minus the diagonal spectrum | `energy_change` (largest undamped orbital energy change in Ha) and `density_change` (largest absolute AO density matrix change) |
 | scGW | Maximum unmixed Fock, self-energy and frequency-scaled moment residual | `chemical_potential` (Ha) and signed `particle_number_error` (electrons) |
 
+Restricted qsGW implicit response checks the outer fixed point and the
+orbital separation independently. A failure reports the iteration count,
+the last undamped Fock, energy and density residuals, and the minimum
+adjacent gap of the final candidate. After an exhausted iteration budget
+that candidate can include a damped update. A small Fock residual alone
+does not establish convergence. A large one alone does not imply degeneracy.
+The forward-only driver keeps its original occupation-gap criterion.
+
 G0W0 has no outer history. A run without recording or continuation clears
 prior values. The eager
 records reuse convergence checks without saving intermediate matrices or
