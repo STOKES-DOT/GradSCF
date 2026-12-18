@@ -407,3 +407,17 @@ def test_qsgw_bse_singlet_response_matches_reconverged_fd():
     weights = jnp.array([.4, -.7])
     grad = jax.jit(jax.grad(lambda t: weights @ run(t, _AD)[0]))(0.)
     np.testing.assert_allclose(grad, weights @ fd, atol=3e-8, rtol=3e-5)
+
+
+@pytest.mark.parametrize("jit", [False, True], ids=["eager", "jit"])
+def test_qsgw_nonfinite_spectrum_cannot_diagnose_a_small_gap(jit):
+    def solve(hcore):
+        return qsgw_cd_restricted(
+            mo_energy=jnp.array([-.4, .6]), mo_coeff=jnp.eye(2), nocc=1,
+            df_factors=jnp.zeros((1, 2, 2)), hcore_matrix=hcore,
+            nw=4, max_iter=1, differentiation=_AD,
+        ).mo_energy
+
+    with pytest.raises(Exception, match="nonfinite candidate orbital spectrum") as exc:
+        (jax.jit(solve) if jit else solve)(jnp.diag(jnp.array([-.4, jnp.nan]))).block_until_ready()
+    assert "insufficient orbital separation" not in str(exc.value)

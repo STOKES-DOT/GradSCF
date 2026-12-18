@@ -49,7 +49,9 @@ the last undamped Fock, energy and density residuals, and the minimum
 adjacent gap of the final candidate. After an exhausted iteration budget
 that candidate can include a damped update. A small Fock residual alone
 does not establish convergence. A large one alone does not imply degeneracy.
-The forward-only driver keeps its original occupation-gap criterion.
+A nonfinite candidate spectrum leaves the spacing test indeterminate and
+still blocks the response. The forward-only driver keeps its original
+occupation-gap criterion.
 
 G0W0 has no outer history. A run without recording or continuation clears
 prior values. The eager

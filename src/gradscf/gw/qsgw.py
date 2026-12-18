@@ -34,6 +34,7 @@ References
 from __future__ import annotations
 
 from functools import partial
+from math import isfinite
 
 import jax
 import jax.numpy as jnp
@@ -167,7 +168,9 @@ def _raise_qsgw_failure(iterations, residuals, min_gap, tol, tol_density, *,
     if converged and gap_ok:  # A batched conditional can call both branches.
         return
     reason = "qsGW did not converge" if not converged else "qsGW response rejected after convergence"
-    if not gap_ok:
+    if not isfinite(min_gap) or (gap_threshold is not None and not isfinite(gap_threshold)):
+        reason += ", nonfinite candidate orbital spectrum (separation unavailable)"
+    elif not gap_ok:
         reason += ", insufficient orbital separation (isolated orbital spectrum required)"
     fock, energy, density = residuals
     threshold = "" if gap_threshold is None else f", gap_threshold={float(gap_threshold):.3e} Ha"
