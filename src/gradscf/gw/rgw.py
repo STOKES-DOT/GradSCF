@@ -27,7 +27,10 @@ import jax.numpy as jnp
 import numpy as np
 
 from gradscf.integrals.molecular.factorization import eri_pair_matrix_to_df_factors
-from .g0w0 import g0w0_cd_restricted, _run_g0w0_numerics, _mo_factors, _requested_orbitals, _window_indices
+from .g0w0 import (
+    g0w0_cd_restricted, _run_g0w0_numerics, _mo_factors, _requested_orbitals,
+    _validate_qp_controls, _window_indices,
+)
 from .evgw import evgw_cd_restricted
 from ._iterations import progress_options, run_driver
 from .integrals import _integral_device
@@ -79,6 +82,9 @@ class GW:
         G0W0 forward root method: "secant" (default), "newton" or "hybrid".
         This is separate from the physical method and cannot select an evGW
         outer iteration algorithm. The implicit QP backward is shared.
+    qp_policy, qp_scan:
+        G0W0 candidate ranking ("nearest_on_shell" or "largest_weight")
+        and optional targeted ``QPScan``. See :func:`g0w0_cd_restricted`.
     nw:
         Imaginary-axis quadrature size (default 100, PySCF convention).
     eta:
@@ -105,12 +111,14 @@ class GW:
     def __init__(self, mf, *, nw: int | None = None, eta: float = 1e-3,
                  method: str = "g0w0", max_cycle: int = 20, conv_tol: float = 1e-6,
                  damp: float = 0.0, g_orbitals=None, screening_occupied=None,
-                 screening_virtual=None, qp_solver="secant", beta=None, mixing=.5,
+                 screening_virtual=None, qp_solver="secant", qp_policy="nearest_on_shell",
+                 qp_scan=None, beta=None, mixing=.5,
                  max_memory=None, screening_config=None, retarded_config=None, iw_time_grid=None,
                  scgw_grid=None):
         if getattr(mf, "mo_energy", None) is None:
             raise RuntimeError("GW requires a converged mean-field object; call mf.kernel() first.")
         self.qp_solver = qp_solver
+        self.qp_policy, self.qp_scan = qp_policy, qp_scan
         self.method = str(method).lower()
         if scgw_grid is not None:
             from .sparse_ir import SparseIRGrid
@@ -182,7 +190,7 @@ class GW:
             self.nw,
             self.eta,
             self.method, self.max_cycle, self.conv_tol, self.damp, self.qp_solver,
-            self.beta, self.mixing,
+            self.qp_policy, self.qp_scan, self.beta, self.mixing,
             self.max_memory, self.screening_config, self.retarded_config,
             tuple(_array_signature(x) for x in jax.tree.leaves(self.iw_time_grid)),
             jax.tree.structure(self.scgw_grid),
@@ -412,10 +420,7 @@ class GW:
             raise NotImplementedError("Matsubara scGW does not use the CD screening configuration")
         if self.iw_time_grid is not None and self.method in {"qsgw", "scgw"}:
             raise NotImplementedError("The imaginary-time CD grid supports restricted G0W0 and evGW methods")
-        if self.qp_solver not in {"secant", "newton", "hybrid"}:
-            raise ValueError("qp_solver must be secant, newton or hybrid")
-        if self.method != "g0w0" and self.qp_solver != "secant":
-            raise ValueError("qp_solver selects the inner G0W0 root, not the evGW outer fixed point")
+        _validate_qp_controls(self.qp_solver, self.qp_policy, self.qp_scan, method=self.method)
         mf = self._scf
         signature=self._source_signature()
         result = getattr(mf, "scf_result", None)
@@ -508,7 +513,7 @@ class GW:
         if self.method == "g0w0":
             use_default_screening = all(config is None for config in
                 (self.screening_config, self.retarded_config, self.iw_time_grid))
-            controls.update(qp_solver=self.qp_solver,
+            controls.update(qp_solver=self.qp_solver, qp_policy=self.qp_policy, qp_scan=self.qp_scan,
                 resolvent_expansion=factors is not None and use_default_screening
                 and _use_cpu_resolvent((result.mo_energy, result.mo_coeff, factors,
                     result.fock_matrix, result.hcore_matrix, result.density_matrix),

@@ -43,6 +43,16 @@ the same columns through `io.load(path).history`.
 | qsGW | Maximum absolute entry of the effective MO Fock matrix minus the diagonal spectrum | `energy_change` (largest undamped orbital energy change in Ha) and `density_change` (largest absolute AO density matrix change) |
 | scGW | Maximum unmixed Fock, self-energy and frequency-scaled moment residual | `chemical_potential` (Ha) and signed `particle_number_error` (electrons) |
 
+Restricted qsGW implicit response checks the outer fixed point and the
+orbital separation independently. A failure reports the iteration count,
+the last undamped Fock, energy and density residuals, and the minimum
+adjacent gap of the final candidate. After an exhausted iteration budget
+that candidate can include a damped update. A small Fock residual alone
+does not establish convergence. A large one alone does not imply degeneracy.
+A nonfinite candidate spectrum leaves the spacing test indeterminate and
+still blocks the response. The forward-only driver keeps its original
+occupation-gap criterion.
+
 G0W0 has no outer history. A run without recording or continuation clears
 prior values. The eager
 records reuse convergence checks without saving intermediate matrices or
@@ -223,14 +233,14 @@ W energies, original-MO correlation windows and the producing method.
 `qp_weight = 1/(1-d Re Sigma/d omega)` is evaluated at returned energies with
 G/W fixed. Unrequested levels and singular slopes have NaN weights. A finite
 weight does not certify root convergence or guarantee a physical main peak;
-negative weights are not clipped. Nonlinear diagonal drivers test six seeds
-with the shared scalar solver, deduplicate converged positive-slope candidates,
-and choose the candidate closest to the on-shell energy. An explicit
-continuation target takes precedence. `qp_candidate_count` counts only the
-distinct accepted roots found by those seeds; it is not a complete frequency
-scan. Tied candidates are uncertified. `qp_branch_valid`, `qp_on_shell` and
-`qp_linearized` expose this choice; no largest-weight or physical-main-peak
-identification is implied.
+negative weights are not clipped. Nonlinear diagonal drivers keep the nearest-on-shell
+rule by default. For molecular G0W0, `qp_policy="largest_weight"` ranks the
+accepted roots by their local Z. Add `qp_scan=gw.QPScan()` for a bounded
+search on suspect orbitals. Explicit continuation takes precedence.
+`qp_candidates` exposes the per-trial diagnostics alongside the selected
+`qp_weight`, `qp_on_shell`, `qp_linearized`, `qp_candidate_count` and
+`qp_branch_valid`. See [branch selection and tracking](QP_SOLVERS.md#selecting-a-molecular-quasiparticle-branch)
+for coverage limits, derivative checks and usage.
 
 The native BSE adapter inherits the actual W spectrum and windows. G0W0/evGW0
 therefore give W0; converged evGW supplies its updated W. Missing legacy

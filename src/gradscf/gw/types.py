@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import jax.numpy as jnp
 
 from ..scf._pytree import pytree_dataclass
+from .qp import QPCandidates
 
 
 @pytree_dataclass(static_fields=("nw", "g_orbitals", "screening_occupied", "screening_virtual", "method"))
@@ -57,6 +58,11 @@ class GWResult:
         other methods may leave it None. Unrequested levels and singular
         slopes are NaN. Inspect QP coverage/convergence as well; Z is not a
         convergence certificate or a differentiable root-selection rule.
+    qp_candidates:
+        Molecular nonlinear G0W0 selection diagnostics in original MO order.
+        Trial energies, residuals (Ha), weights and validity append a trial
+        axis to the ``mo_energy`` shape. Unrequested orbitals have NaN trials,
+        false flags and selected index -1. Other drivers leave this field None.
     g_orbitals, screening_occupied, screening_virtual:
         Recorded original-MO correlation windows. For restricted periodic CD,
         these band-index windows apply at every screening/internal k point;
@@ -102,6 +108,7 @@ class GWResult:
     # Energy-dependent projected Dyson vectors in the KS frame. These columns
     # need not be mutually orthogonal and never replace the KS/BSE MO frame.
     qp_vectors: jnp.ndarray | None = None
+    qp_candidates: QPCandidates | None = None
 
 
 __all__ = ["GWResult"]

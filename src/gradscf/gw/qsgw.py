@@ -34,6 +34,7 @@ References
 from __future__ import annotations
 
 from functools import partial
+from math import isfinite
 
 import jax
 import jax.numpy as jnp
@@ -44,7 +45,7 @@ from .._memory import DEFAULT_MAX_MEMORY_MB, array_storage_bytes, validate_memor
 from ..ao2mo import transform_df_factors
 from ..solvers import LinearSolverConfig, solve_linear
 from ..solvers.nonlinear import attach_root
-from .outer_response import linear_config, require_occupation_gap, require_valid
+from .outer_response import linear_config, require_occupation_gap
 from gradscf.integrals.molecular.jk import build_j_from_df
 from .freq import scaled_legendre_grid
 from .g0w0 import _exchange_mo
@@ -161,6 +162,26 @@ def _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta, *, no
     return .5*(matrix+matrix.T)
 
 
+def _raise_qsgw_failure(iterations, residuals, min_gap, tol, tol_density, *,
+                        converged=False, gap_ok=True, gap_threshold=None):
+    """Report the last undamped updates and the final candidate's orbital gap."""
+    if converged and gap_ok:  # A batched conditional can call both branches.
+        return
+    reason = "qsGW did not converge" if not converged else "qsGW response rejected after convergence"
+    if not isfinite(min_gap) or (gap_threshold is not None and not isfinite(gap_threshold)):
+        reason += ", nonfinite candidate orbital spectrum (separation unavailable)"
+    elif not gap_ok:
+        reason += ", insufficient orbital separation (isolated orbital spectrum required)"
+    fock, energy, density = residuals
+    threshold = "" if gap_threshold is None else f", gap_threshold={float(gap_threshold):.3e} Ha"
+    raise ArithmeticError(
+        f"{reason} (iterations={int(iterations)}, fock_residual={float(fock):.3e} Ha, "
+        f"undamped energy_residual={float(energy):.3e} Ha, density_residual={float(density):.3e}, "
+        f"tol={float(tol):.3e} Ha, tol_density={float(tol_density):.3e}, "
+        f"final min_gap={float(min_gap):.3e} Ha{threshold})."
+    )
+
+
 def qsgw_cd_restricted(
     *,
     mo_energy: Array,
@@ -219,7 +240,9 @@ def qsgw_cd_restricted(
     define an S-orthonormal frame and its spanned subspace; its matrix elements
     retain their input dependence. All orbital eigenvalues must be isolated
     by more than ``1e-8 * (1 + max(abs(energy)))`` Ha in this response path.
-    Degenerate spectra are rejected; no eigenvector-gap regularization is used.
+    This isolation test applies to the final candidate spectrum, independently
+    of the last undamped Fock, energy and density updates. An error reports
+    which checks failed. No eigenvector-gap regularization is used.
     Failed response solves return NaNs under the shared linear-solver policy.
     Both evaluation paths require occupied and virtual orbitals and a finite
     positive occupation gap. The returned ``screening_energy`` records the
@@ -296,7 +319,7 @@ def qsgw_cd_restricted(
             new_energy = (1.0 - damping) * new_energy + damping * energy
         new_density = 2.0 * new_coeff[:, :nocc] @ new_coeff[:, :nocc].T
         d_density = float(jnp.max(jnp.abs(new_density - density)))
-        last_delta = (d_energy, d_density, d_fock)
+        last_delta = (d_fock, d_energy, d_density)
         if _on_iteration is not None:
             _on_iteration(residual_norm=d_fock, energy_change=d_energy, density_change=d_density)
         if d_energy < tol and d_density < tol_density and d_fock < tol:
@@ -314,12 +337,7 @@ def qsgw_cd_restricted(
         energy, coeff = new_energy, new_coeff
         if _progress is not None:
             _progress.save(spectrum=energy, coefficients=coeff)
-    raise ArithmeticError(
-        f"qsGW did not converge in {max_iter} iterations "
-        f"(max|undamped de|={last_delta[0]:.3e}, max|drho|={last_delta[1]:.3e}, "
-        f"max|F_MO-diag(e)|={last_delta[2]:.3e} Ha). "
-        "Increase max_iter or damping; no fallback result is returned."
-    )
+    _raise_qsgw_failure(max_iter, last_delta, jnp.min(jnp.diff(jnp.sort(energy))), tol, tol_density)
 
 
 def _implicit_qsgw(*, mo_energy, coeff, nocc, df_factors, hcore, nw, eta,
@@ -377,23 +395,32 @@ def _implicit_qsgw(*, mo_energy, coeff, nocc, df_factors, hcore, nw, eta,
         density_error = jnp.max(jnp.abs(coeff @ (new_density - density) @ coeff.T))
         done = (fock_error < tol) & (energy_error < tol) & (density_error < tol_density)
         mixed = new_rotation @ jnp.diag((1 - damping) * new_energy + damping * energy) @ new_rotation.T
-        return jnp.where(done, state, mixed[rows, cols]), iteration + 1, fock_error, done
+        residuals = (fock_error, energy_error, density_error)
+        return jnp.where(done, state, mixed[rows, cols]), iteration + 1, residuals, done
 
     initial = jnp.diag(mo_energy)[rows, cols]
     def numerical_forward(seed):
         return jax.lax.while_loop(
             lambda loop: (loop[1] < max_iter) & ~loop[3], body,
-            (seed, jnp.array(0), jnp.array(jnp.inf), jnp.array(False)))
+            (seed, jnp.array(0), (jnp.array(jnp.inf),) * 3, jnp.array(False)))
     # Keep the forward eigensolver trajectory out of the implicit response,
     # following the shared nonlinear solver's captured-parameter isolation.
     forward, parameters = jax.closure_convert(numerical_forward, initial)
     state = forward(jax.lax.stop_gradient(initial),
                     *jax.tree.map(jax.lax.stop_gradient, parameters))
-    seed, _, error, done = jax.tree.map(jax.lax.stop_gradient, state)
+    seed, iterations, residuals, done = jax.tree.map(jax.lax.stop_gradient, state)
     energies = jnp.linalg.eigvalsh(unpack(seed))
-    gap_ok = jnp.all(jnp.diff(energies) > 1e-8 * (1 + jnp.max(jnp.abs(energies))))
-    require_valid(done & gap_ok, error, 'qsGW (isolated orbital spectrum required)')
-    state = attach_root(residual, seed, config=response_config, converged=done & gap_ok,
+    min_gap = jnp.min(jnp.diff(energies))
+    gap_threshold = 1e-8 * (1 + jnp.max(jnp.abs(energies)))
+    gap_ok = min_gap > gap_threshold
+    valid = done & gap_ok
+    # The final candidate can be a mixed update if the iteration limit was
+    # reached. Its isolation check is independent of the undamped residuals.
+    def fail():
+        jax.debug.callback(_raise_qsgw_failure, iterations, residuals, min_gap, tol,
+                           tol_density, converged=done, gap_ok=gap_ok, gap_threshold=gap_threshold)
+    jax.lax.cond(valid, lambda: None, fail)
+    state = attach_root(residual, seed, config=response_config, converged=valid,
         max_memory=max_memory, reserved_bytes=resident,
         operator_min_bytes=plan.working_bytes+plan.resident_bytes-resident)
     energy, rotation = jnp.linalg.eigh(unpack(state))

@@ -161,9 +161,9 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
 
     Supply both RO spin Focks, the bare core and symmetric whitened factors
     (Q,p,q). Use `method="hf"` to switch off correlation and screening.
-    G0W0 supports `frequency="cd"` (nw, eta and qp_solver) or the small-system
-    full-frequency `frequency="poles"` reference. For evGW and evGW0 use
-    `max_iter`, `tol`, `damping` or `diis_space`. Derivatives assume isolated
+    G0W0 supports `frequency="cd"` (nw, eta, qp_solver, qp_policy and qp_scan)
+    or the small-system full-frequency `frequency="poles"` reference. For evGW
+    and evGW0 use `max_iter`, `tol`, `damping` or `diis_space`. Derivatives assume isolated
     block eigenvalues, fixed occupations and a smooth converged QP branch.
     Only `frequency="poles"` supports `nbranches >= 2` for ranked spin
     diagnostics. A rejected QP branch still raises in this high-level driver.
@@ -232,7 +232,7 @@ def ro_gw_from_integrals(spin_fock, hcore, factors, *, ncore, nopen,
             driver = g0w0_cd_unrestricted
             if stop < nmo:
                 opts["orbs"] = tuple(range(stop))
-            allowed = {"qp_solver"}
+            allowed = {"qp_solver", "qp_policy", "qp_scan"}
         elif method in ("evgw", "evgw0"):
             driver = evgw_cd_unrestricted
             opts.update(update_w=method == "evgw", differentiation=SCFDifferentiationConfig())

@@ -304,3 +304,120 @@ def test_unrestricted_gw_bse_optical_chain_reconverged_fd(method, projected, tda
     if projected:
         tangent = jax.jit(lambda x: jax.jvp(lambda t: run(t, _AD), (x,), (1.,))[1])(0.)
         np.testing.assert_allclose(tangent, grad, atol=2e-10, rtol=1e-8)
+
+
+@pytest.mark.parametrize('jit', [False, True], ids=['eager', 'jit'])
+@pytest.mark.parametrize('outer_failed,gap_failed', [(True, False), (False, True), (True, True)])
+def test_qsgw_reports_outer_and_isolation_failures_separately(jit, outer_failed, gap_failed):
+    # The occupied/virtual gap is always positive. Only the two virtual
+    # levels can fail the stricter orbital isolation test used for response.
+    min_gap = 1e-8 if gap_failed else .5
+    energy = jnp.array([-.5, .7, .7 + min_gap])
+    target = energy.at[0].set(-.75 if outer_failed else -.5)
+    if gap_failed and outer_failed:
+        # Each damped update halves the virtual splitting. Only the final
+        # candidate crosses the 1.7e-8 Ha isolation threshold.
+        energy = energy.at[2].set(.7 + 4e-8)
+        target = target.at[2].set(.7)
+
+    def solve(h):
+        return qsgw_cd_restricted(
+            mo_energy=energy, mo_coeff=jnp.eye(3), nocc=1, hcore_matrix=h,
+            df_factors=jnp.zeros((1, 3, 3)), nw=4, damping=.5,
+            tol=1e-7, tol_density=1e-8, max_iter=2, differentiation=_AD,
+        ).mo_energy
+
+    with pytest.raises(Exception, match='qsGW') as exc:
+        (jax.jit(solve) if jit else solve)(jnp.diag(target)).block_until_ready()
+    message = str(exc.value)
+    assert ('did not converge' in message) == outer_failed
+    assert ('isolated orbital spectrum required' in message) == gap_failed
+    assert f'iterations={2 if outer_failed else 1}' in message
+    # The undamped update is .125 Ha on the second iteration.
+    error = .125 if outer_failed else 0.
+    assert f'fock_residual={error:.3e}' in message
+    assert f'energy_residual={error:.3e}' in message
+    assert 'density_residual=0.000e+00' in message
+    assert f'min_gap={min_gap:.3e}' in message
+    assert f'gap_threshold={1.7e-8 if gap_failed else 2.2e-8:.3e}' in message
+
+
+def test_qsgw_occupation_cycle_has_a_large_residual_despite_a_positive_gap():
+    # With diagonal RI factors (+1, -1), screening vanishes. The two static
+    # Fock diagonals (-2.4, 1.6) and (.6, -1.4) favor opposite occupied orbitals.
+    # Spectral damping cannot prevent a full density swap on each iteration.
+    energy = jnp.array([-.4, .6])
+    kwargs = dict(mo_energy=energy, mo_coeff=jnp.eye(2), nocc=1,
+                  df_factors=jnp.diag(jnp.array([1., -1.]))[None, :, :],
+                  hcore_matrix=jnp.diag(energy), nw=4, damping=.45, max_iter=6,
+                  tol=1e-7, tol_density=1e-7)
+    history = []
+    with pytest.raises(ArithmeticError, match='qsGW did not converge') as exc:
+        qsgw_cd_restricted(**kwargs, _on_iteration=lambda **row: history.append(row))
+    np.testing.assert_allclose([row['density_change'] for row in history], [2.] * 6)
+    np.testing.assert_allclose([row['residual_norm'] for row in history],
+                               [2., 3., 2.55, 3.2475, 2.661375, 3.29761875])
+    with pytest.raises(Exception, match='qsGW') as ad_exc:
+        qsgw_cd_restricted(**kwargs, differentiation=_AD).mo_energy.block_until_ready()
+    for message in (str(exc.value), str(ad_exc.value)):
+        assert 'iterations=6' in message
+        assert 'density_residual=2.000e+00' in message
+        assert 'energy_residual=7.208e-01' in message
+        assert 'fock_residual=3.298e+00' in message
+        assert 'isolated orbital spectrum required' not in message
+
+
+def test_qsgw_bse_singlet_response_matches_reconverged_fd():
+    from gradscf import bse
+
+    kw = _inputs()
+    kw.pop('fock_matrix')
+    kw.pop('density_matrix')
+    kw['tol_density'] = 1e-11
+    space = bse.make_bse_space(2, 1)
+    cfg = bse.BSEConfig(solver='dense', nroots=1, tda=False,
+                        conv_tol=1e-11, adjoint_tol=1e-11)
+    dipole = jnp.array([[[.3, .8], [.8, -.6]],
+                        [[.1, -.4], [-.4, .2]],
+                        [[-.2, .5], [.5, .1]]])
+
+    def run(t, config):
+        hcore = kw['hcore_matrix'] + t * jnp.array([[.1, .2], [.2, -.03]])
+        qp = qsgw_cd_restricted(**{**kw, 'hcore_matrix': hcore}, differentiation=config)
+        c = qp.mo_coeff
+        excited = bse.run_bse(qp.mo_energy, qp.screening_energy, c.T @ kw['df_factors'] @ c,
+                              space, config=cfg)
+        strength = bse.oscillator_strengths(excited, c.T @ dipole @ c, space)[0]
+        observables = jnp.array([excited.excitation_energies[0], strength])
+        return observables, qp.converged & excited.response_valid[0]
+
+    primal, valid = jax.jit(lambda t: run(t, _AD))(0.)
+    eager, ok = run(0., None)
+    assert valid and ok
+    np.testing.assert_allclose(primal, eager, atol=2e-10, rtol=0)
+    step = 1e-4
+    # Reconverge both displaced calculations with the independent eager loop.
+    plus, plus_ok = run(step, None)
+    minus, minus_ok = run(-step, None)
+    assert plus_ok and minus_ok
+    fd = (plus - minus) / (2 * step)
+    tangent = jax.jit(lambda t: jax.jvp(lambda x: run(x, _AD)[0], (t,), (1.,))[1])(0.)
+    assert jnp.all(jnp.abs(fd) > 1e-6)
+    np.testing.assert_allclose(tangent, fd, atol=3e-8, rtol=3e-5)
+    weights = jnp.array([.4, -.7])
+    grad = jax.jit(jax.grad(lambda t: weights @ run(t, _AD)[0]))(0.)
+    np.testing.assert_allclose(grad, weights @ fd, atol=3e-8, rtol=3e-5)
+
+
+@pytest.mark.parametrize("jit", [False, True], ids=["eager", "jit"])
+def test_qsgw_nonfinite_spectrum_cannot_diagnose_a_small_gap(jit):
+    def solve(hcore):
+        return qsgw_cd_restricted(
+            mo_energy=jnp.array([-.4, .6]), mo_coeff=jnp.eye(2), nocc=1,
+            df_factors=jnp.zeros((1, 2, 2)), hcore_matrix=hcore,
+            nw=4, max_iter=1, differentiation=_AD,
+        ).mo_energy
+
+    with pytest.raises(Exception, match="nonfinite candidate orbital spectrum") as exc:
+        (jax.jit(solve) if jit else solve)(jnp.diag(jnp.array([-.4, jnp.nan]))).block_until_ready()
+    assert "insufficient orbital separation" not in str(exc.value)

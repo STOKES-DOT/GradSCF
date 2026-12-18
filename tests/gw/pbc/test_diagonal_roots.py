@@ -54,8 +54,11 @@ def test_dynamic_diagonal_roots_match_existing_selector_and_reuse_group_size(gro
         actual, sigma = helper(numerical, reference, shift, bands, jnp.asarray(k), guess,
             nk=cache['nk'], linear_config=cache['linear_config'], root_config=config)
         jax.block_until_ready((actual, sigma))
-        for name, left, right in zip(actual._fields, actual, expected):
-            if name in ('converged', 'candidate_count', 'branch_valid'):
+        # Trial records are a nested pytree. Compare every leaf, including
+        # the discrete selection indices and masks, across both entry points.
+        assert jax.tree.structure(actual) == jax.tree.structure(expected)
+        for left, right in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+            if not jnp.issubdtype(left.dtype, jnp.inexact):
                 np.testing.assert_array_equal(left, right)
             else:
                 np.testing.assert_allclose(left, right, atol=2e-11, rtol=2e-11)

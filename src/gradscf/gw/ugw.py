@@ -19,7 +19,7 @@ import numpy as np
 from gradscf.integrals.molecular.factorization import eri_pair_matrix_to_df_factors
 from .._memory import array_device, tree_storage_bytes, workspace_bytes
 from ..scf.reference import as_reference, reference_state_signature, _array_signature
-from .g0w0 import g0w0_cd_unrestricted, _mo_factors, _requested_orbitals
+from .g0w0 import g0w0_cd_unrestricted, _mo_factors, _requested_orbitals, _validate_qp_controls
 from ._iterations import progress_options, run_driver
 
 
@@ -34,6 +34,9 @@ class UGW:
         orbital energies/coefficients, densities and ``h1e``.
     nw, eta:
         Imaginary-grid size and broadening.
+    qp_policy, qp_scan:
+        G0W0 branch selection and optional targeted ``QPScan``, as in
+        :func:`g0w0_cd_unrestricted`. The iterative method remains ``qp_solver``.
     max_memory, screening_config:
         Inherited decimal-MB G0W0 budget and optional shared GMRES config.
         Omit the config for dense screening. density_fit(auxbasis) supplies
@@ -41,11 +44,13 @@ class UGW:
     """
 
     def __init__(self, mf, *, nw: int = 100, eta: float = 1e-3, qp_solver="secant",
+                 qp_policy="nearest_on_shell", qp_scan=None,
                  method="g0w0", max_cycle=20, conv_tol=1e-6, damp=0.,
                  max_memory=None, screening_config=None):
         if getattr(mf, "mo_energy", None) is None:
             raise RuntimeError("UGW requires a converged mean-field object; call mf.kernel() first.")
         self.qp_solver = qp_solver
+        self.qp_policy, self.qp_scan = qp_policy, qp_scan
         self.method, self.max_cycle, self.conv_tol, self.damp = method, max_cycle, conv_tol, damp
         self._scf = mf
         from .._memory import resolve_memory_mb
@@ -79,7 +84,8 @@ class UGW:
         for name in ("rdm1", "h1e", "fock_matrix", "df_factors", "df_factors_lr", "df_omega", "rep_tensor", "dipole_integrals"):
             value = getattr(reference, name, None)
             arrays.append(None if value is None else _array_signature(value))
-        return (self.nw, self.eta, self.qp_solver, self.method, self.max_cycle,
+        return (self.nw, self.eta, self.qp_solver, self.qp_policy, self.qp_scan,
+                self.method, self.max_cycle,
                 self.max_memory, self.screening_config, self.auxbasis,
                 self.conv_tol, self.damp,
                 reference_state_signature(mf, allow_range_separated=True), tuple(arrays))
@@ -201,8 +207,7 @@ class UGW:
             raise ValueError("GW method must be g0w0, evgw or evgw0")
         if self.screening_config is not None and self.method != "g0w0":
             raise NotImplementedError("Explicit dynamic screening configuration currently requires G0W0")
-        if self.method != "g0w0" and self.qp_solver != "secant":
-            raise ValueError("qp_solver selects the G0W0 root, not the evGW outer fixed point")
+        _validate_qp_controls(self.qp_solver, self.qp_policy, self.qp_scan, method=self.method)
         mf = self._scf
         signature = self._source_signature()
         reference = as_reference(mf, allow_range_separated=True)
@@ -238,7 +243,8 @@ class UGW:
                 jnp.asarray(fock), reference.h1e, max_memory=self.max_memory)
         extra = tree_storage_bytes(reference, getattr(mf, "_scf_inputs", None),
             exclude=(df_factors, potential))
-        controls = dict(qp_solver=self.qp_solver, max_memory=self.max_memory,
+        controls = dict(qp_solver=self.qp_solver, qp_policy=self.qp_policy, qp_scan=self.qp_scan,
+            max_memory=self.max_memory,
             screening_config=self.screening_config, reserved_bytes=extra,
             v_mf_matrix=potential) if self.method == "g0w0" else dict(
             max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
