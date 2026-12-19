@@ -7,6 +7,18 @@ interacting Green's function; it is not reconstructed from quasiparticle pole
 occupations. The finite-temperature imaginary-axis formulation follows the
 matrix GW equations described by [Yeh et al., PRB 106, 235104 (2022)](https://arxiv.org/abs/2206.07660).
 
+## Direct four-center interaction
+
+Call `gw.GW(mf, method="scgw", beta=5., nw=8).conventional().run()`
+for a small-system example. The array driver accepts one of `eri`,
+`eri_pair_matrix`, `direct_basis` and `df_factors`. The first three
+representations use a single AO-to-MO transformation and the unwhitened
+Coulomb interaction V in symmetric MO product space. They solve
+`(I - V chi) Wc = V chi V` with a live bubble chi, including both
+orientations of off-diagonal pairs. Uniform and sparse-IR grids share
+this convention. Storage per dielectric matrix scales as O(nmo⁴) and
+the dense solve uses nmo(nmo+1)/2 products. This route is restricted.
+
 ## Equations and conventions
 
 All energies and frequencies are in Ha; beta and imaginary time are in Ha^-1.

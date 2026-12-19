@@ -24,7 +24,13 @@ def test_molecular_gw_bse_matches_molgw(case):
     else:
         mf.run()
     np.testing.assert_allclose(mf.e_tot,case['hf_hartree'],rtol=0,atol=1e-7)
+    # Preserve the reference frequency spacing, including the finer water grid.
+    scan=None
+    if case['method']=='g0w0' and 'sigma_points' in case:
+        points=case['sigma_points']
+        scan=gw.QPScan(half_width=(points//2)*case['sigma_step'], points=points, max_brackets=4)
     obj=gw.GW(mf,nw=case.get('nw',200),eta=1e-5,method=case['method'],max_cycle=100,conv_tol=1e-10,
+              qp_scan=scan,
               g_orbitals=case['g_orbitals'],screening_occupied=case['screening_occupied'],
               screening_virtual=case['screening_virtual']).run(orbs=case['qp_targets'])
     indices=np.array(case['qp_targets'])

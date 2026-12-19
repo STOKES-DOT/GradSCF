@@ -169,7 +169,7 @@ def compare_gaas(bgw_directory, directory, *, screening_cutoff_rydberg=8.,
     bgw_directory, directory = Path(bgw_directory), Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     started = perf_counter()
-    config = ScalarRootConfig(method='hybrid', ftol=1e-9, xtol=1e-9, maxiter=120)
+    config = ScalarRootConfig(method='newton', ftol=1e-9, xtol=1e-9, maxiter=120)
     spectra = {row['band']:row for row in read_sigma(bgw_directory, hartree_to_ev=bgw_hartree_to_ev)
         if row['spin'] == 1 and np.max(abs(row['kpoint_fractional'])) < 1e-10}
     references = {row['band']:row['reference_hartree'] for row in read_eqp(bgw_directory/'eqp0.dat', hartree_to_ev=bgw_hartree_to_ev)

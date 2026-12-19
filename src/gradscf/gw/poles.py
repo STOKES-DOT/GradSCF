@@ -4,6 +4,7 @@ from __future__ import annotations
 from math import isqrt
 import jax
 import jax.numpy as jnp
+from jax.custom_batching import custom_vmap
 from ..solvers.linear import factor_shifted, solve_shifted
 
 
@@ -23,6 +24,13 @@ def _rpa_matrices(mo_energy, b_ov, b_mn, *, eta=None):
     matrix = jnp.diag(gaps**2)+4*(transition.T @ transition)
     coupling = transition.T @ mn.reshape(mn.shape[0], mn.shape[1]**2)
     return matrix, coupling
+
+
+def transition_poles(gaps, matrix, pair):
+    """Real restricted dRPA modes and ordered couplings from OV blocks."""
+    t = 2*jnp.sqrt(gaps)
+    eigenvalues, u = jnp.linalg.eigh(jnp.diag(gaps**2)+t[:, None]*matrix*t)
+    return jnp.sqrt(eigenvalues), (u.T*t) @ pair
 
 
 def rpa_pole_expansion(mo_energy, b_ov, b_mn):
@@ -66,17 +74,80 @@ def rpa_resolvent(mo_energy, b_ov, b_mn, *, eta=0.):
     return dict(model, retarded=retarded, eta=jnp.asarray(eta))
 
 
+@custom_vmap
+def _certified(flags):
+    """A single conservative solve choice across all external QP lanes."""
+    return jnp.all(flags)
+
+
+@_certified.def_vmap
+def _certified_vmap(axis_size, in_batched, flags):
+    # Keeping this predicate unbatched avoids evaluating every dense fallback
+    # under vmap. A single uncertain bound sends all lanes to checked solves.
+    return _certified(flags), False
+
+
+def _projected_contraction(matrix, values, left, right, shifts):
+    """A common shift or one shift per column in a stopped spectral frame."""
+    def action(x):
+        return matrix @ x - shifts*x
+
+    def solve(_, rhs):
+        return rhs / (values[:, None]-shifts)
+
+    x = jax.lax.custom_linear_solve(action, right.astype(jnp.result_type(right, shifts)),
+                                    solve=solve, transpose_solve=solve)
+    return jnp.sum(left*x, axis=0)
+
+
 def _screened_w_resolvent(model, shifts, pairs=None):
+    """Evaluate a whole frequency grid in one spectral projection.
+
+    For X=V Y, P=V^-1 G and Y_i=P_i/(d_i-s), bound the physical residual
+    ||(M-s) X-G||_F by ||V P-G||_F + sum_i ||(MV-VD)_i|| ||Y_i||.
+    The ordinary checked solver handles inconclusive bounds and bad frames.
+    The response uses the full V^-1 M V, including degenerate off-diagonals.
+    """
     coupling, state = model['coupling'], model['factorization']
+    # A failed complex eigenbasis may itself contain NaNs. Zero cotangents
+    # from the unused projection must not contaminate a dense-solve VJP.
+    d = state.values
+    v = jnp.where(state.spectral_valid, state.vectors, 0.)
+    inv = (v.T if state.inverse_vectors is None
+           else jnp.where(state.spectral_valid, state.inverse_vectors, 0.))
+    right = inv @ coupling
+    left = right if state.inverse_vectors is None else v.T @ coupling
+    mv = state.matrix @ v
+    defect = jnp.linalg.norm(mv-v*d, axis=0)
+    error = v @ right-coupling
+    if pairs is None:
+        estimate = (jnp.linalg.norm(error)
+                    + (1/jnp.abs(d-shifts[:, None])) @ (defect*jnp.linalg.norm(right, axis=1)))
+        scale = jnp.linalg.norm(coupling)
+    else:
+        # Each shift requests just one column of the MO-pair quadratic form.
+        estimate = (jnp.linalg.norm(error, axis=0)[pairs]
+                    + defect @ jnp.abs(right[:, pairs]/(d[:, None]-shifts)))
+        scale = jnp.linalg.norm(coupling, axis=0)[pairs]
+    valid = _certified(state.spectral_valid & jnp.isfinite(estimate)
+                       & (estimate <= 1e-13 + 1e-11*scale))
+
+    def projected():
+        matrix = inv @ mv
+        if pairs is not None:
+            return _projected_contraction(matrix, d, left[:, pairs], right[:, pairs], shifts)
+        return jax.vmap(lambda s: _projected_contraction(matrix, d, left, right, s))(shifts)
+
+    def checked():
+        def one(s, b):
+            return jnp.sum(b*solve_shifted(state, b, s), axis=0)
+        if pairs is not None:
+            return jax.lax.map(lambda args: one(*args), (shifts, coupling[:, pairs].T))
+        return jax.lax.map(lambda s: one(s, coupling), shifts)
+
+    flat = -4*jax.lax.cond(valid, projected, checked)
     if pairs is not None:
-        # One specified MO pair per frequency: no all-pairs response tensor.
-        rhs = coupling[:, pairs].T
-        def one(shift, b):
-            return -4*jnp.sum(b*solve_shifted(state, b, shift))
-        return jax.vmap(one)(shifts, rhs)
-    def one(shift):
-        return -4*jnp.sum(coupling*solve_shifted(state, coupling, shift), axis=0)
-    flat = jax.vmap(one)(shifts)
+        return flat
     nmo = isqrt(coupling.shape[1])
     return flat.reshape((shifts.shape[0], nmo, nmo))
 
@@ -114,22 +185,9 @@ def spin_retarded_resolvent(channels, vertices, eta):
     return state.spectral_valid, tuple(project(v) for v in vertices)
 
 
-def _spin_resolvent_pairs(model, shifts, pairs):
-    # One shift per intermediate G orbital. The transformed primal action
-    # is diagonal. Its JVP and transpose use the original matrix equation.
-    def action(x):
-        return model["projected_matrix"] @ x - shifts*x
-
-    def solve(_, rhs):
-        return rhs / (model["values"][:, None]-shifts)
-
-    x = jax.lax.custom_linear_solve(action, model["coupling"][:, pairs],
-                                   solve=solve, transpose_solve=solve)
-    return -jnp.sum(model["dual"][:, pairs]*x, axis=0)
-
-
 def screened_w_real_resolvent(model, frequencies, *, pairs=None):
     shifts = (jnp.asarray(frequencies)+1j*model['eta'])**2
     if "projected_matrix" in model:
-        return _spin_resolvent_pairs(model, shifts, pairs)
+        return -_projected_contraction(model["projected_matrix"], model["values"],
+                                       model["dual"][:, pairs], model["coupling"][:, pairs], shifts)
     return _screened_w_resolvent(model['retarded'], shifts, pairs)

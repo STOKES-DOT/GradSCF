@@ -1,4 +1,4 @@
-"""Host-only eta=0 pole seeds, using the existing shared Hermitian solver.
+"""Host-only eta=0 pole seeds from Hermitian or scalar secular solves.
 
 This numerical branch selection is not a differentiable observable. It does
 not replace the finite-eta CD equation or certify its global maximum-Z root.
@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from gradscf._memory import DEFAULT_MAX_MEMORY_MB, workspace_bytes
 from gradscf.solvers import EigenResponseConfig, EigenSolverConfig, solve_hermitian
 
 
@@ -49,6 +50,59 @@ def _real_array(name, value):
     return array.astype(np.float64, copy=False)
 
 
+def _pole_inputs(base_energy, mo_energy, nocc, poles, couplings, orbs,
+                 limit, gap_tol, weight_tol, *, secular=False):
+    arguments = (base_energy, mo_energy, nocc, poles, couplings, orbs,
+                 limit, gap_tol, weight_tol)
+    if any(isinstance(value, jax.core.Tracer) for value in jax.tree.leaves(arguments)):
+        raise TypeError("pole_seeds is host-only; construct numerical seeds outside JIT and AD")
+    if not jax.config.x64_enabled:
+        raise ValueError("pole_seeds requires JAX float64 enabled")
+    if secular:
+        # Charge the supplied expansion and linear scratch before host transfer.
+        n = np.size(mo_energy)
+        words = 2*np.size(couplings) + 48*n*np.size(poles) + 12*n
+        if 8*words > workspace_bytes(limit, device="cpu"):
+            raise ValueError("Secular seeds exceed max_memory")
+    base = _real_array("base_energy", base_energy)
+    energy = _real_array("mo_energy", mo_energy)
+    omega = _real_array("poles", poles)
+    coupling = np.asarray(couplings)
+    if base.ndim != 1 or base.size < 2:
+        raise ValueError("base_energy must have shape (nmo,) with nmo >= 2")
+    if energy.shape != base.shape:
+        raise ValueError("mo_energy must have the same (nmo,) shape as base_energy")
+    nmo = base.size
+    if not isinstance(nocc, Integral) or isinstance(nocc, bool) or not 0 < nocc < nmo:
+        raise ValueError("nocc must be an integer with nonempty occupied and virtual spaces")
+    if omega.ndim != 1 or not omega.size or np.any(omega <= 0):
+        raise ValueError("poles must be a nonempty vector of positive frequencies")
+    if coupling.shape != (omega.size, nmo, nmo):
+        raise ValueError("couplings must have shape (npole,nmo,nmo)")
+    # Validate one panel at a time without a second (npole,nmo,nmo) tensor.
+    scale, asymmetry = 1., 0.
+    for p in range(nmo):
+        left = _real_array("couplings", coupling[:, :, p])
+        right = _real_array("couplings", coupling[:, p, :])
+        scale = max(scale, float(np.max(abs(left))))
+        asymmetry = max(asymmetry, float(np.max(abs(left-right))))
+    if asymmetry > 64*np.finfo(np.float64).eps*scale:
+        raise ValueError("couplings must be symmetric in their real MO-pair indices")
+    for name, value in (("gap_tol", gap_tol), ("weight_tol", weight_tol)):
+        if not isinstance(value, Real) or isinstance(value, bool) or not np.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be positive and finite")
+    try:
+        selected = tuple(range(nmo)) if orbs is None else tuple(orbs)
+    except TypeError as error:
+        raise ValueError("orbs must contain distinct in-range integer indices") from error
+    if (not selected or any(not isinstance(p, Integral) or isinstance(p, bool)
+                            or not 0 <= p < nmo for p in selected)
+            or len(set(selected)) != len(selected)):
+        raise ValueError("orbs must contain distinct in-range integer indices")
+    selected = tuple(map(int, selected))
+    return base, energy, omega, coupling, selected
+
+
 def pole_seeds(base_energy, mo_energy, nocc, poles, couplings, *, orbs=None,
                max_dense=2048, gap_tol=1e-10, weight_tol=1e-8):
     """Select isolated largest-weight groups of a real restricted eta=0 model.
@@ -75,44 +129,12 @@ def pole_seeds(base_energy, mo_energy, nocc, poles, couplings, *, orbs=None,
     eta, geometry continuation, open shells and periodic systems need their
     own validation. Individual canonical MO branches are assumed defined.
     """
-    arguments = (base_energy, mo_energy, nocc, poles, couplings, orbs,
-                 max_dense, gap_tol, weight_tol)
-    if any(isinstance(value, jax.core.Tracer) for value in jax.tree.leaves(arguments)):
-        raise TypeError("pole_seeds is host-only; construct numerical seeds outside JIT and AD")
-    if not jax.config.x64_enabled:
-        raise ValueError("pole_seeds requires JAX float64 enabled")
-    base = _real_array("base_energy", base_energy)
-    energy = _real_array("mo_energy", mo_energy)
-    omega = _real_array("poles", poles)
-    coupling = _real_array("couplings", couplings)
-    if base.ndim != 1 or base.size < 2:
-        raise ValueError("base_energy must have shape (nmo,) with nmo >= 2")
-    if energy.shape != base.shape:
-        raise ValueError("mo_energy must have the same (nmo,) shape as base_energy")
+    base, energy, omega, coupling, selected = _pole_inputs(
+        base_energy, mo_energy, nocc, poles, couplings, orbs, max_dense, gap_tol, weight_tol)
     nmo = base.size
-    if not isinstance(nocc, Integral) or isinstance(nocc, bool) or not 0 < nocc < nmo:
-        raise ValueError("nocc must be an integer with nonempty occupied and virtual spaces")
-    if omega.ndim != 1 or not omega.size or np.any(omega <= 0):
-        raise ValueError("poles must be a nonempty vector of positive frequencies")
-    if coupling.shape != (omega.size, nmo, nmo):
-        raise ValueError("couplings must have shape (npole,nmo,nmo)")
-    symmetry_tol = 64*np.finfo(np.float64).eps*max(1., float(np.max(abs(coupling))))
-    if np.max(abs(coupling-coupling.swapaxes(1, 2))) > symmetry_tol:
-        raise ValueError("couplings must be symmetric in their real MO-pair indices")
+    coupling = coupling.astype(np.float64, copy=False)
     if not isinstance(max_dense, Integral) or isinstance(max_dense, bool) or max_dense < 1:
         raise ValueError("max_dense must be a positive integer")
-    for name, value in (("gap_tol", gap_tol), ("weight_tol", weight_tol)):
-        if not isinstance(value, Real) or isinstance(value, bool) or not np.isfinite(value) or value <= 0:
-            raise ValueError(f"{name} must be positive and finite")
-    try:
-        selected = tuple(range(nmo)) if orbs is None else tuple(orbs)
-    except TypeError as error:
-        raise ValueError("orbs must contain distinct in-range integer indices") from error
-    if (not selected or any(not isinstance(p, Integral) or isinstance(p, bool)
-                            or not 0 <= p < nmo for p in selected)
-            or len(set(selected)) != len(selected)):
-        raise ValueError("orbs must contain distinct in-range integer indices")
-    selected = tuple(map(int, selected))
     dimension = 1+omega.size*nmo
     if dimension > max_dense:
         raise ValueError(f"Pole arrowhead dimension {dimension} exceeds max_dense={max_dense}")
@@ -157,4 +179,54 @@ def pole_seeds(base_energy, mo_energy, nocc, poles, couplings, *, orbs=None,
     return PoleSeedResult(selected, seeds, weights, candidates, weight_gap, pole_gap, residuals, valid)
 
 
-__all__ = ["PoleCandidates", "PoleSeedResult", "pole_seeds"]
+class DominantPoleSeedResult(NamedTuple):
+    """Host seeds in requested orbital order, with NaN for rejected roots.
+
+    weight_gap is a conservative lower estimate against all competing groups.
+    residual_norms and pole_gap (Ha) refer to the selected root alone.
+    intervals_solved counts intervals examined, including any too close
+    to a pole to resolve on a float64 grid.
+    """
+    orbs: tuple[int, ...]
+    seeds: np.ndarray
+    weights: np.ndarray
+    weight_gap: np.ndarray
+    pole_gap: np.ndarray
+    residual_norms: np.ndarray
+    valid: np.ndarray
+    intervals_solved: np.ndarray
+
+
+def dominant_pole_seeds(base_energy, mo_energy, nocc, poles, couplings, *, orbs=None,
+                        gap_tol=1e-10, weight_tol=1e-8, max_memory=DEFAULT_MAX_MEMORY_MB):
+    """Find isolated dominant eta=0 roots from explicit real RPA pole data.
+
+    Same vertex convention as pole_seeds. Only an isolated winner is sought.
+    Working storage is linear in the bath length per orbital, in addition to
+    the supplied pole expansion. The worst case still visits every interval.
+    Dense RPA data preparation is outside this helper. The memory estimate
+    includes input conversion, validation and scalar-solver scratch.
+    Use the returned valid seeds to initialize a fresh finite-eta CD solve.
+    As for pole_seeds, JAX float64 is required and tracers are rejected.
+    """
+    from ._secular import dominant_root
+
+    base, energy, omega, coupling, selected = _pole_inputs(
+        base_energy, mo_energy, nocc, poles, couplings, orbs,
+        max_memory, gap_tol, weight_tol, secular=True)
+    signs = np.where(np.arange(base.size) < nocc, -1., 1.)
+    bath = (energy[None, :] + omega[:, None] * signs).ravel()
+    if not np.isfinite(bath).all():
+        raise ValueError("Nonfinite bath energies")
+    distinct, index = np.unique(bath, return_inverse=True)
+    scale = np.sqrt(2.) * np.sqrt(omega)[:, None]
+    results = []
+    for p in selected:
+        vertices = coupling[:, :, p].astype(np.float64, copy=False) / scale
+        results.append(dominant_root(base[p], distinct, index, vertices.ravel(),
+                                     gap_tol, weight_tol))
+    return DominantPoleSeedResult(selected, *map(np.asarray, zip(*results)))
+
+
+__all__ = ["PoleCandidates", "PoleSeedResult", "pole_seeds",
+           "DominantPoleSeedResult", "dominant_pole_seeds"]

@@ -6,6 +6,50 @@ import pytest
 from gradscf.solvers import solve_linear, LinearSolverConfig
 
 
+def test_vmapped_adjoint_skips_retries_when_all_rhs_converged(monkeypatch):
+    from importlib import import_module
+
+    module = import_module("gradscf.solvers.linear.gmres")
+    attempts = []
+    diagonal = jnp.arange(1., 6.)
+
+    def exact(operator, value, **kwargs):
+        jax.debug.callback(lambda: attempts.append(kwargs["solve_method"]), ordered=True)
+        return value / diagonal, 0
+
+    monkeypatch.setattr(module, "gmres", exact)
+    columns = jnp.stack([diagonal, 2. * diagonal, jnp.zeros_like(diagonal)])
+    _, pullback = jax.vjp(
+        lambda b: solve_linear(jnp.diag(diagonal), b).solution, diagonal)
+    jax.effects_barrier()
+    attempts.clear()
+    result, = jax.block_until_ready(jax.jit(jax.vmap(pullback))(columns))
+    jax.effects_barrier()
+    np.testing.assert_allclose(result, columns / diagonal)
+    assert attempts == ["incremental"]
+
+
+def test_vmapped_gmres_preserves_accepted_lanes_during_recovery(monkeypatch):
+    from importlib import import_module
+
+    module = import_module("gradscf.solvers.linear.gmres")
+
+    def probe(operator, value, *, solve_method, **kwargs):
+        if solve_method == "incremental":
+            # Accept the first RHS with a small residual, force a retry for
+            # the second. Replacing both lanes would change the first result.
+            return value + jnp.where(value[0] > 0., 1e-10, 1.), 0
+        return value, 0
+
+    monkeypatch.setattr(module, "gmres", probe)
+    rows = jnp.array([[1., 0.], [-1., .3], [0., 0.]])
+    solve = lambda rhs: module.gmres_solve(
+        lambda x: x, rhs, rtol=1e-8, atol=0., restart=2, maxiter=4, record_attempts=True)
+    actual, (counts, _) = jax.jit(jax.vmap(solve))(rows)
+    np.testing.assert_array_equal(counts, [1, 2, 0])
+    np.testing.assert_array_equal(actual, rows.at[0].add(1e-10))
+
+
 @pytest.mark.parametrize('scale',[1.,1e-10])
 def test_gmres_early_exit_retains_requested_accuracy(scale):
     diagonal = jnp.linspace(1.,229.,343)

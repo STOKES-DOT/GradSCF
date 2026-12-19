@@ -9,11 +9,13 @@ def gmres_solve(matvec, rhs, *, rtol, atol, maxiter, restart, preconditioner=Non
     # Keep scaling in the opaque numerical solve, not the differentiated map.
     scale = jnp.max(jnp.abs(rhs))
     def nonzero(_):
-        scaled_rhs = rhs / scale
+        # Under vmap the nonzero branch can also see zero RHS lanes.
+        divisor = jnp.where(scale > 0, scale, 1.)
+        scaled_rhs = rhs / divisor
         # Leave room for rounding in response operators and scaling recovery.
         # The caller's true-residual acceptance tolerance remains unchanged.
-        solve_rtol, solve_atol = .1 * rtol, .1 * atol / scale
-        target = atol/scale + rtol*jnp.linalg.norm(scaled_rhs)
+        solve_rtol, solve_atol = .1 * rtol, .1 * atol / divisor
+        target = atol/divisor + rtol*jnp.linalg.norm(scaled_rhs)
 
         def attempt(best, method, iterations):
             previous, previous_norm = best[:2]
@@ -32,14 +34,16 @@ def gmres_solve(matvec, rhs, *, rtol, atol, maxiter, restart, preconditioner=Non
             index, norms = best[2:]
             return (*selected, index + 1, norms.at[index].set(norm * scale))
 
-        def accepted(best):
-            return jnp.isfinite(best[1]) & (best[1] <= target)
-
-        def retry(best):
-            best = attempt(best, "batched", maxiter)
-            # Retain the full incremental recovery budget if batched fails.
-            return jax.lax.cond(accepted(best), lambda value: value,
-                lambda value: attempt(value, "incremental", maxiter), best)
+        def retry(best, method):
+            # vmap of cond evaluates both branches, even when every RHS has
+            # converged. A zero-or-one iteration loop skips the whole retry
+            # and preserves accepted lanes when only part of a batch fails.
+            accepted = jnp.isfinite(best[1]) & (best[1] <= target)
+            return jax.lax.while_loop(
+                lambda state: state[0],
+                lambda state: (False, attempt(state[1], method, maxiter)),
+                ((scale > 0) & ~accepted, best),
+            )[1]
 
         # This predicate stays inside checked_linear_solve's opaque numerical
         # solve. Its differentiated operator remains linear, including VJPs.
@@ -48,7 +52,7 @@ def gmres_solve(matvec, rhs, *, rtol, atol, maxiter, restart, preconditioner=Non
             invalid += (jnp.int32(0), jnp.zeros(3, rhs.real.dtype))
         # A short probe avoids spending every restart on a stalled QR path.
         best = attempt(invalid, "incremental", min(maxiter, 2))
-        final = jax.lax.cond(accepted(best), lambda value: value, retry, best)
+        final = retry(retry(best, "batched"), "incremental")
         result = final[0] * scale
         return (result, final[2:]) if record_attempts else result
 

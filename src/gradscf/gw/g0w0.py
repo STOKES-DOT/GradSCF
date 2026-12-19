@@ -32,6 +32,7 @@ References
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 
 from collections.abc import Sequence
@@ -47,29 +48,58 @@ from gradscf.integrals.molecular.jk import build_j_from_df, build_jk_from_df
 from .freq import scaled_legendre_grid
 from .polarizability import rho_response_iw
 from .qp import (
-    QPCandidates, QPScan, _df_dw_batch, qp_residual_batch, sigma_cd_batch,
-    solve_qp_batch, validate_qp_selection,
+    QPCandidates, QPScan, SecularPath, _df_dw_batch, qp_residual_batch, sigma_cd_batch,
+    resolve_qp_method, solve_qp_batch, validate_qp_selection,
 )
 from .screened import screened_w_imag_axis
+from .self_energy import _response_solve_one
 from .poles import (
     rpa_resolvent,
     screened_w_imag_resolvent,
 )
 from .types import GWResult
+from ._graphical import GraphicalRoots, diagnostic_bytes, grid_options, grid_workspace
 from .._memory import DEFAULT_MAX_MEMORY_MB, array_storage_bytes
 
 
-def _validate_qp_controls(qp_solver, qp_policy, qp_scan, *, method="g0w0",
-                          linearized=False, evaluate_only=False):
-    if qp_solver not in {"secant", "newton", "hybrid"}:
-        raise ValueError("qp_solver must be secant, newton or hybrid")
+def _graphical_batch(solver, coefficients, screening_config):
+    """Use the device planner for dense GPU residue solves on the default path."""
+    from .._memory import array_device
+    from ._retarded import RetardedBatch
+
+    if solver == "graphical" and screening_config is None:
+        device = array_device(coefficients)
+        if getattr(device, "platform", None) == "gpu":
+            # A short G spectrum leaves much of a wide batch padded as
+            # Newton lanes converge. Bound the width before memory planning.
+            nmo = int(coefficients.shape[-1])
+            return RetardedBatch(1 << min(5, max(0, nmo.bit_length()-1)))
+    return None
+
+
+def _validate_qp_controls(qp_solver, qp_policy, qp_scan, *, eta, method="g0w0",
+                          linearized=False, evaluate_only=False, qp_initial=None):
+    """Resolve a solver only for a nonlinear molecular G0W0 calculation."""
     validate_qp_selection(qp_policy, qp_scan)
-    if qp_solver == "secant" and qp_policy == "nearest_on_shell" and qp_scan is None:
-        return
-    if method != "g0w0":
-        raise ValueError("qp_solver, qp_policy and qp_scan apply to G0W0, not outer iterations")
-    if linearized or evaluate_only:
+    if method != "g0w0" or linearized or evaluate_only:
+        if qp_solver is None and qp_policy == "nearest_on_shell" and qp_scan is None:
+            return None
+        if method != "g0w0":
+            raise ValueError("qp_solver, qp_policy and qp_scan apply to G0W0, not outer iterations")
         raise ValueError("qp_solver, qp_policy and qp_scan require a nonlinear QP solve")
+
+    solver = resolve_qp_method(qp_solver, qp_initial)
+    if solver == "graphical":
+        grid_options(qp_scan)
+        # A traced width is checked by the grid validity mask on device.
+        if (eta is None or jnp.ndim(eta) or jnp.iscomplexobj(eta)
+                or (not isinstance(eta, jax.core.Tracer) and not 0 < float(eta) < float("inf"))):
+            raise ValueError("graphical requires finite positive real eta")
+    elif (solver == "secular" or isinstance(solver, SecularPath)) and qp_scan is not None:
+        raise ValueError("secular selects its own anchor and cannot use qp_scan")
+    if qp_initial is not None and solver != "newton":
+        raise ValueError("Only newton accepts qp_initial for local continuation")
+    return solver
 
 
 def _candidate_spectrum(candidates: QPCandidates, orbs, nmo: int) -> QPCandidates:
@@ -176,7 +206,7 @@ def _qp_loop(
     nocc: int,
     orbs: Sequence[int],
     diff_mode: str,
-    qp_solver: str = "secant",
+    qp_solver: str | SecularPath | None = None,
     qp_policy: str = "nearest_on_shell",
     qp_scan: QPScan | None = None,
     conjugate: bool = False,
@@ -196,7 +226,9 @@ def _qp_loop(
     qp_tol=1e-6,
     prepared=None,
     execution_plan=None,
+    spin_frame=None,
     transition=None,
+    max_memory=DEFAULT_MAX_MEMORY_MB,
 ) -> tuple[Array, ...]:
     """Solve the QP equation for every orbital in ``orbs`` (one spin channel).
 
@@ -222,6 +254,10 @@ def _qp_loop(
     if transition is not None:
         shared["transition"] = transition
     if execution_plan is not None:
+        if spin_frame is None and qp_solver == "graphical" and len(orbs) < e_mf.size:
+            # The packed search and its restored MO-order output can coexist.
+            extra = diagnostic_bytes(e_mf.size, grid_options(qp_scan)[2])
+            execution_plan = replace(execution_plan, resident_bytes=execution_plan.resident_bytes+extra)
         shared["execution_plan"] = execution_plan
     if q0 is not None:
         shared["q0"] = q0
@@ -256,6 +292,16 @@ def _qp_loop(
     if prepared is not None and "wmn_static" in prepared:
         signs = jnp.where(jnp.arange(mo_energy.size) < nocc, -1., 1.)
         shared["occupation_sign"] = signs if g_orbitals is None else signs[gi]
+    if spin_frame is not None:
+        # The joint charge response has already planned both spin lanes.
+        # A budget miss keeps both on the original CD path.
+        shared.update(spin_frame)
+    elif (qp_solver == "graphical" and execution_plan is not None
+            and (execution_plan.retarded_batch_size or execution_plan.real_axis_config is None
+                 or getattr(execution_plan.real_axis_config, "method", None) == "direct")
+            and resolvent_data is None and "wmn_static" in stacked and not conjugate and q0 is None):
+        from ._shifted_cd import prepare_shifts
+        shared, stacked = prepare_shifts(shared, stacked, qp_scan)
     occupied = jnp.asarray([p < nocc for p in orbs])
     omega0 = mo_energy[jnp.asarray(orbs)]
     e_base = e_mf[jnp.asarray(orbs)]
@@ -283,7 +329,7 @@ def _qp_loop(
             method=qp_solver,
             policy=qp_policy,
             root_scan=qp_scan,
-            tol=qp_tol,
+            tol=qp_tol, max_memory=max_memory,
             initial_guess=None if qp_initial is None else jnp.asarray(qp_initial)[jnp.asarray(orbs)],
             return_diagnostics=True,
         )
@@ -291,7 +337,22 @@ def _qp_loop(
     # Compute the same observables and status eagerly and under transforms.
     # In particular, sigma_qp is evaluated at the returned QP energies,
     # including when a linearized update moves away from its expansion point.
-    sig_roots = sigma_cd_batch(roots, shared, stacked)
+    on_shell = stacked
+    if (evaluate_only and prepared is not None
+            and execution_plan is not None and execution_plan.shared_own_poles
+            and not conjugate and q0 is None and "wmn_static" in stacked
+            and g_orbitals is not None and tuple(orbs) == tuple(g_orbitals)):
+        # Only these frequencies are identically zero as the G spectrum
+        # moves. Partial derivatives w.r.t. external omega below must still
+        # use the original independent probes, including the finite eta.
+        left = jnp.diagonal(stacked["b_pm"], axis1=0, axis2=2)
+        right = jnp.diagonal(stacked["b_mp"], axis1=0, axis2=2)
+        action = _response_solve_one(jnp.zeros((), dtype=roots.dtype), channels,
+            shared["eta"], right.shape[0], jnp.complex128, False, right=right,
+            config=execution_plan.real_axis_config)
+        on_shell = dict(stacked, own_projection=jnp.sum(left * action, axis=0))
+    point = None if linearized or evaluate_only else diagnostics.cd_point
+    sig_roots = point[0] if point is not None else sigma_cd_batch(roots, shared, on_shell)
     residual = roots - e_base - jnp.real(sig_roots) - dv
     if linearized or evaluate_only:
         done = jnp.isfinite(roots) & (jnp.abs(residual) < qp_tol)
@@ -342,6 +403,9 @@ def _qp_loop(
     # stack scalar diagnostics directly. Trial records are molecular only.
     if nonlinear and not conjugate:
         details["qp_candidates"] = _candidate_spectrum(diagnostics.candidates, orbs, e_mf.size)
+        if diagnostics.anchor is not None:
+            key = "qp_graphical" if isinstance(diagnostics.anchor, GraphicalRoots) else "qp_anchor"
+            details[key] = _candidate_spectrum(diagnostics.anchor, orbs, e_mf.size)
     return (*result, weights, details)
 
 
@@ -352,6 +416,7 @@ _run_selected_qp_loop = jax.jit(
     static_argnames=(
         "nocc", "orbs", "diff_mode", "qp_solver", "qp_policy", "qp_scan", "conjugate",
         "linearized", "evaluate_only", "g_orbitals", "return_weight", "return_diagnostics", "qp_tol",
+        "max_memory",
     ),
 )
 
@@ -369,7 +434,7 @@ def g0w0_cd_restricted(
     eta: float = 1e-3,
     orbs: Sequence[int] | None = None,
     diff_mode: str = "implicit",
-    qp_solver: str = "secant",
+    qp_solver: str | SecularPath | None = None,
     qp_policy: str = "nearest_on_shell",
     qp_scan: QPScan | None = None,
     mo_energy_poles: Array | None = None,
@@ -444,16 +509,18 @@ def g0w0_cd_restricted(
         vertices; full/cached RPA references keep full MO-pair data under
         their separate budget preflight.
     qp_solver:
-        Nonlinear forward root method: secant, newton or hybrid. Alternative
-        methods require a nonlinear solve, not linearized/evaluate-only mode.
+        The default graphical solver ranks finite-width crossings and
+        corrects the selected root in CD. It requires positive eta. A supplied
+        qp_initial requests local Newton continuation. Explicit choices are
+        graphical, newton, secular and SecularPath.
     qp_policy:
-        Rank converged candidates by distance to the on-shell energy
+        Newton ranks converged candidates by distance to the on-shell energy
         ("nearest_on_shell", default) or by local Z ("largest_weight").
         Only tested roots enter the ranking. An explicit continuation
         target in ``qp_initial`` takes precedence.
     qp_scan:
-        Optional ``QPScan`` for an additional bounded search on difficult
-        orbitals. Like ``qp_policy``, this is a static argument under JIT.
+        Optional ``QPScan`` to override the graphical grid or request an
+        additional Newton search. Like ``qp_policy``, this is static under JIT.
     qp_initial:
         Optional real ``(nmo,)`` initial QP energies for a nonlinear solve.
         Selected entries seed the requested roots without altering G/W or the
@@ -478,8 +545,8 @@ def g0w0_cd_restricted(
         Optional shared GMRES configuration. Omit for dense screening;
         explicit direct or cached-RPA combinations are rejected clearly.
     retarded_config:
-        Optional matrix-free GMRES for real-axis residues only. With this
-        option the imaginary-axis solver can use direct or imaginary-time screening.
+        Optional matrix-free GMRES or RetardedBatch for dense panels of
+        real-axis residues. The imaginary solver is configured independently.
     iw_time_grid:
         Optional fixed positive-frequency imaginary-time fit for the direct
         molecular RI path. The static and retarded CD conventions remain live.
@@ -492,8 +559,9 @@ def g0w0_cd_restricted(
     -------
     :class:`gradscf.gw.types.GWResult`
     """
-    _validate_qp_controls(qp_solver, qp_policy, qp_scan,
-                          linearized=linearized, evaluate_only=evaluate_only)
+    qp_solver = _validate_qp_controls(qp_solver, qp_policy, qp_scan, eta=eta,
+                                      linearized=linearized, evaluate_only=evaluate_only,
+                                      qp_initial=qp_initial)
     if not isfinite(qp_tol) or qp_tol <= 0:
         raise ValueError("qp_tol must be positive and finite")
     if qp_initial is not None:
@@ -504,8 +572,8 @@ def g0w0_cd_restricted(
             raise ValueError("qp_initial requires a nonlinear QP solve")
     streamed = df_factors is None and _preparation is not None and "vertices" in _preparation
     if df_factors is None and not streamed:
-        if iw_time_grid is not None or retarded_config is not None:
-            raise NotImplementedError("Separate CD screening requires selected molecular RI vertices")
+        if iw_time_grid is not None:
+            raise NotImplementedError("Imaginary-time screening requires selected molecular RI vertices")
         if resolvent_expansion or any(x is not None for x in (wmn_fixed, wmn_static_fixed, resolvent_data_fixed)):
             raise NotImplementedError("Conventional four-center GW does not accept factor-based cached/resolvent screening")
         from .conventional import g0w0_conventional
@@ -520,7 +588,7 @@ def g0w0_cd_restricted(
             evaluate_only=evaluate_only, qp_initial=qp_initial, qp_tol=qp_tol,
             max_memory=max_memory, reserved_bytes=reserved_bytes,
             screening_config=screening_config, v_mf_matrix=v_mf_matrix,
-            _preparation=_preparation)
+            retarded_config=retarded_config, _preparation=_preparation)
     if any(x is not None for x in (eri, eri_pair_matrix, direct_basis)):
         raise ValueError("Supply exactly one integral representation")
     mo_energy = jnp.asarray(mo_energy, dtype=jnp.float64)
@@ -546,6 +614,8 @@ def g0w0_cd_restricted(
     oi_array, va_array = jnp.asarray(oi, dtype=jnp.int32), jnp.asarray(va, dtype=jnp.int32)
     full_screening = (resolvent_expansion or resolvent_data_fixed is not None
                       or wmn_fixed is not None or wmn_static_fixed is not None)
+    if full_screening and isinstance(qp_solver, SecularPath):
+        raise ValueError("SecularPath requires direct CD without a fixed resolvent")
     if streamed and full_screening:
         raise ValueError("Streamed selected RI requires the direct selected-window screening path")
     selected = not (full_screening or (not streamed and jnp.iscomplexobj(df_factors)))
@@ -553,6 +623,8 @@ def g0w0_cd_restricted(
         raise ValueError("Separate CD screening requires the direct selected-window path")
     prepared = None
     if selected:
+        if retarded_config is None and _preparation is None:
+            retarded_config = _graphical_batch(qp_solver, mo_coeff, screening_config)
         from .integrals import prepare_restricted, screen_restricted
         data = _preparation if _preparation is not None else prepare_restricted(
             df_factors, mo_coeff, mo_energy, nocc=nocc, orbs=orbs, g_orbitals=gi,
@@ -573,6 +645,14 @@ def g0w0_cd_restricted(
         needed = full_gw_working_bytes(df_factors.shape[0], nmo, nw,
             transitions=len(oi)*len(va) if resolvent_expansion or resolvent_data_fixed is not None else None,
             screening_size=len(oi)*len(va))
+        if qp_solver == "graphical":
+            _, points, keep = grid_options(qp_scan)
+            needed += grid_workspace(points, len(oi)*len(va)*len(gi), len(orbs), keep)
+            if len(orbs) < nmo:
+                needed += diagnostic_bytes(nmo, keep)
+        if qp_solver in ("secular", "graphical") and gi:
+            from ._qp_anchor import anchor_workspace
+            needed += anchor_workspace(len(oi)*len(va), df_factors.shape[0], len(gi))
         if needed > available:
             raise ValueError("Full/resolvent GW forward workspace exceeds max_memory; use selected direct/GMRES screening")
         b_mn = _mo_factors(df_factors, mo_coeff, max_memory=max_memory)
@@ -655,7 +735,7 @@ def g0w0_cd_restricted(
         wmn_static=wmn_static,
         resolvent_data=resolvent_data,
         qp_initial=qp_initial,
-        qp_tol=float(qp_tol),
+        qp_tol=float(qp_tol), max_memory=max_memory,
         prepared=prepared,
         execution_plan=plan if selected else None,
     )
@@ -683,7 +763,10 @@ def g0w0_cd_unrestricted(
     mo_energy: tuple[Array, Array],
     mo_coeff: tuple[Array, Array],
     nocc: tuple[int, int],
-    df_factors: Array,
+    df_factors: Array | None = None,
+    eri=None,
+    eri_pair_matrix=None,
+    direct_basis=None,
     fock_matrix: tuple[Array, Array] | None = None,
     hcore_matrix: Array | None = None,
     density_matrix: tuple[Array, Array] | None = None,
@@ -691,7 +774,7 @@ def g0w0_cd_unrestricted(
     eta: float = 1e-3,
     orbs: Sequence[int] | None = None,
     diff_mode: str = "implicit",
-    qp_solver: str = "secant",
+    qp_solver: str | SecularPath | None = None,
     qp_policy: str = "nearest_on_shell",
     qp_scan: QPScan | None = None,
     mo_energy_poles: tuple[Array, Array] | None = None,
@@ -703,9 +786,14 @@ def g0w0_cd_unrestricted(
     v_mf_matrix=None,
     reserved_bytes: int = 0,
     resolvent_expansion: bool = False,
+    retarded_config=None,
+    qp_tol: float = 1.e-6,
+    qp_initial=None,
+    _preparation=None,
 ) -> GWResult:
     """Spin-unrestricted G0W0 with contour deformation.
 
+    Supply either df_factors or one of eri, eri_pair_matrix and direct_basis.
     The RPA response is summed over both spin channels (factor 2 each);
     the screened interaction ``W`` is shared, while the Green's function,
     exchange potential and Fermi estimate are spin-resolved.
@@ -721,24 +809,55 @@ def g0w0_cd_unrestricted(
     ``(alpha, beta)``.  Returns :class:`GWResult` with stacked arrays of
     shape ``(2, nmo)`` / ``(2, nao, nmo)``. ``screening_energy`` optionally
     supplies independent alpha/beta spectra for W (evGW0); G still uses
-    ``mo_energy_poles``. Both spin channels currently require occupied and
-    virtual orbitals for the spin-resolved contour Fermi estimates.
+    ``mo_energy_poles``. An empty or full spin contributes no particle-hole
+    transitions to W. Its G poles still couple to the other spin's response.
     The optional resolvent_expansion requests a bounded shared retarded
     RPA model for complete ordered spin frames. Direct CD is the default.
+    The default graphical solver requires finite positive eta and ranks
+    the two spin spectra separately before correcting their CD roots.
+    Eligible spin channels share one real dRPA frame and complex shifted
+    operator. A RetardedBatch requests bounded real-axis solve panels.
+    A real (2, nmo) qp_initial requests local Newton continuation. The
+    step and residual tolerance qp_tol is in Hartree.
     """
-    _validate_qp_controls(qp_solver, qp_policy, qp_scan,
-                          linearized=linearized, evaluate_only=evaluate_only)
+    qp_solver = _validate_qp_controls(qp_solver, qp_policy, qp_scan, eta=eta,
+                                      linearized=linearized, evaluate_only=evaluate_only,
+                                      qp_initial=qp_initial)
+    if not isfinite(qp_tol) or qp_tol <= 0.:
+        raise ValueError("qp_tol must be positive and finite")
+    if qp_initial is not None:
+        qp_initial = jnp.asarray(qp_initial)
+        if qp_initial.shape != (2, jnp.size(mo_energy[0])) or jnp.iscomplexobj(qp_initial):
+            raise ValueError("qp_initial must be a real (2, nmo) spin spectrum")
+        if linearized or evaluate_only:
+            raise ValueError("qp_initial requires a nonlinear QP solve")
+    if df_factors is None and resolvent_expansion:
+        raise ValueError("The CPU factor resolvent requires df_factors")
+    if retarded_config is not None:
+        resolvent_expansion = False
+    else:
+        retarded_config = _graphical_batch(qp_solver, mo_coeff[0], screening_config)
     inputs = _prepare_unrestricted(
         mo_energy=mo_energy, mo_coeff=mo_coeff, nocc=nocc, df_factors=df_factors,
         fock_matrix=fock_matrix, hcore_matrix=hcore_matrix, density_matrix=density_matrix,
         nw=nw, orbs=orbs, max_memory=max_memory, reserved_bytes=reserved_bytes,
-        screening_config=screening_config, v_mf_matrix=v_mf_matrix)
+        screening_config=screening_config, v_mf_matrix=v_mf_matrix,
+        retarded_config=retarded_config, _preparation=_preparation,
+        eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis)
     if resolvent_expansion:
         from ._memory import cpu_resolvent_inputs, spin_resolvent_fits
 
         nmo = inputs["mo_energy"][0].size
         transitions = sum(no*(nmo-no) for no in inputs["nocc"])
         plan = inputs["_preparation"]["plan"]
+        if qp_solver == "graphical" and plan is not None:
+            from ._qp_anchor import anchor_workspace
+            # The real searches and CPU retarded resolvent can coexist.
+            # This plan copy is only used for the fast-path eligibility test.
+            _, points, keep = grid_options(qp_scan)
+            search = (anchor_workspace(transitions, df_factors.shape[0], nmo)
+                      + grid_workspace(points, transitions*nmo, nmo, keep))
+            plan = replace(plan, working_bytes=plan.working_bytes+2*search)
         arrays = (mo_energy, mo_coeff, df_factors, fock_matrix, hcore_matrix, density_matrix,
                   v_mf_matrix, mo_energy_poles, screening_energy, eta if isinstance(eta, jax.Array) else None)
         resolvent_expansion = (
@@ -748,28 +867,75 @@ def g0w0_cd_unrestricted(
     return _run_ugw_numerics(
         **inputs, resolvent_expansion=resolvent_expansion, eta=eta, diff_mode=diff_mode,
         qp_solver=qp_solver, qp_policy=qp_policy, qp_scan=qp_scan,
+        qp_tol=qp_tol, qp_initial=qp_initial,
         mo_energy_poles=mo_energy_poles, screening_energy=screening_energy,
         linearized=linearized, evaluate_only=evaluate_only)
 
 
 def _prepare_unrestricted(*, mo_energy, mo_coeff, nocc, df_factors, fock_matrix,
                           hcore_matrix, density_matrix, nw, orbs, max_memory,
-                          reserved_bytes, screening_config=None, v_mf_matrix=None):
+                          reserved_bytes, screening_config=None, v_mf_matrix=None,
+                          retarded_config=None, _preparation=None,
+                          eri=None, eri_pair_matrix=None, direct_basis=None):
     """Plan on the input device and transform each fixed orbital frame once."""
-    df_factors = jnp.asarray(df_factors)
+    source = dict(eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis)
+    if sum(x is not None for x in (df_factors, *source.values())) != 1:
+        raise ValueError("Supply exactly one UGW Coulomb source")
+    if df_factors is not None:
+        df_factors = jnp.asarray(df_factors)
+    if retarded_config is not None and df_factors is not None:
+        from ._retarded import RetardedBatch
+        if not isinstance(retarded_config, RetardedBatch):
+            raise TypeError("UGW retarded_config must be a RetardedBatch or None")
+        if jnp.iscomplexobj(df_factors):
+            raise NotImplementedError("Batched UGW requires real molecular factors")
     if screening_config is not None:
         from ..solvers import LinearSolverConfig
         if not isinstance(screening_config, LinearSolverConfig):
             raise TypeError("screening_config must be a shared LinearSolverConfig")
         if screening_config.method != "gmres":
             raise ValueError("Explicit screening_config supports GMRES; omit it for dense screening")
+    if df_factors is None and any(jnp.iscomplexobj(x) for x in (*mo_energy, *mo_coeff)):
+        raise NotImplementedError("Conventional UGW requires real collinear orbitals")
     e_a, e_b = (jnp.asarray(e, dtype=jnp.float64) for e in mo_energy)
     c_a, c_b = (jnp.asarray(c, dtype=jnp.float64) for c in mo_coeff)
     nocc_a, nocc_b = int(nocc[0]), int(nocc[1])
     nmo = e_a.shape[0]
-    if not (0 < nocc_a < nmo and 0 < nocc_b < nmo):
-        raise ValueError('Unrestricted GW currently requires occupied and virtual orbitals in each spin.')
+    if not nmo or not (0 <= nocc_a <= nmo and 0 <= nocc_b <= nmo):
+        raise ValueError("Each UGW occupation count must lie between zero and nmo")
     orbs = _requested_orbitals(orbs,nmo)
+
+    inputs = dict(mo_energy=(e_a, e_b), mo_coeff=(c_a, c_b),
+                  nocc=(nocc_a, nocc_b), orbs=orbs, nw=int(nw))
+    if df_factors is None:
+        from ._spin_conventional import prepare
+        if _preparation is None:
+            data = prepare(inputs, source, fock=fock_matrix, hcore=hcore_matrix,
+                density=density_matrix, v_mf=v_mf_matrix, max_memory=max_memory,
+                reserved_bytes=reserved_bytes, config=screening_config,
+                retarded_config=retarded_config)
+        else:
+            data = {k: v for k, v in _preparation.items() if k != "projected"}
+            t = sum(n*(nmo-n) for n in inputs["nocc"])
+            if ("matrix" not in data or data["matrix"].shape != (t, t)
+                    or data["right"].shape != (2*len(orbs), t, nmo)
+                    or data["grid"][0].size != nw or data["plan"].max_memory > max_memory):
+                raise ValueError("Incompatible four-center UGW preparation")
+        return dict(inputs, _preparation=data)
+    if _preparation is not None:
+        # Private, call-local reuse of a fixed orbital frame. Imaginary
+        # screening must still follow the actual W energies supplied here.
+        plan = _preparation["plan"]
+        if plan is None or plan.max_memory > max_memory:
+            raise ValueError("UGW preparation requires a compatible real-factor memory plan")
+        if _preparation["grid"][0].size != nw:
+            raise ValueError("UGW preparation does not match nw")
+        for vertex, no in zip(_preparation["vertices"], inputs["nocc"], strict=True):
+            if (vertex["b_ov"].shape != (df_factors.shape[0], no, nmo-no)
+                    or vertex["b_pm"].shape != (df_factors.shape[0], len(orbs), nmo)):
+                raise ValueError("UGW preparation does not match orbital dimensions")
+        fixed = {key: value for key, value in _preparation.items() if key != "projected"}
+        return dict(inputs, _preparation=fixed)
 
     selected = not jnp.iscomplexobj(df_factors)
     if selected:
@@ -782,7 +948,7 @@ def _prepare_unrestricted(*, mo_energy, mo_coeff, nocc, df_factors, fock_matrix,
             screening_shape=(1, nocc_a*(nmo-nocc_a)+nocc_b*(nmo-nocc_b)), nw=nw,
             max_memory=max_memory, reserved_bytes=reserved+array_storage_bytes(c_b)+
                 2*df_factors.shape[0]*len(orbs)*nmo*jnp.result_type(df_factors, c_a).itemsize,
-            screening_config=screening_config)
+            screening_config=screening_config, retarded_config=retarded_config)
         def prepare(c, no, extra):
             return prepare_selected_factors(df_factors, c, nocc=no, orbs=orbs,
                 g_orbitals=tuple(range(nmo)), screening_occupied=tuple(range(no)),
@@ -823,8 +989,7 @@ def _prepare_unrestricted(*, mo_energy, mo_coeff, nocc, df_factors, fock_matrix,
     delta_v_a = correction(c_a, exchange_a, potential_a)
     delta_v_b = correction(c_b, exchange_b, potential_b)
 
-    return dict(mo_energy=(e_a, e_b), mo_coeff=(c_a, c_b), nocc=(nocc_a, nocc_b),
-                orbs=orbs, nw=int(nw), _preparation=dict(
+    return dict(inputs, _preparation=dict(
                     plan=plan, vertices=(vertices_a, vertices_b),
                     delta_v=(delta_v_a, delta_v_b), grid=scaled_legendre_grid(nw)))
 
@@ -848,8 +1013,8 @@ def _screen_unrestricted(preparation, spectra):
 
 
 def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
-                  diff_mode, qp_solver="secant", qp_policy="nearest_on_shell", qp_scan=None,
-                  mo_energy_poles=None,
+                  diff_mode, qp_solver=None, qp_policy="nearest_on_shell", qp_scan=None,
+                  qp_tol=1.e-6, qp_initial=None, mo_energy_poles=None,
                   screening_energy=None, linearized=False, evaluate_only=False,
                   resolvent_expansion=False):
     """Apply the coupled two-spin CD model to dynamic G and W spectra."""
@@ -871,41 +1036,86 @@ def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
         if screening_energy is not None:
             require_occupation_gap(spectra[spin], occupied, "Unrestricted G0W0")
 
-    vertices, plan = _preparation["vertices"], _preparation["plan"]
+    plan = _preparation["plan"]
     freqs, wts = _preparation["grid"]
-    # Even for fixed W0 the retarded residues follow the moving G poles.
-    channels = tuple((e, v["b_ov"], 1.) for e, v in zip(spectra, vertices))
+    vertices = _preparation.get("vertices")
     projected = _preparation.get("projected")
-    if plan is not None and projected is None:
-        projected = _screen_unrestricted(_preparation, spectra)
+    transition = None
+    if vertices is None:
+        from ._spin_conventional import transition_gaps
+        from .conventional import screened
+        channels = ()
+        gap = transition_gaps(spectra, nocc)
+        transition = dict(matrix=_preparation["matrix"], gap=gap)
+        if projected is None:
+            projected = screened(_preparation, gap, jnp.concatenate((jnp.zeros(1), freqs)))
+    else:
+        channels = tuple((e, v["b_ov"], 1.) for e, v in zip(spectra, vertices))
+        if plan is not None and projected is None:
+            projected = _screen_unrestricted(_preparation, spectra)
 
-    def solve_spin(spin, model):
-        v, energy, occupied = vertices[spin], poles[spin], nocc[spin]
-        ef = 0.5 * (jnp.max(energy[:occupied]) + jnp.min(energy[occupied:]))
-        if plan is not None:
-            values = projected[:, spin*len(orbs):(spin+1)*len(orbs)]
-            prepared = dict(wmn_p=values[1:].transpose(1, 0, 2), wmn_static=values[0],
-                b_pm=v["b_pm"].transpose(1, 0, 2),
-                b_mp=v["b_mp"].transpose(1, 0, 2), p_index=jnp.asarray(orbs))
-            wmn = static = None
+    def spin_rows(spin):
+        block = slice(spin*len(orbs), (spin+1)*len(orbs))
+        values = projected[:, block]
+        if vertices is None:
+            return dict(wmn_p=values[1:].transpose(1, 0, 2), wmn_static=values[0],
+                        c_left=_preparation["left_r"][block], c_right=_preparation["right"][block],
+                        p_index=jnp.asarray(orbs))
+        v = vertices[spin]
+        return dict(wmn_p=values[1:].transpose(1, 0, 2), wmn_static=values[0],
+                    b_pm=v["b_pm"].transpose(1, 0, 2), b_mp=v["b_mp"].transpose(1, 0, 2),
+                    p_index=jnp.asarray(orbs))
+
+    rows = (spin_rows(0), spin_rows(1)) if plan is not None else (None, None)
+
+    def solve_spin(spin, model, prepared, frame):
+        v = vertices[spin] if vertices is not None else {}
+        energy, occupied = poles[spin], nocc[spin]
+        # The contour uses only the side of the Fermi boundary. A one-sided
+        # spectrum has no midgap. The extended-real endpoints give exactly
+        # the same signs as the fixed labels used in static subtraction.
+        if occupied == 0 or occupied == energy.size:
+            ef = jnp.asarray(-jnp.inf if occupied == 0 else jnp.inf, energy.dtype)
         else:
+            ef = 0.5 * (jnp.max(energy[:occupied]) + jnp.min(energy[occupied:]))
+        wmn = static = None
+        if plan is None:
             def response(omega):
                 return _spin_response(omega, channels)
             wmn = screened_w_imag_axis(v["b_mn"], response, freqs)
             static = screened_w_imag_axis(v["b_mn"], response, jnp.zeros(1))[0]
-            prepared = None
         return _qp_loop(
             mo_energy=energy, b_mn=v.get("b_mn"), channels=channels,
             wmn=wmn, freqs=freqs, wts=wts, ef=ef, eta=eta,
             delta_v=_preparation["delta_v"][spin], nocc=occupied, orbs=orbs,
             diff_mode=diff_mode, qp_solver=qp_solver, qp_policy=qp_policy, qp_scan=qp_scan,
-            wmn_static=static,
+            wmn_static=static, spin_frame=frame, qp_tol=qp_tol, transition=transition,
+            qp_initial=None if qp_initial is None else qp_initial[spin],
             prepared=prepared, execution_plan=plan, e_mf=mo_energy[spin], resolvent_data=model,
             linearized=linearized, evaluate_only=evaluate_only, return_diagnostics=True)
 
     def solve_pair(models=(None, None)):
+        prepared, frame = rows, None
+        if qp_solver == "graphical" and models[0] is not None:
+            from ._shifted_cd import spin_graphical_frame
+            basis = spin_graphical_frame(channels)
+            models = tuple(dict(model, factorization=basis) for model in models)
+        elif (qp_solver == "graphical" and plan is not None
+                and (plan.retarded_batch_size or plan.real_axis_config is None
+                     or getattr(plan.real_axis_config, "method", None) == "direct")):
+            from ._shifted_cd import prepare_shifts
+            # Only W depends on both spins. Keep G, occupations, self-energy
+            # rows, anchors and Newton convergence decisions spin-specific.
+            joint = plan
+            if len(orbs) < e_a.size:
+                extra = 2*diagnostic_bytes(e_a.size, grid_options(qp_scan)[2])
+                joint = replace(plan, resident_bytes=plan.resident_bytes+extra)
+            context, prepared = prepare_shifts(
+                dict(channels=channels, eta=eta, execution_plan=joint, transition=transition), rows, qp_scan)
+            frame = {key: context[key] for key in ("execution_plan", "shifted") if key in context}
         return jax.tree.map(lambda a, b: jnp.stack((a, b)),
-                            solve_spin(0, models[0]), solve_spin(1, models[1]))
+                            solve_spin(0, models[0], prepared[0], frame),
+                            solve_spin(1, models[1], prepared[1], frame))
 
     if resolvent_expansion:
         from .poles import spin_retarded_resolvent
@@ -922,7 +1132,7 @@ def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
 
 
 _UGW_STATIC_ARGS = ("nocc", "nw", "orbs", "diff_mode", "qp_solver", "qp_policy",
-                    "qp_scan", "linearized", "evaluate_only", "resolvent_expansion")
+                    "qp_scan", "qp_tol", "linearized", "evaluate_only", "resolvent_expansion")
 _run_ugw_numerics = jax.jit(_ugw_numerics, static_argnames=_UGW_STATIC_ARGS)
 
 

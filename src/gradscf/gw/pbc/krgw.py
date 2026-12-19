@@ -228,7 +228,7 @@ def g0w0_cd_gamma(
         delta_v=delta_v,
         nocc=nocc,
         orbs=orbs,
-        diff_mode=diff_mode,
+        diff_mode=diff_mode, qp_solver="newton",
         conjugate=True,
         linearized=linearized,
         evaluate_only=evaluate_only,

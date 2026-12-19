@@ -37,19 +37,27 @@ References
 
 from __future__ import annotations
 
+from .branches import DominantPoleSeedResult, dominant_pole_seeds
 from .evgw import evgw_cd_restricted, evgw_cd_unrestricted
+from .evgw_seed import evgw_branch_seed
 from .freq import scaled_legendre_grid
 from .g0w0 import g0w0_cd_restricted, g0w0_cd_unrestricted
 from .polarizability import rho_response_iw, rho_response_real
 from .qp import (
     QPScan,
+    SecularPath,
     solve_qp_orbital,
 )
 from .qsgw import qsgw_cd_restricted
+from ._retarded import RetardedBatch
 from .rgw import GW
+from .spectral import ReducedPropagator, reduce_propagator, spectral_moments, spectral_propagator
 from .scgw import SCGWResult, scgw_cd_restricted, scgw_matsubara_restricted
 from .sparse_ir import SparseIRGrid, build_sparse_ir_grid
-from .screened import screened_w_imag_axis, StaticScreening, build_static_screening, apply_static_screening, solve_static_screening
+from .screened import (
+    RetardedConfig, StaticScreening, apply_static_screening, build_static_screening,
+    screened_w_imag_axis, solve_static_screening,
+)
 from .self_energy import (
     sigma_cd,
 )
@@ -64,9 +72,19 @@ __all__ = [
     'ro_gw_from_integrals',
     'rogw',
     'GWResult',
+    'ReducedPropagator',
+    'reduce_propagator',
+    'spectral_moments',
+    'spectral_propagator',
     'QPScan',
+    'SecularPath',
+    'DominantPoleSeedResult',
+    'dominant_pole_seeds',
+    'RetardedConfig',
+    'RetardedBatch',
     'g0w0_cd_restricted',
     'g0w0_cd_unrestricted',
+    'evgw_branch_seed',
     'evgw_cd_restricted',
     'evgw_cd_unrestricted',
     'qsgw_cd_restricted',

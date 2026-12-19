@@ -3,7 +3,7 @@
 Run with PYTHONPATH=src JAX_PLATFORMS=cpu. No CLI or PySCF calculation.
 This explicitly selects the public low-level G0W0 W representation; it does
 not fix or validate the original GW facade's observed batched-LAPACK failure.
-The CD grid, eta, QP roots and orbital windows match methane_gw_spectrum.py.
+The CD grid, eta, solver and orbital windows match methane_gw_spectrum.py.
 Independent MolGW comparison and plotting are separate steps.
 """
 from pathlib import Path
@@ -44,7 +44,7 @@ common = dict(mo_energy=mf.mo_energy, mo_coeff=mf.mo_coeff, nocc=nocc,
     screening_occupied=occupied, screening_virtual=range(nocc,nmo))
 report = dict(complete=False, geometry_angstrom=geometry, basis='aug-cc-pvdz', auxbasis='weigend',
     cartesian=True, nocc=nocc, nmo=nmo, scf_energy_ha=float(mf.e_tot), scf_conv_tol=1e-12,
-    scf_seconds=perf_counter()-started, nw=200, eta_gw_ha=1e-5, qp_solver='secant',
+    scf_seconds=perf_counter()-started, nw=200, eta_gw_ha=1e-5, qp_solver='graphical',
     qp_orbitals=qp_orbitals, g_orbitals=list(range(nmo)), optical_occupied=occupied,
     optical_virtual=virtual, screening_occupied=occupied, screening_virtual=list(range(nocc,nmo)),
     evgw_max_cycle=80, evgw_conv_tol_ha=1e-8, evgw_damping=.3, spectral_hwhm_ev=.15,
@@ -56,7 +56,7 @@ report = dict(complete=False, geometry_angstrom=geometry, basis='aug-cc-pvdz', a
 for method in ('g0w0','evgw0','evgw'):
     started = perf_counter()
     if method == 'g0w0':
-        result = gw.g0w0_cd_restricted(**common, resolvent_expansion=True, qp_solver='secant')
+        result = gw.g0w0_cd_restricted(**common, resolvent_expansion=True, qp_solver=report['qp_solver'])
     else:
         result = gw.evgw_cd_restricted(**common, update_w=method == 'evgw',
                                       max_iter=80, tol=1e-8, damping=.3)

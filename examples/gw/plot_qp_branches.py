@@ -1,4 +1,4 @@
-"""Plot recorded water QP branches and their directional derivative checks.
+"""Plot historical water QP branches and their directional derivative checks.
 
 No electronic calculation is performed. Independent seed selection and local
 branch continuation are deliberately shown as different numerical questions.
@@ -15,7 +15,7 @@ import numpy as np
 
 FOLDER = Path("reproducibility/ad_showcase/GW_BSE_response_gates")
 FILES = {
-    "Secant, independent seeds": ("water-qp-branch-secant.json", "#287da6"),
+    "Archived secant, independent seeds": ("water-qp-branch-secant.json", "#287da6"),
     "Newton, independent seeds": ("water-qp-branch-newton.json", "#b56824"),
     "Newton, continued branch": ("water-qp-branch-newton-continued.json", "#218971"),
 }

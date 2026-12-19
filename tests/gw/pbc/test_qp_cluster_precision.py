@@ -22,7 +22,7 @@ def test_resolved_avoided_crossing_and_true_crossing_are_distinguished(delta, co
         return frame.conj().T@matrix@frame
     energy = jnp.full((2,), w0)
     zero = jnp.zeros((2, 2), dtype=jnp.complex128)
-    config = ScalarRootConfig(method='hybrid', ftol=1e-13, xtol=1e-8, maxiter=100)
+    config = ScalarRootConfig(method='newton', ftol=1e-13, xtol=1e-8, maxiter=100)
     result = _solve_subspace_qp(energy, zero, zero, correlation,
                                 config=config, occupied=False)
     assert np.max(abs(np.asarray(result['residual']))) < config.ftol
@@ -47,7 +47,7 @@ def test_remote_third_state_derivative_cannot_relax_a_crossing_certificate():
     zero = jnp.zeros((3, 3), dtype=jnp.complex128)
     def correlation(omega):
         return jnp.diag(jnp.array([.4*omega, -.4*omega, jnp.tanh(1e12*omega)]))
-    config = ScalarRootConfig(method='hybrid', ftol=1e-13, xtol=1e-8, maxiter=100)
+    config = ScalarRootConfig(method='newton', ftol=1e-13, xtol=1e-8, maxiter=100)
     result = _solve_subspace_qp(energy, zero, zero, correlation,
                                 config=config, occupied=False)
     assert np.max(abs(np.asarray(result['residual']))) < config.ftol
@@ -67,7 +67,7 @@ def test_true_crossing_with_finite_root_residual_is_not_an_eps_only_singleton():
     # continuation target favors a nearby negative iterate over exact zero.
     # H(0) still crosses and H'(0) has eigenvalues +/- .4. No solver is mocked.
     initial = jnp.full((2,), -1e-5)
-    config = ScalarRootConfig(method='hybrid', ftol=1e-7, xtol=1e-3, maxiter=100)
+    config = ScalarRootConfig(method='newton', ftol=1e-7, xtol=1e-3, maxiter=100)
     result = _solve_subspace_qp(energy, zero, zero,
         lambda omega: jnp.diag(jnp.array([.4*omega, -.4*omega]))+omega**2*jnp.eye(2),
         config=config, occupied=False, initial_guess=initial)
@@ -87,7 +87,7 @@ def test_true_crossing_curvature_needs_a_conservative_finite_residual_guard():
     energy = jnp.zeros(2)
     zero = jnp.zeros((2, 2), dtype=jnp.complex128)
     initial = jnp.full((2,), -1e-2)
-    config = ScalarRootConfig(method='hybrid', ftol=1e-3, xtol=1e-1, maxiter=100)
+    config = ScalarRootConfig(method='newton', ftol=1e-3, xtol=1e-1, maxiter=100)
     result = _solve_subspace_qp(energy, zero, zero,
         lambda omega: jnp.diag(jnp.array([.4*omega, -.4*omega]))+omega**2*jnp.eye(2),
         config=config, occupied=False, initial_guess=initial)

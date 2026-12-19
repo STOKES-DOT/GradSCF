@@ -37,7 +37,7 @@ def test_dynamic_diagonal_roots_match_existing_selector_and_reuse_group_size(gro
     model = _six_band_model()
     cache = source.build_correlation(model, model.energy, nw=4, eta=.003)
     numerical = {name: value for name, value in cache.items() if name not in ('nk', 'linear_config')}
-    config = ScalarRootConfig(method='hybrid', ftol=1e-10, xtol=1e-10, maxiter=60)
+    config = ScalarRootConfig(method='newton', ftol=1e-10, xtol=1e-10, maxiter=60)
     compiled = None
     for k, indices in ((0, group), (1, tuple((i+1) % 6 for i in group))):
         # The second index array deliberately changes its values as well as k.

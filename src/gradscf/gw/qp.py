@@ -4,10 +4,10 @@ The quasiparticle energy e_p^QP is a nonlinear (Dyson) solution of
 
     f(w) = w - e_p^mf - [ Re Sigma_p(w) + v^x_pp - v^mf_pp ] = 0
 
-solved by a shared independent-scalar iteration (default secant, as used by
-PySCF ``gw_cd``).  All requested orbitals are solved **simultaneously** in
-one vectorized ``lax.while_loop`` (one compiled XLA program instead of
-hundreds of eager dispatches -- this matters for CPU-bound hosts).
+The molecular default ranks finite-width graphical crossings, then
+uses a bounded Newton solve of the physical CD equation. The secular
+path uses zero-width anchors. Plain callable equations without a pole
+representation use Newton with a line search.
 
 Two differentiation modes are provided:
 
@@ -25,10 +25,9 @@ Two differentiation modes are provided:
   static-length ``lax.scan`` (useful for cross-checking the implicit rule
   on small systems). ``unrolled`` remains a legacy alias.
 
-The pole-selection mask in the self-energy is piecewise constant, so in
-pole-dense regions the secant iteration can oscillate without meeting the
-step tolerance; the solver tracks the best (min |f|) iterate and reports
-per-orbital convergence flags explicitly -- never a silent fallback.
+The pole-selection mask in the self-energy is piecewise constant.
+A branch change can invalidate a frequency derivative even when an
+iteration reaches a small residual. Inspect the per-orbital status.
 
 The implicit backward rule rejects unconverged roots and singular/nonfinite
 df/dw (Z diverging near satellite structures), including under JIT. JAX
@@ -57,7 +56,10 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
-from .self_energy import sigma_cd
+from .._memory import DEFAULT_MAX_MEMORY_MB
+from ._qp_anchor import QPAnchor, secular_anchor
+from ._graphical import GraphicalRoots, grid_options
+from .self_energy import _batched_molecular_cd, sigma_cd
 from ..solvers.nonlinear import ScalarRootConfig, solve_scalar_roots
 
 _DFDW_MIN = 1e-10
@@ -80,6 +82,27 @@ def _projected_molecular_residue(shared):
 
 
 @dataclass(frozen=True)
+class SecularPath:
+    """Track an isolated molecular anchor through a quadratic eta schedule.
+
+    Only the converged root at the requested eta enters the implicit rule.
+    Local isolation tests do not guarantee a globally dominant finite-width
+    peak. Compare resolutions when a competing pole is close.
+    With adaptive=True, try the target width first and retry only failed
+    lanes with valid zero-width anchors. The stopped anchor.retried mask
+    records those attempts, including retries that fail.
+    """
+    steps: int = 8
+    adaptive: bool = False
+
+    def __post_init__(self):
+        if isinstance(self.steps, bool) or not isinstance(self.steps, Integral) or self.steps < 2:
+            raise ValueError("SecularPath steps must be an integer >= 2")
+        if not isinstance(self.adaptive, bool):
+            raise TypeError("SecularPath adaptive must be a bool")
+
+
+@dataclass(frozen=True)
 class QPScan:
     """Optional targeted search for extra positive-slope Dyson roots.
 
@@ -88,22 +111,35 @@ class QPScan:
     a best Z below the threshold. Refine at most ``max_brackets`` upward
     crossings per lane. Overflow invalidates a weight-based selection.
     A finite grid cannot certify that every spectral peak has been found.
+
+    With ``adaptive=True``, try only the primary seed on regular, high-weight
+    lanes. Use ``points=None`` to keep the fallback seeds without a grid.
+    Adaptive search requires largest_weight and can miss competing roots.
+
+    For graphical search, set only the grid width, point count and number
+    retained. All requested lanes use the mean-field center and weight ranking.
     """
 
     half_width: float = 0.12
-    points: int = 65
+    points: int | None = 65
     max_brackets: int = 8
     weight_threshold: float = 0.5
+    adaptive: bool = False
 
     def __post_init__(self):
         if not isfinite(self.half_width) or self.half_width <= 0:
             raise ValueError("half_width must be positive and finite")
         if not isfinite(self.weight_threshold) or self.weight_threshold < 0:
             raise ValueError("weight_threshold must be nonnegative and finite")
-        if not isinstance(self.points, Integral) or self.points < 2:
+        if not isinstance(self.adaptive, bool):
+            raise TypeError("adaptive must be a bool")
+        if self.points is None:
+            if not self.adaptive:
+                raise ValueError("points=None requires adaptive=True")
+        elif not isinstance(self.points, Integral) or self.points < 2:
             raise ValueError("points must be an integer >= 2")
         if (isinstance(self.max_brackets, bool) or not isinstance(self.max_brackets, Integral)
-                or not 0 < self.max_brackets < self.points):
+                or self.max_brackets < 1 or (self.points is not None and self.max_brackets >= self.points)):
             raise ValueError("max_brackets must be a positive integer smaller than points")
 
 
@@ -112,12 +148,16 @@ def validate_qp_selection(policy, root_scan):
         raise ValueError("qp_policy must be 'nearest_on_shell' or 'largest_weight'")
     if root_scan is not None and not isinstance(root_scan, QPScan):
         raise TypeError("qp_scan must be a QPScan or None")
+    if root_scan is not None and root_scan.adaptive and policy != "largest_weight":
+        raise ValueError("Adaptive QP search requires qp_policy='largest_weight'")
 
 
 class QPCandidates(NamedTuple):
     """Stopped diagnostics per orbital, with a final trial axis on the first four fields.
 
-    The six original seeds precede optional scan slots. Only one representative
+    Secular and graphical solves record one corrected root. For other methods
+    the six original seeds precede optional scan slots. Skipped trials have
+    NaN energies, residuals and weights with valid=False. Only one representative
     of each accepted root has valid=True. selected_index is -1 for a failed or
     ambiguous selection. truncated records overflow of the scan bracket budget.
     """
@@ -167,11 +207,13 @@ class QPRootResult(NamedTuple):
     residual: Array
     converged: Array
     weight: Array
-    on_shell: Array
-    linearized: Array
+    on_shell: Array | None
+    linearized: Array | None
     candidate_count: Array
     branch_valid: Array
     candidates: QPCandidates | None = None
+    anchor: QPAnchor | GraphicalRoots | None = None
+    cd_point: tuple[Array, Array] | None = None
 
 
 def _distinct(roots, valid, tolerance):
@@ -199,7 +241,7 @@ def _scan_brackets(function, masked_function, center, enabled, options):
     # Assign an exact interior hit to its right interval. Include the last endpoint.
     crossing = crossing.at[-1].set(crossing[-1] | (
         enabled & jnp.isfinite(lo[-1]) & (lo[-1] < 0) & (hi[-1] == 0)))
-    # The grid is uniform. Smaller positive secant slopes suggest larger weights.
+    # The grid is uniform. Smaller positive grid slopes suggest larger weights.
     score, index = jax.lax.top_k(jnp.where(crossing, lo-hi, -jnp.inf).T,
                                  options.max_brackets)
     lower = jnp.take_along_axis(grid, index.T, axis=0)
@@ -212,7 +254,7 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
                              policy="nearest_on_shell", root_scan=None):
     """Select a positive-slope root of each independent, fixed-G/W equation.
 
-    The numerical method refines six seeds. An optional QPScan supplies
+    The numerical method refines up to six seeds. An optional QPScan supplies
     additional brackets on ambiguous or weak lanes. Rank accepted roots by
     distance to on-shell (default) or by largest local Z. A supplied target
     always takes precedence for continuation. No finite search certifies a
@@ -222,7 +264,7 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
     JVP/VJP on an isolated physical branch use solve_qp_batch.
     """
     validate_qp_selection(policy, root_scan)
-    cfg = ScalarRootConfig(method='hybrid') if config is None else config
+    cfg = ScalarRootConfig() if config is None else config
     reference = jnp.asarray(reference)
     if not jnp.issubdtype(reference.dtype, jnp.floating):
         raise ValueError("QP reference must have a real floating dtype")
@@ -261,14 +303,43 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
         valid = (solved.converged & jnp.isfinite(solved.roots) & jnp.isfinite(residual)
                  & (jnp.abs(residual) < cfg.ftol) & jnp.isfinite(slope)
                  & (slope >= cfg.slope_floor))
-        if enabled is not None:
-            valid &= (enabled & (solved.roots >= seed-tolerance)
-                      & (solved.roots <= second+tolerance))
         return solved.roots, residual, slope, valid
 
-    trials = jax.lax.map(lambda pair: refine(*pair), (seeds, seconds))
+    def masked_trial(args, *, bracket=False):
+        left, right, enabled = args
+        # Avoid evaluating skipped seeds on poles even for unmasked functions.
+        def run():
+            root, residual, slope, valid = refine(jnp.where(enabled, left, reference),
+                                                  jnp.where(enabled, right, reference), enabled)
+            if bracket:
+                valid &= (root >= left-tolerance) & (root <= right+tolerance)
+            values = (jnp.where(enabled, x, jnp.nan) for x in (root, residual, slope))
+            return (*values, valid & enabled)
+
+        empty = jnp.full_like(reference, jnp.nan)
+        return jax.lax.cond(jnp.any(enabled), run, lambda: (empty, empty, empty, enabled))
+
+    if root_scan is not None and root_scan.adaptive and target is None:
+        # A local Z above half is suggestive of a dominant pole, but finite
+        # broadening precludes a global guarantee. Retain the full search near
+        # a tie, a singular reference, or a poor linearized prediction.
+        threshold = max(.5, root_scan.weight_threshold) + 1e-6
+
+        def try_seed(enabled, index):
+            trial = masked_trial((seeds[index], seconds[index], enabled))
+            root, _, slope, valid = trial
+            strong = (valid & jnp.isfinite(on_shell) & (slope >= 1.) & (threshold * slope < 1.)
+                      & (slope0 >= 1.) & (threshold * slope0 < 1.)
+                      & (jnp.abs(root - linearized) <= cfg.step_cap))
+            return jnp.where(index == 0, ~strong, enabled), trial
+
+        _, trials = jax.lax.scan(try_seed, jnp.ones_like(reference, dtype=bool),
+                                 jnp.arange(len(seeds)))
+    else:
+        trials = jax.lax.map(lambda pair: refine(*pair), (seeds, seconds))
     scanned = truncated = jnp.zeros_like(reference, dtype=bool)
-    if root_scan is not None:
+    use_grid = root_scan is not None and root_scan.points is not None
+    if use_grid:
         roots, _, slopes, valid = trials
         single = _distinct(roots, valid, tolerance).sum(0) == 1
         strong = jnp.any(valid & (root_scan.weight_threshold * slopes <= 1.), axis=0)
@@ -276,18 +347,7 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
         brackets, truncated = _scan_brackets(function, masked_function, preference,
                                               scanned, root_scan)
 
-        def scan_trial(args):
-            left, right, enabled = args
-            # Keep unused slots off poles even for callbacks without lane masking.
-            run = lambda: refine(jnp.where(enabled, left, reference),
-                                 jnp.where(enabled, right, reference), enabled)
-            empty = lambda: (reference, jnp.zeros_like(reference),
-                             jnp.zeros_like(reference), enabled)
-            return jax.lax.cond(jnp.any(enabled), run, empty)
-
-        extra = jax.lax.map(scan_trial, brackets)
-        # An unused slot is not a zero-residual solution at the reference.
-        extra = (*[jnp.where(brackets[2], x, jnp.nan) for x in extra[:3]], extra[3])
+        extra = jax.lax.map(partial(masked_trial, bracket=True), brackets)
         trials = jax.tree.map(lambda a, b: jnp.concatenate((a, b)), trials, extra)
 
     if scan:
@@ -331,14 +391,14 @@ def solve_quasiparticle_roots(function, reference, *, initial_guess=None,
         # Replay only the winning finite trajectory for explicit JVPs/VJPs.
         # The scalar equations are independent, so each lane can choose
         # its own seed or pair of grid endpoints.
-        first = seeds if root_scan is None else jnp.concatenate((seeds, brackets[0]))
-        second = seconds if root_scan is None else jnp.concatenate((seconds, brackets[1]))
+        first = jnp.concatenate((seeds, brackets[0])) if use_grid else seeds
+        second = jnp.concatenate((seconds, brackets[1])) if use_grid else seconds
         start, end = first[best, columns], second[best, columns]
         replayed, selected_residual, slope, ok = refine(start, end, replay=True)
         branch &= ok & (jnp.abs(replayed - selected) <= tolerance)
         selected = replayed
-        if root_scan is not None:
-            # A grid point can hit a root exactly. Secant can then stop
+        if use_grid:
+            # A grid point can hit a root exactly. Newton can then stop
             # before the tangent has converged. Polish the accepted grid
             # root by one differentiable Newton step, keeping both guards.
             step = selected_residual / jnp.where(ok, slope, 1.)
@@ -371,6 +431,10 @@ def qp_residual(omega: Array, e_mf: Array, delta_v: Array, ctx: dict) -> Array:
 def sigma_cd_batch(omega: Array, shared: dict, stacked: dict, *, active=None) -> Array:
     """Independent QP lanes with representation-specific, live PyTree vertices."""
     stacked = {"p_index": jnp.arange(omega.size), **stacked}
+    plan = shared.get("execution_plan")
+    if "shifted" in shared or (plan is not None and plan.retarded_batch_size
+                               and "wmn_static" in stacked and _projected_molecular_residue(shared)):
+        return _batched_molecular_cd(omega, shared, stacked, active)
     def evaluate(w, local):
         ctx = {**shared, **local}
         p = local.get("p_index")
@@ -406,11 +470,156 @@ def _df_dw_batch(root, e_mf, delta_v, shared, stacked):
                    (root,), (jnp.ones_like(root),))[1]
 
 
+@jax.custom_jvp
+def _checked_trajectory(root, valid):
+    """Keep failed forward diagnostics but reject AD of a scratch trajectory."""
+    return root
+
+
+@_checked_trajectory.defjvp
+def _checked_trajectory_jvp(primals, tangents):
+    root, valid = primals
+    jax.lax.cond(jnp.all(valid), lambda: None, lambda: jax.debug.callback(
+        _raise_invalid_implicit_gradient, valid, jnp.ones_like(root)))
+    return root, tangents[0]
+
+
+def _cd_point(w, shared, stacked, active=None):
+    """Evaluate complex self-energy and real Dyson slope in one pass."""
+    def sigma(x):
+        return sigma_cd_batch(x, shared, stacked, active=active)
+    value, derivative = jax.jvp(sigma, (w,), (jnp.ones_like(w),))
+    return value.astype(jnp.complex128), 1.-jnp.real(derivative)
+
+
+def _correct_cd(anchor, e_mf, delta_v, shared, stacked, cfg, *, scan=False):
+    """Follow an isolated pole-model winner into the requested CD model."""
+    reference = e_mf
+    masked = reference.size > 1 and _projected_molecular_residue(shared)
+    # Invalid anchors use finite scratch values only. They can never pass.
+    start = jnp.where(anchor.valid, anchor.energy, reference)
+    radius = anchor.radius if isinstance(anchor, GraphicalRoots) else anchor.pole_gap
+    # Evaluate F and F' together. A lane drops out as soon as it passes
+    # both tolerances or would leave the isolated branch. Keep the final
+    # evaluated values so the solver never repeats a CD solve to accept x.
+    def advance(state):
+        k, x, sigma, slope, active, converged, small_step = state
+        value, df = _cd_point(x, shared, stacked, active if masked else None)
+        fx = x-e_mf-delta_v-value.real
+        sigma = jnp.where(active, value, sigma)
+        slope = jnp.where(active, df, slope)
+        usable = active & jnp.isfinite(fx) & jnp.isfinite(df) & (df >= cfg.slope_floor)
+        step = fx/jnp.where(usable, df, 1.)
+        # Both modes take at least one live step even for an exact
+        # stopped grid point. Test the displacement at the new iterate.
+        done = usable & small_step & (jnp.abs(fx) < cfg.ftol)
+        trial = x-jnp.clip(step, -cfg.step_cap, cfg.step_cap)
+        move = usable & ~done & (jnp.abs(trial-start) < radius) & (k < cfg.maxiter)
+        return (k+1, jnp.where(move, trial, x), sigma, slope, move,
+                converged | done, jnp.abs(step) < cfg.xtol)
+
+    missing = jnp.full_like(start, jnp.nan)
+    flags = jnp.zeros_like(anchor.valid)
+    state = (0, start, missing.astype(jnp.complex128), missing,
+             anchor.valid & (radius > 0.), flags, flags)
+    if scan:
+        def body(state, _):
+            return jax.lax.cond(jnp.any(state[4]), advance, lambda s: s, state), None
+        state, _ = jax.lax.scan(body, state, None, length=cfg.maxiter+1)
+    else:
+        state = jax.lax.while_loop(lambda st: jnp.any(st[4]), advance, state)
+    _, root, sigma, slope, _, valid, _ = state
+    residual = root-e_mf-delta_v-sigma.real
+    if scan:
+        root = _checked_trajectory(root, valid)
+    weight = jnp.where(valid, 1/jnp.where(valid, slope, 1.), jnp.nan)
+    scanned = jnp.full_like(valid, isinstance(anchor, GraphicalRoots))
+    candidates = QPCandidates(root[:, None], residual[:, None], weight[:, None],
+                              valid[:, None], jnp.where(valid, 0, -1),
+                              ~anchor.valid | ~valid, scanned, jnp.zeros_like(valid))
+    # On-shell and linearized observables are evaluated once by the
+    # public driver, outside any retry or continuation loop.
+    return QPRootResult(root, residual, valid, weight, None, None,
+                        valid.astype(jnp.int32), valid,
+                        jax.tree.map(jax.lax.stop_gradient, candidates), anchor, (sigma, slope))
+
+
+def _eta_seed(anchor, e_mf, delta_v, shared, stacked, steps, cfg):
+    """Reuse imaginary screening for all pre-final broadening steps."""
+    if shared.get("resolvent_data") is not None or "wmn_static" not in stacked:
+        raise ValueError("SecularPath requires direct CD with static subtraction")
+    # The stopped branch finder is not part of the implicit response. Keep
+    # the final physical residual and its explicit eta dependence live.
+    frozen = {k: v for k, v in shared.items() if k != "conjugate"}
+    e_mf, delta_v, frozen, stacked = jax.tree.map(
+        jax.lax.stop_gradient, (e_mf, delta_v, frozen, stacked))
+
+    def advance(k, seed):
+        width = frozen["eta"]*(k/steps)**2
+        context = dict(frozen, eta=width, conjugate=False)
+        result = _correct_cd(seed, e_mf, delta_v, context, stacked, cfg)
+        # At zero width require the original pole gap. Later steps use a
+        # local displacement budget in the complex frequency plane. Never
+        # reset an invalid lane, even when another root subsequently solves.
+        radius = jnp.minimum(_STEP_CAP, jnp.hypot(anchor.pole_gap, width))
+        return seed._replace(energy=result.roots, valid=result.converged, pole_gap=radius)
+
+    return jax.lax.fori_loop(1, int(steps), advance, anchor)
+
+
+def _retry_anchors(anchor, e_mf, delta_v, shared, stacked, path, cfg, *, scan=False):
+    """Retry failed external rows. G/W energies, poles and channels stay whole."""
+    if scan:
+        # The retry loop selects numerical seeds only. Replay the accepted
+        # final trajectories with live inputs for explicit differentiation.
+        live = e_mf, delta_v, shared, stacked
+        frozen = {k: v for k, v in shared.items() if k != "conjugate"}
+        e_mf, delta_v, shared, stacked = jax.tree.map(
+            jax.lax.stop_gradient, (e_mf, delta_v, frozen, stacked))
+        shared["conjugate"] = False
+    direct = _correct_cd(anchor, e_mf, delta_v, shared, stacked, cfg)
+    retried = anchor.valid & ~direct.converged
+    indices = jnp.nonzero(retried, size=e_mf.size)[0]
+
+    def retry(k, result):
+        index = indices[k]
+        a, e, dv, rows = jax.tree.map(
+            lambda x: jax.lax.dynamic_slice_in_dim(x, index, 1),
+            (anchor, e_mf, delta_v, stacked))
+        if isinstance(a, GraphicalRoots):
+            # A nominal-width crossing may disappear in the CD equation.
+            # Retry only this failed orbital in descending weight order.
+            def next_root(rank, current):
+                trial = a._replace(selected_index=jnp.full_like(a.selected_index, rank))
+                enabled = (~current.converged[0]) & (trial.radius[0] > 0.)
+                return jax.lax.cond(enabled, lambda: _correct_cd(trial, e, dv, shared, rows, cfg),
+                                    lambda: current)
+            first = jax.tree.map(lambda x: jax.lax.dynamic_slice_in_dim(x, index, 1), direct)
+            corrected = jax.lax.fori_loop(1, a.weights.shape[-1], next_root, first)
+            update = corrected.anchor if scan else corrected
+        else:
+            seed = _eta_seed(a, e, dv, shared, rows, path.steps, cfg)
+            update = seed if scan else _correct_cd(seed, e, dv, shared, rows, cfg)
+        return jax.tree.map(lambda x, y: jax.lax.dynamic_update_slice_in_dim(x, y, index, 0),
+                            result, update)
+
+    result = jax.lax.fori_loop(0, retried.sum(), retry, anchor if scan else direct)
+    if scan:
+        result = _correct_cd(result, *live, cfg, scan=True)
+    return result, retried
+
+
+def _qp_config(tol, maxiter):
+    return ScalarRootConfig(ftol=tol, xtol=tol, maxiter=maxiter,
+                            step_cap=_STEP_CAP, slope_floor=_DFDW_MIN)
+
+
 def _qp_forward(f, x0, *, tol, maxiter, method, scan=False, reference=None,
                 target=None, return_info=False, masked_function=None,
                 policy="nearest_on_shell", root_scan=None):
-    cfg = ScalarRootConfig(method=method, ftol=tol, xtol=tol, maxiter=maxiter,
-                           step_cap=_STEP_CAP, slope_floor=_DFDW_MIN)
+    if method != "newton":
+        raise ValueError("A local QP solve requires newton")
+    cfg = _qp_config(tol, maxiter)
     out = solve_quasiparticle_roots(f, x0 if reference is None else reference,
                                   initial_guess=x0, target=target, config=cfg, scan=scan,
                                   masked_function=masked_function, policy=policy,
@@ -418,34 +627,47 @@ def _qp_forward(f, x0, *, tol, maxiter, method, scan=False, reference=None,
     return out if return_info else (out.roots, out.converged)
 
 
-def _masked_qp_residual(e_mf, delta_v, shared, stacked, method):
-    if (method == "secant" and e_mf.size > 1 and "transition" not in shared
-            and _projected_molecular_residue(shared)):
+def _masked_qp_residual(e_mf, delta_v, shared, stacked):
+    if e_mf.size > 1 and _projected_molecular_residue(shared):
         return lambda w, active: qp_residual_batch(w, e_mf, delta_v, shared, stacked, active=active)
     return None
 
 
 @partial(jax.custom_jvp, nondiff_argnums=(5, 6, 7, 8, 9, 10, 11))
 def _qp_solve_implicit(
-    x0: Array, e_mf: Array, delta_v: Array, shared: dict, stacked: dict,
+    x0: Array | QPAnchor | GraphicalRoots, e_mf: Array, delta_v: Array, shared: dict, stacked: dict,
     conjugate: bool, tol: float, maxiter: int, method: str, continuation: bool,
     policy: str, root_scan: QPScan | None,
-) -> tuple[Array, Array, QPCandidates]:
+) -> tuple[Array, Array, QPCandidates, tuple[Array, Array] | None]:
     context = {**shared, "conjugate": conjugate}
-    f = lambda w: qp_residual_batch(w, e_mf, delta_v, context, stacked)
-    out = _qp_forward(f, x0, tol=tol, maxiter=maxiter, method=method,
-                      reference=e_mf, target=x0 if continuation else None, return_info=True,
-                      policy=policy, root_scan=root_scan,
-                      masked_function=_masked_qp_residual(e_mf, delta_v, context, stacked, method))
+    if method == "secular":
+        out = _correct_cd(x0, e_mf, delta_v, context, stacked, _qp_config(tol, maxiter))
+    elif method == "graphical" or isinstance(method, SecularPath):
+        out, retried = _retry_anchors(x0, e_mf, delta_v, context, stacked, method,
+                                     _qp_config(tol, maxiter))
+    else:
+        f = lambda w: qp_residual_batch(w, e_mf, delta_v, context, stacked)
+        out = _qp_forward(f, x0, tol=tol, maxiter=maxiter, method=method,
+                          reference=e_mf, target=x0 if continuation else None, return_info=True,
+                          policy=policy, root_scan=root_scan,
+                          masked_function=_masked_qp_residual(e_mf, delta_v, context, stacked))
     # Encode auxiliary status as a real output inside the custom rule. Boolean
     # custom outputs can acquire active float0 tangents on some JAX versions.
-    status = jnp.stack((out.converged, out.candidate_count, out.branch_valid)).astype(out.roots.dtype)
+    fields = (out.converged, out.candidate_count, out.branch_valid)
+    if method == "graphical":
+        fields += (jnp.where(out.converged, out.anchor.selected_index, -1),)
+    elif isinstance(method, SecularPath):
+        fields += (retried,)
+    status = jnp.stack(fields).astype(out.roots.dtype)
     candidates = jax.tree.map(lambda a: a.astype(out.roots.dtype), out.candidates)
-    return out.roots, status, candidates
+    return out.roots, status, candidates, out.cd_point
 
 
 def _raise_invalid_implicit_gradient(done, df_dw):
     slopes = np.asarray(df_dw)
+    failed = not np.all(np.asarray(done))
+    if failed and np.any(~np.isfinite(slopes)):
+        raise ArithmeticError("QP not converged or branch ambiguous. Frequency slope is nonfinite.")
     if np.any(~np.isfinite(slopes) | (np.abs(slopes) < _DFDW_MIN)):
         raise ArithmeticError(
             "QP implicit differentiation is singular or nonfinite: "
@@ -453,7 +675,7 @@ def _raise_invalid_implicit_gradient(done, df_dw):
         )
     if np.any(slopes < 0):
         raise ArithmeticError('QP implicit differentiation requires a positive quasiparticle slope.')
-    if not np.all(np.asarray(done)):
+    if failed:
         raise ArithmeticError("QP implicit differentiation requires converged roots; QP not converged or branch ambiguous.")
 
 
@@ -462,12 +684,12 @@ def _qp_solve_implicit_jvp(conjugate, tol, maxiter, method, continuation, policy
                            primals, tangents):
     x0, e_mf, delta_v, shared, stacked = primals
     _, de_mf, ddelta_v, dshared, dstacked = tangents
-    root, status, candidates = _qp_solve_implicit(
+    root, status, candidates, point = _qp_solve_implicit(
         *primals, conjugate, tol, maxiter, method, continuation, policy, root_scan)
     done = status[0] > .5
     context = {**shared, "conjugate": conjugate}
     # df_p/dw at the converged roots (inverse Z factors), one per orbital.
-    df_dw = _df_dw_batch(root, e_mf, delta_v, context, stacked)
+    df_dw = point[1] if point is not None else _df_dw_batch(root, e_mf, delta_v, context, stacked)
     if isinstance(df_dw, jax.core.Tracer) or isinstance(done, jax.core.Tracer):
         valid = jnp.all(done & jnp.isfinite(df_dw) & (df_dw >= _DFDW_MIN))
         jax.lax.cond(
@@ -477,18 +699,34 @@ def _qp_solve_implicit_jvp(conjugate, tol, maxiter, method, continuation, policy
         )
     else:
         _raise_invalid_implicit_gradient(done, df_dw)
-    # Hold the root fixed in this partial differential. Its live dependence
-    # remains available when the rule is itself differentiated. The seed is
-    # only a numerical choice; its tangent does not enter the physical root.
-    _, partial_response = jax.jvp(
-        lambda em, dv, sh, st: qp_residual_batch(
-            root, em, dv, {**sh, "conjugate": conjugate}, st
-        ),
-        (e_mf, delta_v, shared, stacked),
-        (de_mf, ddelta_v, dshared, dstacked),
-    )
-    return (root, status, candidates), (-partial_response/df_dw, jnp.zeros_like(status),
-                                        jax.tree.map(jnp.zeros_like, candidates))
+    # Solve the differentiated Dyson equation with the frequency held
+    # fixed in the parameter derivative. The anchor has no tangent.
+    if point is None:
+        _, d_sigma = jax.jvp(
+            lambda sh, st: sigma_cd_batch(root, {**sh, "conjugate": conjugate}, st),
+            (shared, stacked), (dshared, dstacked))
+        dpoint = None
+    else:
+        # Linearize the accepted molecular CD point once. The fixed-root
+        # partial and the total response share the same screening residuals.
+        # Only the second push uses the motion of the QP pole, including
+        # the frequency curvature needed by Z and higher derivatives.
+        _, push = jax.linearize(_cd_point, root, shared, stacked)
+        d_sigma = push(jnp.zeros_like(root), dshared, dstacked)[0]
+    droot = (de_mf + ddelta_v + jnp.real(d_sigma))/df_dw
+    if point is not None:
+        dpoint = push(droot, dshared, dstacked)
+    return (root, status, candidates, point), (
+        droot, jnp.zeros_like(status), jax.tree.map(jnp.zeros_like, candidates), dpoint)
+
+
+def resolve_qp_method(method, initial_guess=None):
+    """An explicit initial spectrum requests local branch continuation."""
+    if method is None:
+        return "graphical" if initial_guess is None else "newton"
+    if not isinstance(method, SecularPath) and method not in ("graphical", "secular", "newton"):
+        raise ValueError("qp_solver must be graphical, newton, secular or a SecularPath")
+    return method
 
 
 def solve_qp_batch(
@@ -501,11 +739,12 @@ def solve_qp_batch(
     tol: float = _TOL,
     maxiter: int = _MAXITER,
     diff_mode: str = "implicit",
-    method: str = "secant",
+    method: str | SecularPath | None = None,
     initial_guess: Array | None = None,
     return_diagnostics: bool = False,
     policy: str = "nearest_on_shell",
     root_scan: QPScan | None = None,
+    max_memory: float = DEFAULT_MAX_MEMORY_MB,
 ) -> tuple[Array, Array] | tuple[Array, Array, QPRootResult]:
     """Solve the quasiparticle equation for a batch of orbitals.
 
@@ -523,8 +762,10 @@ def solve_qp_batch(
         Useful for following a previously identified isolated root. Implicit
         response ignores the seed tangent; root selection itself is discrete.
     method:
-        Static forward algorithm: "secant" (default), "newton" (AD JVP slopes),
-        or "hybrid" (periodic/stalled AD refresh). All use the same implicit
+        Static forward algorithm: "graphical" (default), "newton" (also
+        used for an explicit initial guess), "secular" (dominant
+        zero-width pole) or SecularPath (staged or adaptive broadening).
+        Each pole estimate gets a local CD correction. All use the same implicit
         backward and step/residual convergence checks. Safeguards do not
         establish pole-free brackets or guarantee a particular satellite root.
     policy, root_scan:
@@ -551,7 +792,23 @@ def solve_qp_batch(
     e_mf = jnp.asarray(e_mf, dtype=jnp.float64)
     delta_v = jnp.asarray(delta_v, dtype=jnp.float64)
     occupied = jnp.asarray(occupied, dtype=bool)
-    if initial_guess is None:
+    method = resolve_qp_method(method, initial_guess)
+    anchor = None
+    if method == "graphical":
+        if initial_guess is not None:
+            raise ValueError("graphical selects its own anchor and cannot use qp_initial")
+        anchor = x0 = secular_anchor(e_mf+delta_v, shared, stacked, max_memory=max_memory,
+                                     graph=grid_options(root_scan), centers=e_mf)
+        root_scan = None
+    elif method == "secular" or isinstance(method, SecularPath):
+        if initial_guess is not None or root_scan is not None:
+            raise ValueError("secular selects its own anchor and cannot use qp_initial or qp_scan")
+        anchor = x0 = secular_anchor(e_mf+delta_v, shared, stacked, max_memory=max_memory)
+        if isinstance(method, SecularPath) and not method.adaptive:
+            x0 = _eta_seed(anchor, e_mf, delta_v, shared, stacked, method.steps,
+                           _qp_config(tol, maxiter))
+            method = "secular"
+    elif initial_guess is None:
         x0 = e_mf + jnp.where(occupied, -1e-2, 1e-2)
     else:
         x0 = jnp.asarray(initial_guess)
@@ -564,7 +821,7 @@ def solve_qp_batch(
         # Keep configuration out of the differentiable pytree. Always use
         # the same custom rule, including when only context leaves vary.
         dynamic_shared = {key: value for key, value in shared.items() if key != "conjugate"}
-        root, status, aux = _qp_solve_implicit(
+        root, status, aux, point = _qp_solve_implicit(
             x0, e_mf, delta_v, dynamic_shared, stacked,
             shared.get("conjugate", False), float(tol), int(maxiter), method, initial_guess is not None,
             policy, root_scan,
@@ -574,12 +831,28 @@ def solve_qp_batch(
                                   truncated=aux.truncated > .5)
         done = status[0] > 0.5
         count, branch = status[1].astype(jnp.int32), status[2] > .5
+        if method == "graphical":
+            anchor = anchor._replace(selected_index=status[3].astype(jnp.int32))
+        elif isinstance(method, SecularPath):
+            anchor = anchor._replace(retried=status[3] > .5)
     else:
-        info = _qp_forward(f, x0, tol=float(tol), maxiter=int(maxiter), method=method,
-            scan=True, reference=e_mf, target=x0 if initial_guess is not None else None, return_info=True,
-            policy=policy, root_scan=root_scan,
-            masked_function=_masked_qp_residual(e_mf, delta_v, shared, stacked, method))
-        candidates = info.candidates
+        if method == "secular":
+            info = _correct_cd(x0, e_mf, delta_v, shared, stacked,
+                               _qp_config(tol, maxiter), scan=True)
+        elif method == "graphical" or isinstance(method, SecularPath):
+            info, retried = _retry_anchors(anchor, e_mf, delta_v, shared, stacked, method,
+                                          _qp_config(tol, maxiter), scan=True)
+            if method == "graphical":
+                anchor = anchor._replace(selected_index=jnp.where(
+                    info.converged, info.anchor.selected_index, -1))
+            else:
+                anchor = anchor._replace(retried=retried)
+        else:
+            info = _qp_forward(f, x0, tol=float(tol), maxiter=int(maxiter), method=method,
+                scan=True, reference=e_mf, target=x0 if initial_guess is not None else None, return_info=True,
+                policy=policy, root_scan=root_scan,
+                masked_function=_masked_qp_residual(e_mf, delta_v, shared, stacked))
+        candidates, point = info.candidates, info.cd_point
         root, done, count, branch = info.roots, info.converged, info.candidate_count, info.branch_valid
 
     # Status is an observable, not a differentiable output of the custom
@@ -588,12 +861,19 @@ def solve_qp_batch(
     if not return_diagnostics:
         return root, done
     f0, slope0 = jax.jvp(f, (e_mf,), (jnp.ones_like(e_mf),))
-    slope = _df_dw_batch(root, e_mf, delta_v, shared, stacked)
-    diagnostics = QPRootResult(root, f(root), done,
+    if point is None:
+        residual, slope = jax.jvp(f, (root,), (jnp.ones_like(root),))
+    else:
+        sigma, slope = point
+        residual = root-e_mf-delta_v-sigma.real
+    if anchor is not None:
+        slope = jnp.where(done, slope, jnp.nan)
+    diagnostics = QPRootResult(root, residual, done,
         jnp.where(jnp.abs(slope) >= _DFDW_MIN, 1/jnp.where(slope != 0, slope, 1.), jnp.nan),
         e_mf-f0, jnp.where(jnp.abs(slope0) >= _DFDW_MIN,
                           e_mf-f0/jnp.where(slope0 != 0, slope0, 1.), jnp.nan),
-        jax.lax.stop_gradient(count), jax.lax.stop_gradient(branch), candidates)
+        jax.lax.stop_gradient(count), jax.lax.stop_gradient(branch), candidates,
+        anchor, point)
     return root, done, diagnostics
 
 
@@ -606,7 +886,7 @@ def solve_qp_orbital(
     tol: float = 1e-6,
     maxiter: int = 100,
     diff_mode: str = "implicit",
-    method: str = "secant",
+    method: str | SecularPath | None = None,
     policy: str = "nearest_on_shell",
     root_scan: QPScan | None = None,
 ) -> tuple[float, bool]:
@@ -654,5 +934,5 @@ def solve_qp_orbital(
     return float(root[0]), bool(done[0])
 
 
-__all__ = ["QPScan", "QPCandidates", "QPRootResult", "solve_quasiparticle_roots", "qp_residual",
+__all__ = ["QPScan", "SecularPath", "QPCandidates", "QPRootResult", "solve_quasiparticle_roots", "qp_residual",
            "qp_residual_batch", "sigma_cd_batch", "solve_qp_batch", "solve_qp_orbital"]

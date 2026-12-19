@@ -7,11 +7,13 @@ import numpy as np
 from .._memory import (DEFAULT_MAX_MEMORY_MB, array_device, array_storage_bytes,
                       validate_memory_mb, validate_reserved_bytes, workspace_bytes)
 from ..scf._pytree import pytree_dataclass
+from ._retarded import RetardedBatch
 
 
 @pytree_dataclass(static_fields=("max_memory", "resident_bytes", "working_bytes",
                                  "frequency_batch", "rhs_batch", "projected_residue",
-                                 "screening_config", "retarded_config", "imaginary_working_bytes"))
+                                 "screening_config", "retarded_config", "imaginary_working_bytes",
+                                 "shared_own_poles"))
 @dataclass(frozen=True)
 class GWExecutionPlan:
     max_memory: float
@@ -23,20 +25,43 @@ class GWExecutionPlan:
     screening_config: object = None
     retarded_config: object = None
     imaginary_working_bytes: int | None = None
+    shared_own_poles: bool = False
+
+    @property
+    def retarded_batch_size(self):
+        return self.retarded_config.size if isinstance(self.retarded_config, RetardedBatch) else 0
 
     @property
     def real_axis_config(self):
+        if self.retarded_batch_size:
+            return None
         return self.screening_config if self.retarded_config is None else self.retarded_config
+
+
+def _plan_retarded_batch(config, available, pairs, per_solve, *, extra=0):
+    # Frequencies, contour weights, active flags, sort keys, permutations
+    # and scratch. The contracted output is linear in the number of rows.
+    fixed = extra + 96*pairs
+    if not pairs:
+        return RetardedBatch(1), extra
+    width = min(int(config.size), pairs, (available-fixed)//max(per_solve, 1))
+    if width < 1:
+        raise ValueError("One retarded frequency and its index workspace exceed the memory budget")
+    return RetardedBatch(width), fixed+width*per_solve
 
 
 def _plan_matrix_free(config, q, transitions, dtype, maximum, resident, device, *, nrhs=1):
     from ..solvers import LinearSolverConfig
     from ..solvers.memory import plan_linear
+    from .screened import RetardedConfig, _JACOBI_ROWS
 
     if not isinstance(config, LinearSolverConfig) or config.method != "gmres":
         raise ValueError("Screening configuration must be a shared GMRES LinearSolverConfig")
     # Weighted transition vectors, RHS copies and actual residual checks.
     action_bytes = 8*(q+transitions)*nrhs*dtype.itemsize
+    if isinstance(config, RetardedConfig) and config.jacobi:
+        # Pair squares, real/imaginary reductions and the complex scaling.
+        action_bytes += (8*min(q, _JACOBI_ROWS)*transitions + 4*q)*dtype.itemsize
     return plan_linear(2*q, dtype, config, maximum, resident_bytes=resident,
                        operator_min_bytes=action_bytes, nrhs=nrhs, device=device)
 
@@ -105,7 +130,10 @@ def plan_gw(factors, coefficients, *, nocc, n_targets, n_g, screening_shape, nw,
     imaginary_working = per_frequency*frequencies
 
     real_working = dense_elements*complex_item if pairs else 0
-    if retarded_config is not None:
+    if isinstance(retarded_config, RetardedBatch):
+        retarded_config, real_working = _plan_retarded_batch(
+            retarded_config, available, pairs, complex_item*(dense_elements+16*q))
+    elif retarded_config is not None:
         retarded_config, real_working = _plan_matrix_free(
             retarded_config, q, transitions, dtype, maximum, resident, device, nrhs=int(bool(pairs)))
     elif screening_config is not None:
@@ -116,8 +144,15 @@ def plan_gw(factors, coefficients, *, nocc, n_targets, n_g, screening_shape, nw,
     projected = (retarded_config is not None or screening_config is not None
                  or getattr(device, "platform", "cpu") == "cpu" or dense_residue > available)
     working = max(imaginary_working, real_working if projected else dense_residue)
+    # At an on-shell update the diagonal probes share W^R(0). Budget
+    # the extra RHS panel and (for matrix-free action) transition products.
+    panel = 8 * n_targets * complex_item * (
+        q + (transitions if screening_config or retarded_config else 0))
+    share = projected and n_targets == n_g and n_g > 1 and real_working + panel <= available
+    if share:
+        working = max(working, real_working + panel)
     return GWExecutionPlan(maximum, resident, working, frequencies, rhs, projected,
-                           screening_config, retarded_config, imaginary_working)
+                           screening_config, retarded_config, imaginary_working, share)
 
 
 def plan_qsgw(factors, occupied_virtual, *, nw, max_memory=DEFAULT_MAX_MEMORY_MB,
@@ -163,7 +198,11 @@ def plan_qsgw(factors, occupied_virtual, *, nw, max_memory=DEFAULT_MAX_MEMORY_MB
     rhs = min(max(1, n), max(1, (available-iw_minimum)//max(1, iw_per_rhs)))
     imaginary_working = iw_minimum+rhs*iw_per_rhs
 
-    if retarded_config is not None:
+    if isinstance(retarded_config, RetardedBatch):
+        retarded_config, real_working = _plan_retarded_batch(
+            RetardedBatch(min(n, retarded_config.size)), available, n*n,
+            complex_item*(dense_elements+16*q+2*q*n+4*n), extra=extra)
+    elif retarded_config is not None:
         retarded_config, real_workspace = _plan_matrix_free(
             retarded_config, q, transitions, dtype, maximum, resident+extra, device, nrhs=n)
         real_working = real_workspace+extra

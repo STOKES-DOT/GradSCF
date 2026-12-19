@@ -30,11 +30,11 @@ def _spin_model():
 
 def test_restricted_policy_continuation_and_implicit_response():
     inputs = _model()
-    nearest = gw.g0w0_cd_restricted(**inputs)
+    nearest = gw.g0w0_cd_restricted(**inputs, qp_solver="newton")
     np.testing.assert_allclose(nearest.mo_energy[2], .25, atol=1e-9)
     np.testing.assert_allclose(nearest.qp_weight[2], .2, atol=1e-9)
     # The continuation target takes precedence over the static branch preference.
-    options = dict(qp_policy="largest_weight", qp_tol=1e-10)
+    options = dict(qp_solver="newton", qp_policy="largest_weight", qp_tol=1e-10)
     tracked = gw.g0w0_cd_restricted(**inputs, **options, qp_initial=nearest.mo_energy)
     np.testing.assert_allclose(tracked.mo_energy[2], .25, atol=1e-9)
 
@@ -66,7 +66,7 @@ def test_molecular_candidate_diagnostics_use_original_orbital_indices(path):
         driver, inputs = gw.g0w0_cd_unrestricted, _spin_model()
 
     scan = gw.QPScan(half_width=.34, points=13, max_brackets=3)
-    result = driver(**inputs, qp_policy="largest_weight", qp_scan=scan)
+    result = driver(**inputs, qp_solver="newton", qp_policy="largest_weight", qp_scan=scan)
     c = result.qp_candidates
     assert result.converged
     assert c.energies.shape == result.mo_energy.shape + (6 + scan.max_brackets,)
@@ -86,7 +86,7 @@ def test_molecular_candidate_diagnostics_use_original_orbital_indices(path):
 
 def test_open_shell_cd_forwards_selection_controls():
     fock = jnp.diag(jnp.array([-.9, -.4, .6]))
-    options = dict(qp_policy="largest_weight", qp_scan=gw.QPScan(points=5, max_brackets=2))
+    options = dict(qp_solver="newton", qp_policy="largest_weight", qp_scan=gw.QPScan(points=5, max_brackets=2))
     args = (jnp.stack([fock, fock]), fock, .04 * _model()["df_factors"])
     result = gw.ro_gw_from_integrals(*args, ncore=1, nopen=1, **options)
     assert result.gw.converged and result.gw.qp_candidates.energies.shape == (2, 3, 8)
@@ -113,7 +113,7 @@ def test_noniterative_modes_reject_branch_controls(driver, make):
 def test_facade_branch_controls_invalidate_cached_bse_inputs(mf_type, driver):
     mf = mf_type(gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g")).run()
     scan = gw.QPScan(points=5, max_brackets=2)
-    obj = driver(mf, nw=8, qp_policy="largest_weight", qp_scan=scan).run()
+    obj = driver(mf, nw=8, qp_solver="newton", qp_policy="largest_weight", qp_scan=scan).run()
     assert obj.converged and obj.result.qp_candidates.energies.shape[-1] == 8
     obj.state_signature()
     obj.qp_policy = "nearest_on_shell"

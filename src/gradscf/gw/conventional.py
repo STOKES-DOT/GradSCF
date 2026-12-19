@@ -11,10 +11,13 @@ import jax.numpy as jnp
 
 from .._memory import array_storage_bytes, array_device, workspace_bytes
 from ..ao2mo import transform_eri_blocks
-from ..solvers import LinearOperator, LinearSolverConfig, solve_complex
+from ..solvers import LinearOperator, LinearSolverConfig, solve_complex, solve_linear
 from ..solvers.diagnostics import require_converged_derivative
 from ..solvers.memory import plan_linear, _largest_fitting
-from ._memory import GWExecutionPlan
+from ._memory import GWExecutionPlan, _plan_matrix_free, _plan_retarded_batch
+from ._retarded import RetardedBatch, panel_solve
+
+_DIRECT_LIMIT = 256
 
 
 def _coulomb(source, density, max_memory, reserved_bytes=0):
@@ -40,29 +43,12 @@ def _coulomb(source, density, max_memory, reserved_bytes=0):
     return jnp.einsum("pqrs,rs->pq", source["eri"], density, precision="highest")
 
 
-def prepare(coefficients, energy, *, source, nocc, orbs, gi, oi, va, nw,
-            fock, hcore, density, max_memory, reserved_bytes, config, v_mf):
-    """One fixed orbital frame; energy-dependent dielectric weights stay live."""
-    c = jnp.asarray(coefficients)
-    if sum(x is not None for x in source.values()) != 1:
-        raise ValueError("Supply exactly one of eri, eri_pair_matrix, direct_basis")
-    if jnp.iscomplexobj(c) or any(jnp.iscomplexobj(x) for x in jax.tree.leaves(source)):
-        raise NotImplementedError("Conventional molecular GW requires real orbitals and Coulomb data")
-    t, pairs = len(oi)*len(va), len(orbs)*len(gi)
-    resident = reserved_bytes+array_storage_bytes(*jax.tree.leaves((source, c, energy, fock, hcore, density, v_mf)))
-    # J precedes AO2MO: charge a whole array promotion before either runs.
-    for value in (source.get("eri"), source.get("eri_pair_matrix")):
-        if value is not None:
-            promoted = jnp.result_type(c.dtype, density.dtype, value.dtype)
-            if value.dtype != promoted:
-                resident += value.size*promoted.itemsize
-    # Matrix, three ordered vertices, projected W, and loop/update copies.
-    resident += 8*(2*t*t+6*t*pairs+2*(nw+1)*pairs+3*c.shape[0]**2+4*energy.size)
+def _transition_plan(c, t, pairs, nw, max_memory, resident, config, retarded_config):
     device = array_device(c)
-    workspace_bytes(max_memory, resident_bytes=resident, device=device)
+    available = workspace_bytes(max_memory, resident_bytes=resident, device=device)
     if config is not None and not isinstance(config, LinearSolverConfig):
         raise TypeError("screening_config must be a shared LinearSolverConfig")
-    config = config or LinearSolverConfig(method="gmres" if t > 256 else "direct",
+    config = config or LinearSolverConfig(method="gmres" if t > _DIRECT_LIMIT else "direct",
                                            rtol=1e-11, atol=1e-13, restart=40)
     working, rhs_batch = 0, 1
     if t and pairs:
@@ -83,7 +69,44 @@ def prepare(coefficients, energy, *, source, nocc, orbs, gi, oi, va, nw,
                 return False
         rhs_batch = _largest_fitting(1, pairs, fits)
         config, working = estimate(rhs_batch)
-    plan = GWExecutionPlan(float(max_memory), resident, working, 1, rhs_batch, True, config)
+    # Keep frequency batching bounded independently of the RHS tile size.
+    width = 1
+    if isinstance(retarded_config, RetardedBatch) and t and pairs:
+        retarded_config, real_bytes = _plan_retarded_batch(
+            retarded_config, available, pairs, 16*(8*t*t+12*t))
+        if config.method == "direct":
+            width = min(nw+1, retarded_config.size, max(1, available//working))
+        working = max(real_bytes, working*width)
+    elif retarded_config is not None and not isinstance(retarded_config, RetardedBatch):
+        # V_TT is resident. No auxiliary-to-transition projection is needed.
+        retarded_config, real_bytes = _plan_matrix_free(
+            retarded_config, t, 0, c.dtype, max_memory, resident, device,
+            nrhs=int(bool(pairs)))
+        working = max(working, real_bytes)
+    return GWExecutionPlan(float(max_memory), resident, working, width, rhs_batch, True,
+                           config, retarded_config)
+
+
+def prepare(coefficients, energy, *, source, nocc, orbs, gi, oi, va, nw,
+            fock, hcore, density, max_memory, reserved_bytes, config, v_mf,
+            retarded_config=None):
+    """One fixed orbital frame; energy-dependent dielectric weights stay live."""
+    c = jnp.asarray(coefficients)
+    if sum(x is not None for x in source.values()) != 1:
+        raise ValueError("Supply exactly one of eri, eri_pair_matrix, direct_basis")
+    if jnp.iscomplexobj(c) or any(jnp.iscomplexobj(x) for x in jax.tree.leaves(source)):
+        raise NotImplementedError("Conventional molecular GW requires real orbitals and Coulomb data")
+    t, pairs = len(oi)*len(va), len(orbs)*len(gi)
+    resident = reserved_bytes+array_storage_bytes(*jax.tree.leaves((source, c, energy, fock, hcore, density, v_mf)))
+    # J precedes AO2MO: charge a whole array promotion before either runs.
+    for value in (source.get("eri"), source.get("eri_pair_matrix")):
+        if value is not None:
+            promoted = jnp.result_type(c.dtype, density.dtype, value.dtype)
+            if value.dtype != promoted:
+                resident += value.size*promoted.itemsize
+    # Matrix, three ordered vertices, projected W, and loop/update copies.
+    resident += 8*(2*t*t+6*t*pairs+2*(nw+1)*pairs+3*c.shape[0]**2+4*energy.size)
+    plan = _transition_plan(c, t, pairs, nw, max_memory, resident, config, retarded_config)
     potential = (jnp.asarray(fock)-jnp.asarray(hcore)-_coulomb(source, density, max_memory, reserved_bytes=resident-
                      array_storage_bytes(density, *jax.tree.leaves(source)))
                  if v_mf is None else jnp.asarray(v_mf))
@@ -104,15 +127,30 @@ def prepare(coefficients, energy, *, source, nocc, orbs, gi, oi, va, nw,
         plan=plan, delta_v=jnp.zeros_like(energy).at[jnp.asarray(orbs)].set(delta))
 
 
+def _transition_solve(matrix, weights, right, config):
+    """Checked (I-DV)^-1 D C_R action for diagonal and off-diagonal GW."""
+    real = not jnp.iscomplexobj(weights)
+    def apply(x):
+        weighted = weights if x.ndim == 1 else weights[:, None]
+        product = matrix @ x if real else (matrix @ x.real)+1j*(matrix @ x.imag)
+        return x-weighted*product
+    op = LinearOperator(matrix.shape, jnp.result_type(matrix, weights), apply, matmat=apply)
+    rhs = weights[:, None]*right
+    if real:
+        return solve_linear(op, rhs, config=config)
+    jacobi = None
+    if getattr(config, "jacobi", False):
+        diagonal = jax.lax.stop_gradient(1-weights*jnp.diag(matrix))
+        valid = jnp.isfinite(diagonal) & (jnp.abs(diagonal) > jnp.sqrt(jnp.finfo(weights.dtype).eps))
+        jacobi = 1/jnp.where(valid, diagonal, 1.)
+    return solve_complex(op, rhs, config=config, inverse_diagonal=jacobi)
+
+
 def product(matrix, weights, left, right, config):
     """C_L^T (I-DV)^-1 D C_R; ordered raw inputs are not symmetrized."""
     if not weights.size or not right.size:
         return jnp.zeros(right.shape[1:], dtype=jnp.result_type(left, right, weights))
-    def apply(x):
-        weighted = weights if x.ndim == 1 else weights[:, None]
-        return x-weighted*((matrix @ x.real)+1j*(matrix @ x.imag))
-    op = LinearOperator(matrix.shape, jnp.result_type(matrix, weights), apply, matmat=apply)
-    solved = solve_complex(op, weights[:, None]*right, config=config)
+    solved = _transition_solve(matrix, weights, right, config)
     value = jnp.sum(left*solved.solution, axis=0)
     return require_converged_derivative(value, solved.converged)
 
@@ -136,7 +174,24 @@ def screened(preparation, gap, frequencies):
             return jax.lax.dynamic_update_slice_in_dim(output, value, start, axis=0)
         return jax.lax.fori_loop(0, (p*g+block-1)//block, jax.checkpoint(body),
                                 jnp.zeros(p*g, dtype=right.dtype)).reshape(p, g)
-    return jax.lax.map(jax.checkpoint(frequency), frequencies)
+    batch = plan.frequency_batch if plan.frequency_batch > 1 else None
+    return jax.lax.map(jax.checkpoint(frequency), frequencies, batch_size=batch)
+
+
+def _retarded_weights(w, gap, eta):
+    return 2*(1/(w-gap+2j*eta)-1/(w+gap))
+
+
+def retarded_action(frequencies, rhs, transition, eta, config):
+    """Solve (I-DV)Y = D R directly in complex transition space."""
+    gap, matrix = transition["gap"], transition["matrix"]
+    eye = jnp.eye(gap.size, dtype=jnp.complex128)
+
+    def dielectric(w):
+        return eye - _retarded_weights(w, gap, eta)[:, None]*matrix
+
+    weighted = _retarded_weights(frequencies[:, None], gap, eta)[:, :, None]*rhs
+    return panel_solve(frequencies, weighted, dielectric, config)
 
 
 def residue(omega, ctx):
@@ -145,14 +200,16 @@ def residue(omega, ctx):
     weights = _static_residue_weights(omega, ctx["mo_energy"], ctx["ef"], ctx["occupation_sign"])
     left, right = ctx["c_left"], ctx["c_right"]
     gap, eta = data["gap"], ctx["eta"]
+    plan = ctx["execution_plan"]
+    config = plan.real_axis_config or plan.screening_config
     if not gap.size or not right.shape[1]:
         return jnp.asarray(0j, dtype=jnp.complex128)
     def pole(index):
         def active(_):
             frequency = jnp.abs(ctx["mo_energy"][index]-omega)
-            d = 2*(1/(frequency-gap+2j*eta)-1/(frequency+gap))
+            d = _retarded_weights(frequency, gap, eta)
             return product(data["matrix"], d, left[:, index, None],
-                           right[:, index, None], ctx["execution_plan"].screening_config)[0]
+                           right[:, index, None], config)[0]
         # Dynamic indices need take rather than Python slices under tracing.
         return weights[index]*jax.lax.cond(weights[index] != 0, active,
                                           lambda _: jnp.asarray(0j, dtype=jnp.complex128), None)
@@ -169,8 +226,8 @@ def g0w0_conventional(*, mo_energy, mo_coeff, nocc, eri, eri_pair_matrix, direct
                       mo_energy_poles, screening_energy,
                       g_orbitals, screening_occupied, screening_virtual, linearized,
                       evaluate_only, qp_initial, qp_tol, max_memory, reserved_bytes,
-                      screening_config, v_mf_matrix, _preparation=None):
-    from .g0w0 import _requested_orbitals, _window_indices, _qp_loop
+                      screening_config, v_mf_matrix, _preparation=None, retarded_config=None):
+    from .g0w0 import _graphical_batch, _requested_orbitals, _window_indices, _qp_loop
     from .outer_response import require_occupation_gap
     from .freq import scaled_legendre_grid
     from .types import GWResult
@@ -189,11 +246,14 @@ def g0w0_conventional(*, mo_energy, mo_coeff, nocc, eri, eri_pair_matrix, direct
         raise ValueError("G/W spectra must match the full MO spectrum")
     require_occupation_gap(poles, nocc, "Conventional GW G")
     require_occupation_gap(screen, nocc, "Conventional GW W")
+    if retarded_config is None and len(oi)*len(va) <= _DIRECT_LIMIT:
+        retarded_config = _graphical_batch(qp_solver, c, screening_config)
     data = _preparation if _preparation is not None else prepare(c, e,
         source=dict(eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis),
         nocc=nocc, orbs=orbs, gi=gi, oi=oi, va=va, nw=nw, fock=fock_matrix,
         hcore=hcore_matrix, density=density_matrix, max_memory=max_memory,
-        reserved_bytes=reserved_bytes, config=screening_config, v_mf=v_mf_matrix)
+        reserved_bytes=reserved_bytes, config=screening_config, v_mf=v_mf_matrix,
+        retarded_config=retarded_config)
     gap = (screen[jnp.asarray(va, dtype=jnp.int32)][None, :]-screen[jnp.asarray(oi, dtype=jnp.int32)][:, None]).reshape(-1)
     frequencies, wts = scaled_legendre_grid(nw)
     w = data.get("projected")

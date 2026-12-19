@@ -32,10 +32,44 @@ from .g0w0 import (
     _validate_qp_controls, _window_indices,
 )
 from .evgw import evgw_cd_restricted
+from .qp import SecularPath, resolve_qp_method
+from ._continuation import check_steps
 from ._iterations import progress_options, run_driver
 from .integrals import _integral_device
 from ..scf.reference import reference_state_signature, _array_signature
 from .._memory import DEFAULT_MAX_MEMORY_MB
+
+
+# Compile the full adaptive loop once per static algorithm and orbital layout.
+# All numerical reference data, including ERIs and prepared projections, are
+# dynamic leaves. Never cache a solution or a geometry-dependent dielectric.
+_compiled_ev = jax.jit(evgw_cd_restricted, static_argnames=(
+    "nocc", "orbs", "nw", "eta", "max_iter", "tol", "damping", "update_w",
+    "g_orbitals", "screening_occupied", "screening_virtual", "max_memory",
+    "reserved_bytes", "screening_config", "retarded_config", "ev_solver",
+    "continuation_steps", "continuation_method", "continuation_eta",
+))
+
+
+def _adaptive_driver(*, _on_iteration=None, _progress=None, **inputs):
+    if _progress is not None:
+        raise ValueError("Adaptive evGW cannot resume or checkpoint an outer iteration")
+    from .._memory import array_device, compiled_memory_mb, workspace_bytes
+    device = array_device(inputs["mo_energy"])
+    budget = compiled_memory_mb(inputs["max_memory"], device)
+    inputs["max_memory"] = budget
+    if "_preparation" in inputs:
+        data = inputs["_preparation"]
+        plan = data["plan"]
+        budget = min(budget, plan.max_memory)
+        workspace_bytes(budget, device=device, resident_bytes=plan.resident_bytes+plan.working_bytes)
+        inputs["_preparation"] = dict(data, plan=replace(plan, max_memory=budget))
+    result = _compiled_ev(**inputs)
+    if _on_iteration is not None and result.ev_iterations is not None:
+        _on_iteration(residual_norm=jnp.max(jnp.abs(result.qp_residual)),
+                      predictor_steps=result.ev_iterations.predictor_steps,
+                      cd_steps=result.ev_iterations.cd_steps)
+    return result
 
 
 def _use_cpu_resolvent(arrays, *, nmo, transitions, max_memory=DEFAULT_MAX_MEMORY_MB, nw=100, reserved_bytes=0):
@@ -72,19 +106,34 @@ class GW:
         Dyson self-consistency). This facade performs eager orchestration;
         differentiable array drivers expose their own response configuration.
     max_cycle, conv_tol, damp:
-        Outer evGW/evGW0 iteration limit, Dyson residual tolerance (Ha), and
-        damping. These do not alter the inner G0W0 secant controls.
+        Outer iteration limit, residual tolerance (Ha), and damping for
+        evGW/evGW0 and qsGW. These do not alter the G0W0 controls.
+    continuation_steps:
+        Positive N enables exchange-to-full correlation continuation for
+        RI evGW, evGW0 and qsGW with a maximum increment of 1/N.
+    continuation_method:
+        "coupling" steps in the correlation strength. "arclength" steps in
+        the joint orbital-energy or Fock state and correlation strength.
+    continuation_eta:
+        Starting broadening (Ha) for an optional linear path to the physical eta.
+    ev_solver:
+        "standard" uses the ordinary eigenvalue iteration. "adaptive" uses
+        a multipole predictor and a coupled CD corrector for evGW or evGW0.
+    diis_space:
+        For qsGW, use a positive history length to mix the full effective
+        Hamiltonian. Zero preserves eigenvalue damping.
     g_orbitals, screening_occupied, screening_virtual:
         Independent correlation-sum windows in original zero-based MO indices.
         None retains all allowed indices; empty windows suppress correlation.
         QP target indices are supplied separately to run(orbs=...).
     qp_solver:
-        G0W0 forward root method: "secant" (default), "newton" or "hybrid".
+        G0W0 uses "graphical" by default. Choose "newton", "secular" or
+        SecularPath to override it.
         This is separate from the physical method and cannot select an evGW
         outer iteration algorithm. The implicit QP backward is shared.
     qp_policy, qp_scan:
-        G0W0 candidate ranking ("nearest_on_shell" or "largest_weight")
-        and optional targeted ``QPScan``. See :func:`g0w0_cd_restricted`.
+        Newton candidate ranking and optional ``QPScan``. For graphical
+        selection, qp_scan controls the grid and weight ranking is fixed.
     nw:
         Imaginary-axis quadrature size (default 100, PySCF convention).
     eta:
@@ -101,7 +150,7 @@ class GW:
         Optional shared GMRES config for molecular CD screening. Omit for bounded dense/small
         CPU RPA screening. Use density_fit(auxbasis) for independent RI.
     retarded_config:
-        Optional matrix-free GMRES configuration for the real-axis CD terms.
+        Optional GMRES configuration or RetardedBatch for real-axis CD terms.
         The imaginary axis keeps its own screening configuration.
     iw_time_grid:
         Optional fixed imaginary-time fit for the imaginary axis in G0W0,
@@ -111,15 +160,21 @@ class GW:
     def __init__(self, mf, *, nw: int | None = None, eta: float = 1e-3,
                  method: str = "g0w0", max_cycle: int = 20, conv_tol: float = 1e-6,
                  damp: float = 0.0, g_orbitals=None, screening_occupied=None,
-                 screening_virtual=None, qp_solver="secant", qp_policy="nearest_on_shell",
+                 screening_virtual=None, qp_solver=None, qp_policy="nearest_on_shell",
                  qp_scan=None, beta=None, mixing=.5,
                  max_memory=None, screening_config=None, retarded_config=None, iw_time_grid=None,
-                 scgw_grid=None):
+                 scgw_grid=None, diis_space=0, continuation_steps=0, continuation_method="coupling",
+                 continuation_eta=None, ev_solver="standard"):
         if getattr(mf, "mo_energy", None) is None:
             raise RuntimeError("GW requires a converged mean-field object; call mf.kernel() first.")
-        self.qp_solver = qp_solver
+        self.ev_solver = ev_solver
         self.qp_policy, self.qp_scan = qp_policy, qp_scan
         self.method = str(method).lower()
+        self.qp_solver = resolve_qp_method(qp_solver) if self.method == "g0w0" else qp_solver
+        self.diis_space = diis_space
+        self.continuation_steps = continuation_steps
+        self.continuation_method = continuation_method
+        self.continuation_eta = continuation_eta
         if scgw_grid is not None:
             from .sparse_ir import SparseIRGrid
 
@@ -189,8 +244,9 @@ class GW:
         return (
             self.nw,
             self.eta,
-            self.method, self.max_cycle, self.conv_tol, self.damp, self.qp_solver,
-            self.qp_policy, self.qp_scan, self.beta, self.mixing,
+            self.method, self.max_cycle, self.conv_tol, self.damp, self.diis_space, self.qp_solver, self.ev_solver,
+            self.qp_policy, self.qp_scan, self.continuation_steps, self.continuation_method,
+            self.continuation_eta, self.beta, self.mixing,
             self.max_memory, self.screening_config, self.retarded_config,
             tuple(_array_signature(x) for x in jax.tree.leaves(self.iw_time_grid)),
             jax.tree.structure(self.scgw_grid),
@@ -237,20 +293,24 @@ class GW:
             tuple(None if x is None else _array_signature(x) for x in arrays),
         )
 
-    def get_bse_inputs(self, *, max_aux=1024, max_factor_elements=20_000_000):
-        """Validated fixed-frame GW screening snapshot; no BSE dependency."""
+    def get_bse_inputs(self, *, max_aux=1024, max_factor_elements=20_000_000, matrix_free=False):
+        """Export spectra and integrals or the AO source for tiled Davidson.
+
+        With matrix_free=True the conventional branch returns AO metadata
+        and coefficients for selected transforms, leaving mo_eri unset.
+        """
         if self.method == "scgw":
             raise NotImplementedError(
                 "Molecular Matsubara scGW needs validated analytic continuation and QP "
                 "coverage before a static BSE reference can be constructed.")
-        if self._conventional and self.result is not None:
-            raise NotImplementedError("Static BSE export of a conventional four-center GW source is not implemented; no implicit factorization is performed")
         if self._streamed_ri and self.result is not None:
             raise NotImplementedError("BSE export requires complete RI factors; use dense or packed independent RI")
-        if self.result is None or self._ao_factors is None:
+        if self.result is None or (self._ao_factors is None and not self._conventional):
             raise RuntimeError("Run GW before requesting BSE inputs")
-        naux = self._ao_factors.shape[0]
+        naux = 0 if self._conventional else self._ao_factors.shape[0]
         nmo = self.result.mo_coeff.shape[1]
+        if self._conventional and not matrix_free and nmo**4 > max_factor_elements:
+            raise ValueError("BSE mo_eri exceeds max_factor_elements before MO transformation")
         if naux > max_aux:
             raise ValueError("BSE screening exceeds max_aux before MO transformation")
         if naux * nmo * nmo > max_factor_elements:
@@ -275,7 +335,24 @@ class GW:
             )
             self._dipole_ao = completed.dipole_integrals
         ao_factors = self._ao_factors
-        if ao_factors.ndim == 2:
+        mo_eri = None
+        ao_source = None
+        if self._conventional:
+            from .._memory import tree_storage_bytes
+            from ..ao2mo import transform_eri_blocks
+
+            source = self._conventional_source()
+            c = self.result.mo_coeff
+            reserved = tree_storage_bytes(mf._scf_inputs, mf.scf_result, self.result,
+                                          self._dipole_ao, exclude=(source, c))
+            if matrix_free:
+                ao_source = dict(mo_coeff=c, max_memory=self.max_memory,
+                                 reserved_bytes=reserved, **source)
+            else:
+                mo_eri, = transform_eri_blocks((c,), ((0, 0, 0, 0),), **source,
+                    max_memory=self.max_memory, reserved_bytes=reserved)
+            mo_factors = None
+        elif ao_factors.ndim == 2:
             from .._memory import array_device, array_storage_bytes, workspace_bytes
             from ..ao2mo import MOIntegralProvider
             from ..integrals.molecular.density_fitting import unpack_factors
@@ -298,6 +375,8 @@ class GW:
             qp_energy=self.result.mo_energy,
             screening_energy=self.result.screening_energy,
             mo_factors=mo_factors,
+            mo_eri=mo_eri,
+            ao_source=ao_source,
             mo_coeff=self.result.mo_coeff,
             ao_factors=ao_factors,
             nocc=int(np.count_nonzero(np.asarray(mf.mo_occ))),
@@ -342,41 +421,18 @@ class GW:
     def conventional(self):
         """Use actual packed/direct four-center CD, without auxiliary/spectral factors.
 
-        The SCF reference is unchanged. Restricted G0W0/evGW are supported;
-        the factor-based static BSE adapter is a separate capability boundary.
+        The SCF reference is unchanged. Supports restricted G0W0, evGW, qsGW and scGW.
         """
-        if self.method not in {"g0w0", "evgw", "evgw0"}:
-            raise NotImplementedError("Conventional screening currently supports G0W0 and evGW")
+        if self.method not in {"g0w0", "evgw", "evgw0", "qsgw", "scgw"}:
+            raise NotImplementedError("Conventional screening requires G0W0, evGW, qsGW or scGW")
         self._conventional, self.auxbasis = True, None
         self._packed_ri = self._streamed_ri = False
         self._ri_key = self._ri_factors = self._ao_factors = None
         return self
 
     def _conventional_source(self):
-        mean_field = self._scf
-        inputs = mean_field._scf_inputs
-        for name in ("direct_basis", "eri_pair_matrix", "eri"):
-            value = getattr(inputs, name, None)
-            if value is not None:
-                return {name: value}
-        mol = getattr(mean_field, "mol", None)
-        route = _integral_device(mean_field)
-        if not getattr(mol, "cart", True):
-            from ..integrals import make_plan, prepare_basis
-            from ..integrals.backends.native.jk import NativeDirectBasis
-
-            topology, parameters = prepare_basis(mean_field._spec(), mol.basis, cart=mol.cart)
-            return {"direct_basis": NativeDirectBasis(make_plan(topology), parameters,
-                                                      integral_device=route)}
-        # Keep learned contraction/exponent values and their AO normalization;
-        # a named molecular basis need not describe the actual SCF basis.
-        from ..integrals.libcint import bind_cartesian
-        basis = getattr(inputs, "basis", None)
-        if basis is None:
-            raise RuntimeError("Conventional GW requires the actual AO basis or a native/packed Coulomb source")
-        provider = bind_cartesian(basis).direct()
-        primitive = replace(provider.primitive_basis, integral_device=route)
-        return {"direct_basis": replace(provider, primitive_basis=primitive)}
+        from .integrals import conventional_source
+        return conventional_source(self._scf)
 
     def density_fit(self, auxbasis="def2-universal-jkfit", *, packed=False, streamed=False):
         """Use independent fixed-geometry RI of the converged SCF reference.
@@ -409,6 +465,13 @@ class GW:
         progress = progress_options(self, resume, progress_file, checkpoint_interval)
         if self.method not in {"g0w0", "evgw", "evgw0", "qsgw", "scgw"}:
             raise ValueError("GW method must be g0w0, evgw, evgw0, qsgw or scgw")
+        if self.ev_solver != "standard" and self.method not in {"evgw", "evgw0"}:
+            raise ValueError("ev_solver requires evGW or evGW0")
+        check_steps(self.continuation_steps, self.continuation_method, self.continuation_eta)
+        if self.continuation_steps and self.method not in {"evgw", "evgw0", "qsgw"}:
+            raise ValueError("continuation_steps requires evGW, evGW0 or qsGW")
+        if self.method != "qsgw" and self.diis_space:
+            raise ValueError("GW facade diis_space is supported only for qsGW")
         if self.scgw_grid is not None and self.method != "scgw":
             raise ValueError("scgw_grid requires method='scgw'")
         if self.method in {"qsgw", "scgw"} and self._streamed_ri:
@@ -420,7 +483,8 @@ class GW:
             raise NotImplementedError("Matsubara scGW does not use the CD screening configuration")
         if self.iw_time_grid is not None and self.method in {"qsgw", "scgw"}:
             raise NotImplementedError("The imaginary-time CD grid supports restricted G0W0 and evGW methods")
-        _validate_qp_controls(self.qp_solver, self.qp_policy, self.qp_scan, method=self.method)
+        qp_solver = _validate_qp_controls(self.qp_solver, self.qp_policy, self.qp_scan,
+                                          method=self.method, eta=self.eta)
         mf = self._scf
         signature=self._source_signature()
         result = getattr(mf, "scf_result", None)
@@ -435,8 +499,8 @@ class GW:
             raise NotImplementedError("Restricted GW facade requires real closed-shell orbitals")
         if not np.array_equal(mo_occ,np.r_[np.full(nocc,2.),np.zeros(len(mo_occ)-nocc)]):
             raise ValueError("Restricted GW requires integer closed-shell occupations, occupied first")
-        if self._conventional and self.method not in {"g0w0", "evgw", "evgw0"}:
-            raise NotImplementedError("Conventional screening currently supports G0W0 and evGW")
+        if self._conventional and self.method not in {"g0w0", "evgw", "evgw0", "qsgw", "scgw"}:
+            raise NotImplementedError("Conventional screening requires G0W0, evGW, qsGW or scGW")
         factors = None if self._conventional or self._streamed_ri else self._df_factors()
         source = self._conventional_source() if self._conventional else dict(df_factors=factors)
         matrix_method = self.method in {"qsgw", "scgw"}
@@ -457,10 +521,16 @@ class GW:
                     (self.g_orbitals, self.screening_occupied, self.screening_virtual)):
                 raise ValueError("qsGW/scGW require the complete orbital space.")
             common = dict(mo_energy=result.mo_energy, mo_coeff=result.mo_coeff,
-                nocc=nocc, df_factors=factors, hcore_matrix=result.hcore_matrix,
+                nocc=nocc, **source, hcore_matrix=result.hcore_matrix,
                 nw=self.nw, max_iter=self.max_cycle, tol=self.conv_tol)
             if self.method == "qsgw":
                 from .qsgw import qsgw_cd_restricted
+                if self.diis_space:
+                    common["diis_space"] = self.diis_space
+                if self.continuation_steps:
+                    common.update(continuation_steps=self.continuation_steps,
+                                  continuation_method=self.continuation_method,
+                                  continuation_eta=self.continuation_eta)
                 res = run_driver(self, qsgw_cd_restricted, progress=progress, **common,
                     eta=self.eta, damping=self.damp,
                     max_memory=self.max_memory, reserved_bytes=extra, screening_config=self.screening_config,
@@ -477,8 +547,8 @@ class GW:
                 from .scgw import scgw_matsubara_restricted
                 res = run_driver(self, scgw_matsubara_restricted, progress=progress, **common,
                     beta=self.beta, grid=self.scgw_grid,
-                    max_memory=self.max_memory if self.scgw_grid is not None else None,
-                    reserved_bytes=extra if self.scgw_grid is not None else 0,
+                    max_memory=self.max_memory if self._conventional or self.scgw_grid is not None else None,
+                    reserved_bytes=extra if self._conventional or self.scgw_grid is not None else 0,
                     mixing=self.mixing, nuclear_repulsion=result.nuclear_repulsion)
             self.result, self.converged = res, res.converged
             self.mo_energy, self.mo_coeff = res.mo_energy, res.mo_coeff
@@ -488,7 +558,9 @@ class GW:
         driver = _run_g0w0_numerics if self.method == "g0w0" else evgw_cd_restricted
         g_window, occupied_window, virtual_window = (
             self.g_orbitals, self.screening_occupied, self.screening_virtual)
-        if self.method == "g0w0" or self._streamed_ri:
+        if self.ev_solver == "adaptive":
+            driver = _adaptive_driver
+        if self.method == "g0w0" or self._streamed_ri or self.ev_solver == "adaptive":
             nmo = result.mo_energy.shape[0]
             orbs = _requested_orbitals(orbs, nmo)
             g_window = _window_indices(g_window, range(nmo), "g_orbitals")
@@ -513,8 +585,9 @@ class GW:
         if self.method == "g0w0":
             use_default_screening = all(config is None for config in
                 (self.screening_config, self.retarded_config, self.iw_time_grid))
-            controls.update(qp_solver=self.qp_solver, qp_policy=self.qp_policy, qp_scan=self.qp_scan,
+            controls.update(qp_solver=qp_solver, qp_policy=self.qp_policy, qp_scan=self.qp_scan,
                 resolvent_expansion=factors is not None and use_default_screening
+                and not isinstance(qp_solver, SecularPath)
                 and _use_cpu_resolvent((result.mo_energy, result.mo_coeff, factors,
                     result.fock_matrix, result.hcore_matrix, result.density_matrix),
                     nmo=nmo, transitions=len(occupied_window)*len(virtual_window),
@@ -522,6 +595,12 @@ class GW:
         else:
             controls.update(max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
                             update_w=self.method == "evgw")
+            if self.ev_solver != "standard":
+                controls["ev_solver"] = self.ev_solver
+            if self.continuation_steps:
+                controls.update(continuation_steps=self.continuation_steps,
+                                continuation_method=self.continuation_method,
+                                continuation_eta=self.continuation_eta)
         from .._memory import array_device
         with jax.default_device(array_device(result.mo_energy)):
             res = run_driver(self, driver, progress=progress,
