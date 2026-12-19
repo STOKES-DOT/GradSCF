@@ -64,6 +64,7 @@ def solve_nonlinear(
     observable,
     config=None,
     linear_config=None,
+    response_preconditioner=None,
     valid_inputs=True,
     max_memory=None,
     reserved_bytes=0,
@@ -76,6 +77,8 @@ def solve_nonlinear(
     update(x,R) supplies a preconditioned trial vector. observable supplies the
     scalar convergence monitor. Both the true infinity-norm residual and scalar
     change must converge; damping/history do not alter the differentiated equation.
+    An optional response_preconditioner(x) builds the GMRES inverse action
+    from the converged numerical solution. It never updates the DIIS iterate.
     With record_history, return (result, history). Its first result.iterations
     rows hold the post-DIIS observable, absolute change and residual infinity norm.
     """
@@ -104,12 +107,13 @@ def solve_nonlinear(
         return (result, history) if cfg.record_history else result
 
     def numerical_forward(seed):
-        norm = lambda x: jnp.max(jnp.abs(residual(x)))
+        norm = lambda rx: jnp.max(jnp.abs(rx))
         state = _carry
         if state is None:
             zeros = jnp.zeros((cfg.diis_space, seed.size), dtype=seed.dtype)
             zero = jnp.array(0, jnp.int32)
-            state = NonlinearState(seed, observable(seed), norm(seed), jnp.array(jnp.inf, seed.dtype),
+            initial_error = residual(seed)
+            state = NonlinearState(seed, observable(seed), norm(initial_error), jnp.array(jnp.inf, seed.dtype),
                                    zero, zeros, zeros, zero, zero, history)
         stop = cfg.maxiter if _stop is None else _stop
 
@@ -122,21 +126,23 @@ def solve_nonlinear(
                 & jnp.asarray(valid_inputs)
             )
 
-        def step(s):
-            x, e, r, de, k, hist, err, head, count, rows = s
-            trial = update(x, residual(x))
+        def step(carry):
+            s, rx = carry
+            x, e, _, _, k, hist, err, head, count, rows = s
+            trial = update(x, rx)
             trial = (1 - cfg.damping) * trial + cfg.damping * x
-            hist, err, head, count = diis_push(
-                trial, residual(trial), hist, err, head, count
-            )
-            trial = jax.lax.cond(
+            trial_error = residual(trial)
+            hist, err, head, count = diis_push(trial, trial_error, hist, err, head, count)
+
+            def extrapolate():
+                mixed = diis_solve(hist, err, count)
+                return mixed, residual(mixed)
+
+            trial, rx = jax.lax.cond(
                 (count >= 2) & (k + 1 >= cfg.diis_start),
-                lambda _: diis_solve(hist, err, count),
-                lambda _: trial,
-                None,
-            )
+                extrapolate, lambda: (trial, trial_error))
             new_energy = observable(trial)
-            new_norm = norm(trial)
+            new_norm = norm(rx)
             change = jnp.abs(new_energy - e)
             if cfg.record_history:
                 rows = rows.at[k].set(jnp.stack((new_energy, change, new_norm)))
@@ -151,9 +157,17 @@ def solve_nonlinear(
                 head,
                 count,
                 rows,
-            )
+            ), rx
 
-        return jax.lax.while_loop(condition, step, state)
+        def run(rx):
+            return jax.lax.while_loop(lambda c: condition(c[0]), step, (state, rx))[0]
+
+        # Keep the accepted residual local to this chunk. Checkpoints store
+        # its norm and the pre-DIIS rings, so an active restart needs one
+        # fresh evaluation at state.x. A stopped chunk needs none.
+        if _carry is None:
+            return run(initial_error)
+        return jax.lax.cond(condition(state), lambda: run(residual(state.x)), lambda: state)
 
     # Stop every physical input before tracing derivatives of the numerical
     # trajectory. Stopping only the returned state is too late for nested AD:
@@ -173,7 +187,8 @@ def solve_nonlinear(
     # chunks. Intermediate states are not physical roots and have no AD rule.
     if _stop is not None:
         return state, valid
-    x = attach_root(residual, x, config=linear_config, converged=valid,
+    preconditioner = None if response_preconditioner is None else response_preconditioner(x)
+    x = attach_root(residual, x, config=linear_config, converged=valid, preconditioner=preconditioner,
         max_memory=max_memory, reserved_bytes=reserved_bytes+array_storage_bytes(initial),
         operator_min_bytes=operator_min_bytes)
     result = NonlinearResult(x, k, r, de, valid)

@@ -7,7 +7,10 @@ from dataclasses import dataclass
 import jax.numpy as jnp
 
 from ..scf._pytree import pytree_dataclass
-from .qp import QPCandidates
+from .qp import QPCandidates, QPAnchor
+from ._graphical import GraphicalRoots
+from ._arclength import ContinuationTrace
+from ._adaptive import EVIterations
 
 
 @pytree_dataclass(static_fields=("nw", "g_orbitals", "screening_occupied", "screening_virtual", "method"))
@@ -28,14 +31,13 @@ class GWResult:
         updated for qsGW/scGW).
     converged:
         True when every requested Dyson residual meets the tolerance.
-        Secant solves additionally require |dx| < tol. A scalar boolean
-        array under JAX transformations, rather than static pytree metadata.
+        Nonlinear molecular roots also require a valid local branch.
+        This is a scalar boolean array under JAX transformations.
         For qsGW, this instead certifies the static Fock residual together
         with the undamped spectral and density updates.
     converged_mask:
-        Per-orbital convergence flags (False where the secant iteration did
-        not meet the step and residual tolerances; the returned energy is
-        then the best-residual iterate). Orbitals not requested are marked True.
+        Per-orbital convergence flags. Failed iterates are diagnostics only.
+        Orbitals outside the requested window are marked True.
     sigma_qp:
         Diagonal correlation self-energy at the converged QP energies
         (complex), same shape as ``mo_energy``; ``None`` when not stored.
@@ -63,6 +65,10 @@ class GWResult:
         Trial energies, residuals (Ha), weights and validity append a trial
         axis to the ``mo_energy`` shape. Unrequested orbitals have NaN trials,
         false flags and selected index -1. Other drivers leave this field None.
+    qp_graphical:
+        Stopped finite-width grid candidates in original MO order. The
+        selected slot is zero-based, or -1 for a failed or unrequested root.
+        Read mo_energy and qp_weight for the corrected CD values.
     g_orbitals, screening_occupied, screening_virtual:
         Recorded original-MO correlation windows. For restricted periodic CD,
         these band-index windows apply at every screening/internal k point;
@@ -109,6 +115,12 @@ class GWResult:
     # need not be mutually orthogonal and never replace the KS/BSE MO frame.
     qp_vectors: jnp.ndarray | None = None
     qp_candidates: QPCandidates | None = None
+    # Stopped eta=0 spectral selection, distinct from the live finite-eta Z.
+    qp_anchor: QPAnchor | None = None
+    # Stopped numerical diagnostics, independent of the endpoint response.
+    continuation_trace: ContinuationTrace | None = None
+    ev_iterations: EVIterations | None = None
+    qp_graphical: GraphicalRoots | None = None
 
 
 __all__ = ["GWResult"]

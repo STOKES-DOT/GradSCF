@@ -38,6 +38,24 @@ subspace, and the code retains its dependence in transformed integrals and
 returned AO coefficients. C0 need not be Euclidean-orthogonal. Pure rotations
 of a complete initial frame leave physical energies and AO densities invariant.
 
+For molecular qsGW, `qsgw_cd_restricted(..., diis_space=6, damping=.45)` and
+`GW(mf, method="qsgw", diis_space=6, damp=.45)` mix the entire effective
+Hamiltonian in the fixed `C0` frame. Let `G(F)` denote the mode-A Fock update.
+Each step evaluates `G` once and stores the damped trial
+`F + (1 - damping) * (G(F) - F)` and its undamped error `G(F) - F`. The
+shared DIIS solver minimizes the Frobenius norm of the combined errors.
+Packing the upper triangle with a factor of `sqrt(2)` on off-diagonal
+errors preserves this metric. Eager checkpoints retain the packed Fock
+matrix and both DIIS rings. A history of one gives plain matrix damping.
+The default `diis_space=0` retains the original eigenvalue damping.
+
+Convergence still requires small undamped Fock, eigenvalue and AO density
+changes in the evaluated state. Implicit derivatives use the original root
+`F - G(F) = 0` and are independent of the numerical history at a given
+isolated solution. Different starting points or mixing parameters may find
+different solutions. See `tests/gw/test_qsgw_diis.py` for JVP, VJP, finite
+difference and continuation checks.
+
 The current qsGW response still differentiates the diagonalization inside
 the static map and the returned orbital coefficients. It requires **all**
 orbital eigenvalues to be isolated by more than
@@ -86,3 +104,299 @@ End-to-end unrestricted G0W0/evGW/evGW0-to-BSE tests also differentiate a
 lowest excitation plus oscillator strength through the QP spectrum, its actual
 screening spectrum, both spin MO frames, and the electron-hole kernel. These
 use genuine unequal occupations `(2, 1)` and a single AO-factor perturbation.
+
+## Preconditioning the implicit CD response
+
+Set `response_preconditioner=True` on the restricted drivers
+`evgw_cd_restricted` (evGW or evGW0) and `qsgw_cd_restricted` with an
+implicit `SCFDifferentiationConfig`. The same switch is available in
+`gradscf_tools.gw_response.MolecularGW`. It defaults to false. Measure
+the cost including setup, which may outweigh the savings for small or
+well-conditioned systems.
+
+The energy block retains the rapidly varying real-axis residues. With
+`R(E) = E - base - Re Sigma(E)`, let `K` contain the derivatives of the
+retarded part of the residue for the selected rows. Each pair uses two
+ordered vertices and a complex symmetric dielectric `D = I - Pi`.
+For `y_l = solve(D, l)` and `y_r = solve(D, r)` the bilinear derivative
+is `y_l.T @ dPi @ y_r`. The transpose is algebraic. The calculation
+uses the frequency shift from both external and internal levels and
+the screening gap shifts from all transitions. For evGW0 the latter
+are absent from the state Jacobian. The full parameter derivative
+still includes the response of the reference screening.
+
+For selected indices `T` the inverse maps a vector `v` to
+`v + scatter_T(solve(I - K[:, T], K) @ v)`. Unselected rows are the
+identity, and their columns can still affect the selected levels.
+The energy panel uses O(len(T) * nmo) storage. A nonfinite approximate
+inverse disables this energy correction. Convergence is always checked
+against the original equations.
+
+For qsGW the diagonal part of a Fock trial in the final orbital frame
+uses this energy correction. Its occupied-virtual part also induces
+`dD_ia = 2 dF_ia / (E_i - E_a)`, with the transpose block filled by
+symmetry. One `J[dD] - K_exchange[dD]/2` update is added in the reference
+frame. This requires one additional MO RI buffer. The linear solver
+uses the transpose of the entire preconditioner in the actual packed
+coordinates, including the map between frames.
+
+The preconditioner is a stopped numerical aid. Both the JVP and the VJP
+retain the complete CD residual, including the imaginary-axis quadrature
+and static subtraction. An unconverged primal or adjoint remains invalid.
+The approximation makes no assumption that a labeled branch remains
+differentiable at a pole crossing or at an orbital degeneracy.
+
+## Coupled evGW branch seeds
+
+`gw.evgw_branch_seed` is an optional FP64 numerical initializer for
+restricted, real, all-orbital evGW. Supply the same canonical arrays, real
+symmetric RI factors of shape `(naux, nao, nao)`, frequency count and positive
+broadening as the production solve. For example, `inputs` below contains
+`mo_energy`, `mo_coeff`, `nocc`, `df_factors`, `fock_matrix`, `hcore_matrix`,
+`density_matrix`, and optionally `v_mf_matrix`.
+
+```python
+from gradscf import gw, scf
+
+controls = dict(nw=100, eta=1e-3)
+seed = gw.evgw_branch_seed(**inputs, **controls, initial_guess=qs_result.mo_energy)
+result = gw.evgw_cd_restricted(
+    **inputs, **controls, initial_guess=seed, update_w=True, tol=1e-9,
+    max_iter=100, damping=.3, diis_space=8, response_preconditioner=True,
+    differentiation=scf.SCFDifferentiationConfig(tolerance=1e-9, max_iter=100, restart=40),
+)
+```
+
+The host solver starts at the supplied estimate or the mean-field levels.
+Each coupled trial updates both G and W. The direct-RPA spectral representation
+reuses the CD quadrature, static subtraction, half-pole rule and asymmetric
+broadening. If the coupled residual or fixed-G/W slope check fails, local
+scans target offending levels. Each scan holds G and W fixed, refines
+upward crossings by [Brent's method](https://maths-people.anu.edu.au/~brent/pub/pub005.html)
+and ranks acceptable roots by local Z. The repair scan separates the
+two sides of each moving contour boundary, checks the half-pole itself
+and reuses sampled endpoint values. A sign change across the boundary
+alone cannot justify an interval solve.
+All levels are then solved together again. Defaults allow four repair
+sweeps with 1301 points over ±0.115 Ha. Neither a local scan nor successful
+residual checks prove a unique or globally dominant solution.
+
+At a neighboring geometry use `previous=result.mo_energy` in place of
+`initial_guess` after matching the orbital labels. Continuation disables
+branch reselection and rejects shifts above `max_shift` (default 0.05 Ha).
+A small shift alone cannot certify branch continuity. Inspect the orbital
+overlaps, QP weights and finite-difference step dependence near crossings.
+
+### Full-space direct RI continuation
+
+The default `backend="spectral"` uses CPU pole expansions, with a default
+cap of 256 occupied-virtual pairs. For larger systems choose
+`backend="direct"`. This path uses the full RI projection and native CD
+residual on the selected JAX device, with no transition-space eigenbasis.
+The dense correction block has one row per orbital. The memory planner
+also budgets the RI vertices, projected imaginary panel and retarded work.
+
+```python
+tracked = gw.evgw_branch_seed(
+    **next_inputs, **controls, previous=result.mo_energy, backend="direct",
+    retarded_config=gw.RetardedBatch(size=4), max_shift=0.05,
+)
+```
+
+The direct iteration corrects the coupled residual with the retarded
+energy-block inverse used in the implicit response. Every new spectrum
+gets fresh screening. Continuation rejects a step outside the allowed
+shift. Without `previous`, failed lanes can undergo the same bounded
+local scan as in the spectral search, reusing the projected imaginary
+panel while recomputing the moving retarded terms. The scalar bracket
+control is on the host. The two numerical searches can find different
+positive-weight solutions starting from the same approximate spectrum.
+
+Generate seeds outside JIT and AD. Both backends check `max_memory` in
+decimal MB and raise on unresolved roots. Always recheck the native evGW
+driver's convergence, masks and weights. Its solution carries the implicit
+response. A numerical seed provides no gradient.
+
+
+## Optional continuation in correlation strength
+
+Use `continuation_steps=N` on restricted evGW, evGW0 or qsGW array
+drivers, `gw.GW` or `MolecularGW`. The default zero keeps the ordinary
+iteration. For example, the following calculation requires a converged
+restricted mean field with an RI source.
+
+```python
+calculation = gw.GW(mf, method="evgw", continuation_steps=4,
+                    max_cycle=100, conv_tol=1e-8).density_fit().run()
+```
+
+For a selected evGW level the intermediate equation is
+`E - epsilon_mf - delta_v - lambda * Re Sigma_c(E) = 0`. Excluded levels
+remain tied to the original mean-field values. In evGW0 the screening
+energies remain fixed. The first predictor uses the correlation self-energy
+at the exchange-only spectrum. A pole-Jacobian preconditioner accelerates
+corrections. Validate the full residual and the partial slope at fixed G/W,
+`1 - lambda + lambda / Z`, at each accepted point.
+
+For qsGW the start is a self-consistent HF matrix in the fixed MO frame.
+The first predictor freezes that density and adds the scaled mode-A
+correlation matrix. Corrections recompute the orbitals, density and
+screening. Acceptance checks Fock, energy and density errors.
+
+With the default `continuation_method="coupling"`, subsequent predictions
+extrapolate the two last accepted states. The maximum step is 1/N. Excessive correction or nonconvergence halves the step
+with bounded retries. The iteration cap applies to each corrector. A
+failed path raises an error. A supplied evGW initial guess or a partially
+resumed outer iteration is incompatible with continuation.
+
+The trajectory is numerical. At lambda=1 the code rechecks the original
+unscaled model and attaches its usual implicit derivative when requested.
+These local tests neither establish global uniqueness nor continue around
+folds. Compare endpoints at two step sizes before interpreting a sensitive
+spectrum or finite difference. Report any branch differences separately.
+
+### Pseudo-arclength with bordered Newton–GMRES
+
+```python
+from gradscf import gw
+
+obj = gw.GW(mf, method="evgw", continuation_steps=8,
+            continuation_method="arclength", max_cycle=50, conv_tol=1e-9)
+obj.density_fit().run()
+trace = obj.result.continuation_trace
+print(trace.coupling[trace.accepted])
+print(trace.min_qp_slope[trace.accepted])
+```
+
+For restricted evGW, evGW0 and qsGW, a positive
+`continuation_steps=N` with `continuation_method="arclength"` sets an
+initial and maximum **path length** of 1/N. The number of accepted
+points is adaptive. Zero continuation steps keeps the original solver
+and is incompatible with an explicit arclength request.
+
+Let $y=(x,\lambda)$, with $x$ the QP energies or the upper triangle of
+the effective Fock matrix in the initial orthonormal MO frame. Energies
+are in Hartree. Use the Euclidean metric for the spectrum and the
+Frobenius metric for the packed matrix (weight two on off-diagonals).
+The coupling has unit weight. Normalize the initial predictor and
+subsequent accepted secants in this metric $M$. For tangent $t$ and
+length $h$, take $p=y+h t$ and solve
+
+$$
+\begin{pmatrix}
+ F_x & F_\lambda \\
+ (M t)_x^T & (M t)_\lambda
+\end{pmatrix}
+\delta y =
+-\begin{pmatrix}
+ F(x,\lambda) \\
+ t^T M (y-p)
+\end{pmatrix}.
+$$
+
+The parameter can decrease along a return leg. On the final crossing
+the last equation pins the coupling to one. The implementation applies
+the augmented Jacobian by JVP and uses the shared GMRES solver with a
+pole-based preconditioner. The residual test uses the full unscaled
+linear system. The corrector shortens residual-increasing Newton steps,
+bounds the total correction to half the predictor length and retries
+rejected points at a shorter step. For very small steps the local
+tolerance tightens with the squared length to resolve curvature. The
+attempt limit is 8N+24. A failed path raises an error. There is no
+automatic switch to an unrelated solution.
+
+The continuation corrector has its own safeguards. Damping and DIIS
+are used when forming the qsGW exchange anchor. They do not control
+the bordered step. Each evGW trial with a converged numerical residual
+must also pass the positive fixed-G/W slope check. For qsGW the
+linearization requires isolated orbital levels. Full-strength endpoint
+checks and the original implicit response still apply. The path is
+stopped under AD. A regular augmented system at a simple fold does
+not certify a regular fixed-parameter derivative there.
+
+Inspect `result.continuation_trace` for the attempted couplings, accepted
+mask, residuals, arclengths, correction norms, Newton counts, final
+linear residuals and predictor coupling components. The mask
+`corrector_converged` precedes physical selection. In evGW the smallest
+partial slope and its zero-based orbital index are recorded on converged
+trials. The sentinel for an unavailable index is −1. Unused scalar slots
+are padded with NaN. Always compare step sizes, matched orbitals and
+physical observables before treating two paths as the same branch.
+
+For the regularity of the augmented Jacobian at a simple fold and the
+relation to GMRES, see [Dickson, Kelley, Ipsen and Kevrekidis,
+SIAM J. Numer. Anal. 45, 263–276 (2007)](https://ipsen.math.ncsu.edu/ps/sinum65438.pdf).
+
+
+### Coupling and broadening
+
+Optionally add `continuation_eta=0.02` (Ha) to an arclength calculation
+with, for example, `eta=0.001`. The numerical path prescribes
+
+```math
+\eta(\lambda)=\eta_{target}+(1-\lambda)(\eta_{start}-\eta_{target}).
+```
+
+This constraint closes the two-parameter problem. The JVP in the bordered
+operator includes the induced width change. The slope check holds the
+current width, G and W fixed. At full coupling the original target width
+is used for the residual and for implicit response. A smoother intermediate
+model can change the branch. Compare several paths and retain failed
+attempts. No supplied starting width guarantees a physical endpoint.
+
+For four-center evGW and evGW0, represent the transition interaction by
+V and the diagonal propagator by D. For P = (I − DV)⁻¹D, the differential
+is (I − DV)⁻¹ dD (I − VD)⁻¹. The pole preconditioner uses the transpose
+of the checked transition solve with ordered left and right vertices.
+The full residual JVP and VJP still include the smooth terms. The
+four-center route accepts packed ERIs, a full ERI or a native direct basis.
+
+
+## Adaptive evGW prediction and correction
+
+For a real restricted reference, `ev_solver="adaptive"` prepares the
+bare transition matrix and the ordered couplings to requested orbital pairs.
+Let the transition gaps be d, the transition interaction V and the pair
+vertices C. Diagonalize the real dRPA matrix
+`diag(d²) + 4 sqrt(d) V sqrt(d)` to obtain modes Ω and form squared
+couplings from `U.T @ (2 sqrt(d) C)` divided by `2 Ω`. The predictor reuses
+these for evGW0 and refreshes them for evGW.
+
+Start with up to eight on-shell evaluations at the requested η. Form a
+trial with 70% of the raw residual and use the unmixed residual for DIIS.
+Reset the history on runaway extrapolation and keep the best tested
+spectrum with a positive gap. The ordering follows the on-shell updates
+in MOLGW 3.4 (`m_selfenergy_evaluation.f90`). The bounded history and
+safeguards are local choices. This stage uses the predictor budget.
+An explicit warm start bypasses it.
+
+Next, the approximate self-energy
+is a sum of real terms `r s / (s² + (2 eta)²)`, where s is the external
+energy minus the intermediate G energy and signed mode energy. This
+width is a numerical estimate only. It differs from the actual CD kernel.
+
+The coupled predictor includes the changes in both the external
+frequency and the G poles. Its approximate Jacobian omits changes of W.
+After eight updates, the solver probes only levels with nonpositive local
+slope or with large remaining residuals. The search uses 129 points in
+tiles of 32 and polishes at most twelve upward crossings per level.
+A near-zero residual with invalid slope triggers an earlier search.
+These finite searches offer no guarantee of a unique or globally
+dominant branch. They never remove levels from propagation or screening.
+
+The predictor supplies a starting spectrum and inverse approximation H.
+Physical corrections use one CD residual per trial with the original
+width, static subtraction, occupation cut and all requested G/W feedback.
+For a displacement s and residual change y the inverse secant update is
+`H ← H + (s − Hy) yᵀ/(yᵀy)`. Skip numerically unresolved changes. Frozen
+rows remain tied to the reference. A final CD evaluation checks the
+actual residual and each requested partial QP slope. The stopped inverse
+can precondition the implicit response. Both the forward and transposed
+linear equations retain their full physical Jacobian.
+
+For t transitions, p targets, g G poles and n levels the main predictor
+arrays scale as O(t² + t p g + n²). A dense dRPA diagonalization costs
+O(t³). This is a bounded option for difficult molecular spectra. It is
+not a low-scaling large-system approximation. See [the API](api.md) for
+solver limits, warm starts and the distinction between adaptive
+single-shot and self-consistent calculations.

@@ -11,22 +11,37 @@ from gradscf._memory import array_storage_bytes, validate_reserved_bytes
 
 
 def attach_root(residual, solution, *, config=None, tangent_solve=None, converged=True,
-                 max_memory=None, reserved_bytes=0, operator_min_bytes=0):
+                 preconditioner=None, max_memory=None, reserved_bytes=0, operator_min_bytes=0):
     """Attach root JVP/VJP and higher response without differentiating the trajectory.
 
     residual may close over differentiable parameters. Numerical forward
     iteration and the physical convergence criterion are supplied by the caller.
     An optional tangent_solve supports structured response operators.
+    For ordinary GMRES, preconditioner is a linear action on the root
+    shape. Its algebraic transpose is taken in those same coordinates.
+    Both convergence checks use the original, unpreconditioned Jacobian.
     """
     cfg = LinearSolverConfig() if config is None else config
     reserved_bytes = validate_reserved_bytes(reserved_bytes)
     seed = jax.lax.stop_gradient(solution)
+    apply = transpose = None
+    if preconditioner is not None:
+        if tangent_solve is not None or cfg.method != "gmres":
+            raise ValueError("A root preconditioner requires the default GMRES tangent solve")
+        def apply(v):
+            return preconditioner(v.reshape(seed.shape)).reshape(-1)
+        transposed = jax.linear_transpose(apply, seed.reshape(-1))
+
+        def transpose(v):
+            return transposed(v)[0]
+
     if tangent_solve is None:
         def tangent_solve(operator, rhs):
             shape = rhs.shape
             return checked_linear_solve(
                 lambda v: operator(v.reshape(shape)).reshape(-1), rhs.reshape(-1),
                 config=cfg, converged=converged, max_memory=max_memory,
+                preconditioner=apply, transpose_preconditioner=transpose,
                 reserved_bytes=reserved_bytes+array_storage_bytes(seed),
                 operator_min_bytes=operator_min_bytes)[0].reshape(shape)
     return jax.lax.custom_root(residual, seed,

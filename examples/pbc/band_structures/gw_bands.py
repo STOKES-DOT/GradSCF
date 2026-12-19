@@ -112,12 +112,13 @@ def run(material='silicon', *, case=None, path_points=None, checkpoint=None,
     energy_zero = max(float(ks_energy[:, nocc-1].max()), float(np.asarray(mf.mo_energy)[:, nocc-1].max()))
     if mf.chemical_potential is not None:
         energy_zero = float(np.asarray(mf.chemical_potential).mean())
+    roots = ScalarRootConfig(ftol=1e-9, xtol=1e-9, maxiter=80)
     sources = ['examples/pbc/band_structures/gw_bands.py',
         'examples/pbc/band_structures/systems.py', 'src/gradscf/gw/pbc/query.py',
         'src/gradscf/gw/pbc/product_basis.py', 'src/gradscf/gw/screened.py',
         'src/gradscf/gw/self_energy.py', 'src/gradscf/pbc/scf.py',
         'src/gradscf/pbc/_kpoint.py', 'src/gradscf/pbc/bands.py',
-        'src/gradscf/solvers/nonlinear/scalar.py']
+        'src/gradscf/gw/qp.py', 'src/gradscf/solvers/nonlinear/scalar.py']
     report.update(stage='reference', system=material, scf_converged=bool(mf.converged),
         scf_energy_hartree=float(mf.e_tot), scf_seconds=scf_seconds,
         checkpoint=None if checkpoint is None else str(checkpoint),
@@ -136,11 +137,10 @@ def run(material='silicon', *, case=None, path_points=None, checkpoint=None,
         full_internal_bands=list(range(nmo)),
         full_screening_occupied=list(range(nocc)), full_screening_virtual=list(range(nocc, nmo)),
         lehmann_channels='OV+VO', screening_rank=2*len(mf.kpts)*nocc*(nmo-nocc),
-        nw=16, eta_hartree=1e-3, fc=False, solver='direct', maxiter=80,
+        nw=16, eta_hartree=1e-3, fc=False, solver='direct', maxiter=roots.maxiter,
         pole_subtraction=True, imaginary_green_eta_hartree=0.,
-        failed_scalar_retry='AD hybrid from original starting energy',
-        scalar_retry_maxiter=120,
-        root_tolerance_hartree=1e-9, degenerate_subspace_method='projected nonlinear Dyson equation',
+        root_method=roots.method, root_tolerance_hartree=roots.ftol,
+        degenerate_subspace_method='projected nonlinear Dyson equation',
         boundary='2D finite-part slab' if mf.cell.dimension == 2 else '3D periodic body only',
         band_touching=material == 'graphene', gap_tolerance_hartree=1e-5 if material == 'graphene' else 1e-7,
         max_query_array_bytes=2*1024**3, query_chunk_size=1,
@@ -205,7 +205,7 @@ def run(material='silicon', *, case=None, path_points=None, checkpoint=None,
                 pole_subtraction=True,
                 band_touching=material == 'graphene', gap_tol=1e-5 if material == 'graphene' else 1e-7,
                 linear_config=LinearSolverConfig(method='direct', rtol=1e-11, atol=1e-13),
-                root_config=ScalarRootConfig(method='secant', ftol=1e-9, xtol=1e-9, maxiter=80))
+                root_config=roots)
         except (ValueError, NotImplementedError, RuntimeError) as error:
             report.update(stage='query_rejected', error_type=type(error).__name__,
                           error=str(error), elapsed_seconds=perf_counter()-started)

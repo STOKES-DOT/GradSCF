@@ -24,6 +24,7 @@ import numpy as np
 
 from ..scf._pytree import pytree_dataclass
 from ..solvers.eigen.spectral import matrix_function
+from . import _scgw_conventional as _bare
 
 
 @pytree_dataclass(static_fields=("beta", "nw"))
@@ -96,13 +97,12 @@ def _reference_polarizability(b, energy, occupation, grid):
     return (2 * jnp.einsum("Pij,wij,Qji->wPQ", b, chi, b)).real
 
 
-def _screened(pi, *, paired_boson=False):
+def _screened(pi, *, paired_boson=False, v=None):
     if paired_boson:
         pi = pi[pi.shape[0] // 2:]
-    eye = jnp.eye(pi.shape[-1], dtype=pi.dtype)
     # Only one frequency factorization is live; reverse mode recomputes it.
     # Full physical Pi/W outputs and the reference-tail definitions are intact.
-    screened = jax.lax.map(jax.checkpoint(lambda value: jnp.linalg.solve(eye-value, value)), pi)
+    screened = jax.lax.map(jax.checkpoint(lambda value: _bare.screen(value, v)), pi)
     if paired_boson:
         screened = jnp.concatenate((screened[1:][::-1], screened), axis=0)
     return screened
@@ -125,18 +125,21 @@ def _boson_product_sum(a, b, beta):
     return jnp.where(close, limit, quotient)
 
 
-def _reference_screening(b, energy, occupation, pi_ref, grid, *, paired_boson):
+def _reference_screening(b, energy, occupation, pi_ref, grid, *, paired_boson, v=None):
     """Analytic finite-T reference RPA Wc, including any static zero mode."""
-    wc_iv = _screened(pi_ref, paired_boson=paired_boson)
+    wc_iv = _screened(pi_ref, paired_boson=paired_boson, v=v)
     left, right = jnp.triu_indices(energy.shape[0], k=1)
     if left.shape[0]:
         gap = energy[right] - energy[left]
         weight = jnp.maximum(gap * (occupation[left] - occupation[right]), 0.0)
         vertex = 2 * b[:, left, right] * jnp.sqrt(weight)[None, :]
-        squared, modes = jnp.linalg.eigh(jnp.diag(gap**2) + vertex.T @ vertex)
+        # In the unwhitened chart the static mode matrix carries one
+        # bare interaction and the physical Wc residue carries two.
+        coupled = vertex if v is None else v @ vertex
+        squared, modes = jnp.linalg.eigh(jnp.diag(gap**2) + vertex.T @ coupled)
         # A zero-energy mode has zero vertex; use a safe denominator there.
         omega = jnp.sqrt(jnp.where(squared > 0, squared, 1.0))
-        amplitude = vertex @ modes
+        amplitude = coupled @ modes
         safe_gap = jnp.where(gap > 0, gap, 1.0)
         pi_dynamic_zero = -jnp.einsum("Ps,Qs,s->PQ", vertex, vertex, 1 / safe_gap**2)
         wc_dynamic_zero = -jnp.einsum("Ps,Qs,s->PQ", amplitude, amplitude, 1 / omega**2)
@@ -179,7 +182,8 @@ def _reference_self_energy(b, b_ref, energy, coeff, occupation, mu, gref_iw, ref
     # Only G is complex. Keep both channels in one real contraction so
     # the auxiliary pair product never requests an f64 x f64 -> c128 GEMM.
     channels = jnp.stack((gref_iw.real, gref_iw.imag))
-    static = jnp.einsum("Pik,awkl,Qlj,PQ->awij", b, channels, b, reference["static"])
+    static = (_bare.contract(channels, reference["static"]) if b.ndim == 2 else
+              jnp.einsum("Pik,awkl,Qlj,PQ->awij", b, channels, b, reference["static"]))
     return sigma - jax.lax.complex(static[0], static[1])
 
 
@@ -190,9 +194,10 @@ def _bubble_difference_inu(g_tau, gref_tau, b, cosine):
 
     def half_bubble(green):
         # G(-tau) = -G(beta-tau). Factor two is the restricted spin sum.
-        return -2 * jnp.einsum(
-            "Pij,tjk,Qkl,tli->tPQ", b, green[:half], b, green[::-1][:half]
-        )
+        left, right = green[:half], green[::-1][:half]
+        if b.ndim == 2:
+            return _bare.bubble(left, right)
+        return -2 * jnp.einsum("Pij,tjk,Qkl,tli->tPQ", b, left, b, right)
 
     # Cyclicity of the trace gives Pi(beta-tau) = Pi(tau).T. Pair the
     # cosine columns here, then symmetrize the response at the caller.
@@ -261,22 +266,35 @@ def _gw_correlation(g_tau, gref_iw, gref_tau, fock, mu, b, grid, phase_f, *, pai
     """Interacting reference/RPA tail path, separated from the exact B=0 limit."""
     energy, coeff = jnp.linalg.eigh(fock)
     occupation = jax.nn.sigmoid(-grid.beta * (energy - mu))
-    b_ref = jnp.einsum("Ppq,pi,qj->Pij", b, coeff, coeff)
+    v = b if b.ndim == 2 else None
+    b_ref = (_bare.rotate_products(coeff) if v is not None else
+             jnp.einsum("Ppq,pi,qj->Pij", b, coeff, coeff))
     pi_ref = _reference_polarizability(b_ref, energy, occupation, grid)
     cosine = jnp.cos(grid.boson[:, None] * grid.tau)
     bubble_delta_inu = _bubble_difference_inu(g_tau, gref_tau, b, cosine)
     pi = pi_ref + grid.beta / (2 * grid.nw) * bubble_delta_inu
     pi = 0.5 * (pi + pi.swapaxes(-1, -2))
-    wc_iv = _screened(pi, paired_boson=paired_boson)
-    reference = _reference_screening(b_ref, energy, occupation, pi_ref, grid, paired_boson=paired_boson)
+    wc_iv = _screened(pi, paired_boson=paired_boson, v=v)
+    reference = _reference_screening(b_ref, energy, occupation, pi_ref, grid,
+                                     paired_boson=paired_boson, v=v)
     difference = wc_iv - reference["iw"]
     wc_tau = reference["tau"] + jnp.einsum("wt,w,wPQ->tPQ", cosine, grid.boson_weights, difference) / grid.beta
     wc_zero = reference["zero"] + jnp.einsum("w,wPQ->PQ", grid.boson_weights, difference) / grid.beta
 
-    sigma_tau = -jnp.einsum("Pik,tkl,Qlj,tPQ->tij", b, g_tau, b, wc_tau)
-    moment = -jnp.einsum("Pik,Qkj,PQ->ij", b, b, wc_zero)
-    reference_moment = -jnp.einsum("Pik,Qkj,PQ->ij", b, b, reference["zero"])
-    reference_sigma_tau = -jnp.einsum("Pik,tkl,Qlj,tPQ->tij", b, gref_tau, b, reference["tau"])
+    def sigma(green, wc):
+        if v is not None:
+            return -_bare.contract(green, wc)
+        return -jnp.einsum("Pik,tkl,Qlj,tPQ->tij", b, green, b, wc)
+
+    def tail(wc):
+        if v is not None:
+            return -_bare.contract(jnp.eye(fock.shape[0]), wc)
+        return -jnp.einsum("Pik,Qkj,PQ->ij", b, b, wc)
+
+    sigma_tau = sigma(g_tau, wc_tau)
+    moment = tail(wc_zero)
+    reference_moment = tail(reference["zero"])
+    reference_sigma_tau = sigma(gref_tau, reference["tau"])
     reference_sigma_iw = _reference_self_energy(
         b, b_ref, energy, coeff, occupation, mu, gref_iw, reference, grid
     )

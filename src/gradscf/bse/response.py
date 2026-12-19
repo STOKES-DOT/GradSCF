@@ -22,6 +22,7 @@ def run_bse(
     mo_factors,
     space,
     *,
+    mo_eri=None,
     screening_space=None,
     qp_computed_mask=None,
     qp_converged_mask=None,
@@ -29,6 +30,11 @@ def run_bse(
 ):
     """Real static BSE with explicit QP and screening spectra.
 
+    For four-center restricted inputs pass mo_factors=None and supply
+    mo_eri[p,q,r,s]=(pq|rs) in the same real MO frame. The tensor is
+    bounded by max_factor_elements and uses independent OV screening.
+    Passing ConventionalSource instead streams optical row panels from
+    AO data. Its max_factor_elements cap applies to individual panels.
     Unspecified QP masks mean explicitly supplied energies, not inferred GW
     convergence. GW adapters must provide actual computed/converged masks.
     Requested isolated roots include an extra guard root for response checks.
@@ -37,20 +43,14 @@ def run_bse(
     cfg = BSEConfig(singlet=None if spin else True) if config is None else config
     if (cfg.singlet is None) != spin:
         raise ValueError("Use singlet=None for unrestricted spin-conserving BSE only")
-    qp, e, l = map(jnp.asarray, (qp_energy, screening_energy, mo_factors))
+    if (mo_eri is None) == (mo_factors is None):
+        raise ValueError("Supply exactly one of mo_factors or mo_eri")
+    qp, e = map(jnp.asarray, (qp_energy, screening_energy))
     expected_energy = (2, space.nmo) if spin else (space.nmo,)
-    if (
-        e.shape != expected_energy
-        or qp.shape != e.shape
-        or l.ndim != (4 if spin else 3)
-        or (spin and l.shape[0] != 2)
-        or l.shape[-2:] != (space.nmo,) * 2
-    ):
+    if e.shape != expected_energy or qp.shape != e.shape:
         raise ValueError("BSE input shapes do not match the orbital space")
-    if jnp.iscomplexobj(qp) or jnp.iscomplexobj(e) or jnp.iscomplexobj(l):
+    if jnp.iscomplexobj(qp) or jnp.iscomplexobj(e):
         raise NotImplementedError("Molecular BSE requires real collinear data")
-    if l.size > cfg.max_factor_elements:
-        raise ValueError("BSE factors exceed max_factor_elements")
     if not space.size or cfg.nroots > space.size:
         raise ValueError("Invalid BSE root count or empty excitation space")
     if cfg.solver == "dense" and space.size > cfg.max_dense:
@@ -62,23 +62,44 @@ def run_bse(
     )
     if (screen.nmo, screen.nocc) != (space.nmo, space.nocc):
         raise ValueError("Screening and excitation spaces must share a reference")
-    # Canonicalize only contraction-sized roundoff, once, before both W and
-    # the kernel use these factors. Larger asymmetry remains untouched and
-    # is rejected by screening validation. Within the accepted neighborhood,
-    # AD differentiates the same linear symmetric projection.
-    axes = (-3, -2, -1)
-    scale = jnp.maximum(1., jnp.max(jnp.abs(l), axis=axes, keepdims=True, initial=0.))
-    tolerance = 64 * space.nmo * jnp.finfo(jnp.result_type(l, 1.)).eps * scale
-    roundoff = jnp.max(jnp.abs(l - l.swapaxes(-1, -2)), axis=axes,
-                      keepdims=True, initial=0.) <= tolerance
-    l = jnp.where(roundoff, (l + l.swapaxes(-1, -2)) * .5, l)
-    state = build_static_screening(
-        e, l, occupied=screen.occupied, virtual=screen.virtual, max_aux=cfg.max_aux,
-        config=cfg.screening_config
-    )
+    if mo_eri is not None:
+        if spin:
+            from ._spin_conventional import build_spin_operators as build
+        else:
+            from .conventional import ConventionalSource, build_conventional_operators, build_tiled_operators
+            build = build_tiled_operators if isinstance(mo_eri, ConventionalSource) else build_conventional_operators
+        op, b, screening_valid, min_gap = build(qp, e, mo_eri, space, screen, cfg)
+    else:
+        l = jnp.asarray(mo_factors)
+        if (l.ndim != (4 if spin else 3) or (spin and l.shape[0] != 2)
+                or l.shape[-2:] != (space.nmo,) * 2):
+            raise ValueError("BSE input shapes do not match the orbital space")
+        if jnp.iscomplexobj(l):
+            raise NotImplementedError("Molecular BSE requires real collinear data")
+        if l.size > cfg.max_factor_elements:
+            raise ValueError("BSE factors exceed max_factor_elements")
+        # Canonicalize only contraction-sized roundoff, once, before both W and
+        # the kernel use these factors. Larger asymmetry remains untouched and
+        # is rejected by screening validation. Within the accepted neighborhood,
+        # AD differentiates the same linear symmetric projection.
+        axes = (-3, -2, -1)
+        scale = jnp.maximum(1., jnp.max(jnp.abs(l), axis=axes, keepdims=True, initial=0.))
+        tolerance = 64 * space.nmo * jnp.finfo(jnp.result_type(l, 1.)).eps * scale
+        roundoff = jnp.max(jnp.abs(l - l.swapaxes(-1, -2)), axis=axes,
+                          keepdims=True, initial=0.) <= tolerance
+        l = jnp.where(roundoff, (l + l.swapaxes(-1, -2)) * .5, l)
+        state = build_static_screening(
+            e, l, occupied=screen.occupied, virtual=screen.virtual, max_aux=cfg.max_aux,
+            config=cfg.screening_config
+        )
+        screening_valid, min_gap = state.valid, state.min_gap
+        if cfg.tda:
+            op = build_tda_operator(qp, l, space, state, singlet=cfg.singlet, block_size=cfg.block_size)
+        else:
+            op, b = build_bse_operators(qp, l, space, state, singlet=cfg.singlet, block_size=cfg.block_size)
     channels = space.channels if spin else (space,)
     spectra = qp if spin else (qp,)
-    valid = state.valid
+    valid = screening_valid
     for channel, energy in zip(channels, spectra):
         selected = jnp.asarray(channel.occupied + channel.virtual, dtype=int)
         valid &= jnp.all(jnp.isfinite(energy[selected]))
@@ -104,11 +125,8 @@ def run_bse(
             start += channel.size
         return tuple(blocks) if spin else blocks[0]
     if not cfg.tda:
-        a, b = build_bse_operators(
-            qp, l, space, state, singlet=cfg.singlet, block_size=cfg.block_size
-        )
         solved = solve_rpa(
-            a,
+            op,
             b,
             config=EigenSolverConfig(
                 method=cfg.solver,
@@ -136,17 +154,14 @@ def run_bse(
             solved.converged & valid,
             jnp.broadcast_to(solved.stable, energies.shape),
             response_valid,
-            state.valid,
-            state.min_gap,
+            screening_valid,
+            min_gap,
             cfg.singlet,
             cfg.gradient_mode == "implicit_eigenvector",
             solved.stability_margins,
             solved.stability_certified,
             solved.stability_residual_norms,
         )
-    op = build_tda_operator(
-        qp, l, space, state, singlet=cfg.singlet, block_size=cfg.block_size
-    )
     solved = solve_hermitian(
         op,
         config=EigenSolverConfig(
@@ -185,8 +200,8 @@ def run_bse(
         converged,
         stable,
         response_valid,
-        state.valid,
-        state.min_gap,
+        screening_valid,
+        min_gap,
         cfg.singlet,
         cfg.gradient_mode == "implicit_eigenvector",
     )

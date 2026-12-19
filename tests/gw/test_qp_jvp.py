@@ -8,7 +8,7 @@ from gradscf.gw.qp import solve_qp_batch
 from test_gw_qp import _context
 
 
-def root(parameters, method="secant"):
+def root(parameters, method="graphical"):
     shared, stacked = _context()
     result, _ = solve_qp_batch(
         jnp.array([-.5+parameters[0]]), jnp.array([parameters[1]]), shared,
@@ -17,7 +17,7 @@ def root(parameters, method="secant"):
     return result[0]
 
 
-@pytest.mark.parametrize("method", ["secant", "newton", "hybrid"])
+@pytest.mark.parametrize("method", ["graphical", "newton", "secular"])
 def test_qp_jvp_vjp_and_reconverged_differences(method):
     parameters = jnp.array([.002, -.001, .04])
     direction = jnp.array([.2, -.3, .4])
@@ -49,7 +49,7 @@ def test_qp_real_parameter_response_with_complex_conjugate_vertices():
     def run(scale):
         moving = {**stacked, "b_pm": scale*vertices, "b_mp": scale*vertices}
         return solve_qp_batch(jnp.array([-.6]), jnp.zeros(1), shared, moving,
-                              occupied=jnp.array([True]), tol=1e-11)
+                              occupied=jnp.array([True]), method="newton", tol=1e-11)
     assert bool(jnp.all(run(1.)[1]))
     energy = lambda scale: run(scale)[0].sum()
     tangent = jax.jit(lambda t: jax.jvp(energy, (t,), (jnp.ones_like(t),))[1])(jnp.array(1.))

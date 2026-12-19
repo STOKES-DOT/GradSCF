@@ -1,7 +1,7 @@
 """Exact transition-space RPA is used only for bounded CPU facade layouts.
 
-Float64, Hartree. Direct and resolvent paths share the original six-seed QP
-equations, windows and finite-eta convention; no screening modes are fitted.
+Float64, Hartree. Direct and resolvent paths share the graphical search,
+QP equations, windows and finite-eta convention. No screening modes are fitted.
 """
 import importlib
 from dataclasses import dataclass
@@ -175,7 +175,7 @@ def _facade_dispatch(monkeypatch, *, platform, nmo, nocc, occupied=None, virtual
     rgw.GW(source, nw=8, eta=.003, screening_occupied=occupied,
            screening_virtual=virtual).run(orbs=(0,))
     assert len(calls) == 1
-    assert calls[0]["qp_solver"] == "secant"
+    assert calls[0]["qp_solver"] == "graphical"
     assert calls[0]["orbs"] == (0,) and calls[0]["eta"] == .003
     return bool(calls[0].get("resolvent_expansion", False))
 

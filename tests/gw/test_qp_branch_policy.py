@@ -8,19 +8,20 @@ from gradscf.gw import qp
 from gradscf.solvers.nonlinear import ScalarRootConfig
 
 
-CFG = ScalarRootConfig(method="secant", ftol=1e-10, xtol=1e-10, step_cap=.05)
+CFG = ScalarRootConfig(method="newton", ftol=1e-10, xtol=1e-10, step_cap=.05)
 
 
 def dyson(w):
     return w - .05 - .01 / (w - .20)
 
 
-@pytest.mark.parametrize("method", ["secant", "newton", "hybrid"])
-def test_branch_policy_is_independent_of_iteration(method):
-    cfg = ScalarRootConfig(method=method, ftol=1e-10, xtol=1e-10)
+@pytest.mark.parametrize("scan", [False, True])
+def test_branch_policy_is_independent_of_iteration(scan):
+    cfg = ScalarRootConfig(method="newton", ftol=1e-10, xtol=1e-10)
     reference = jnp.array([.24])
-    nearest = qp.solve_quasiparticle_roots(dyson, reference, config=cfg)
-    primary = qp.solve_quasiparticle_roots(dyson, reference, config=cfg, policy="largest_weight")
+    nearest = qp.solve_quasiparticle_roots(dyson, reference, config=cfg, scan=scan)
+    primary = qp.solve_quasiparticle_roots(dyson, reference, config=cfg, scan=scan,
+                                          policy="largest_weight")
     np.testing.assert_allclose(nearest.roots, .25, atol=1e-10)
     np.testing.assert_allclose(nearest.weight, .2, atol=1e-10)
     np.testing.assert_allclose(primary.roots, 0., atol=1e-10)
@@ -86,7 +87,7 @@ def test_tracked_implicit_gradient_and_weight_exchange(monkeypatch):
     ref = jnp.array([.24])
     def solve(base, anchor=None):
         return qp.solve_qp_batch(ref, jnp.atleast_1d(base)-ref, {}, {},
-                                 occupied=jnp.array([False]), tol=1e-11,
+                                 occupied=jnp.array([False]), method="newton", tol=1e-11,
                                  initial_guess=anchor, policy="largest_weight",
                                  return_diagnostics=True)
     plus = solve(.201)[2]
@@ -113,7 +114,7 @@ def test_scan_only_root_has_the_physical_derivative(monkeypatch, mode):
     def energy(base):
         root, _ = qp.solve_qp_batch(
             ref, jnp.atleast_1d(base)-ref, {}, {}, occupied=jnp.array([False]),
-            tol=1e-11, policy="largest_weight", diff_mode=mode,
+            method="newton", tol=1e-11, policy="largest_weight", diff_mode=mode,
             root_scan=qp.QPScan(half_width=.30, points=24, max_brackets=4))
         return root[0]
 
@@ -146,7 +147,7 @@ def test_on_shell_pole_does_not_disqualify_a_weight_ranked_root(monkeypatch):
     def solve(reference, mode):
         return qp.solve_qp_batch(
             reference, jnp.array([-.15]), {}, {}, occupied=jnp.array([False]),
-            tol=1e-10, policy="largest_weight", diff_mode=mode)
+            method="newton", tol=1e-10, policy="largest_weight", diff_mode=mode)
 
     assert not solve(ref, "explicit")[1][0]
     energy = lambda p: solve(p, "implicit")[0][0]
@@ -165,7 +166,7 @@ def test_explicit_vjp_ignores_a_discarded_seed_on_a_pole(monkeypatch):
     def solve(ref):
         return qp.solve_qp_batch(
             ref, jnp.array([-.20, -.19]), {}, {}, occupied=jnp.array([False, False]),
-            tol=1e-11, policy="largest_weight", diff_mode="explicit",
+            method="newton", tol=1e-11, policy="largest_weight", diff_mode="explicit",
             root_scan=qp.QPScan(half_width=.30, points=25, max_brackets=4),
             return_diagnostics=True)
 
@@ -179,3 +180,85 @@ def test_explicit_vjp_ignores_a_discarded_seed_on_a_pole(monkeypatch):
     tangent = jax.jvp(energy, (ref,), (jnp.ones_like(ref),))[1]
     fd = (energy(ref + 1e-5) - energy(ref - 1e-5)) / 2e-5
     np.testing.assert_allclose([grad, tangent, fd], .8, atol=2e-8, rtol=0.)
+
+
+def test_adaptive_newton_skips_only_clear_roots_and_masks_every_extra_trial(monkeypatch):
+    # Count actual active CD evaluations, including JVP primals. The first
+    # equation is linear, the second converges to a satellite on its first try.
+    reference = jnp.array([.3, .24])
+    calls = []
+
+    def sigma(w, ctx):
+        lane = ctx["p_index"]
+        jax.debug.callback(lambda i: calls.append(int(i)), lane, ordered=True)
+        return jnp.where(lane == 0, .01, .01/(w-.20)).astype(jnp.complex128)
+
+    monkeypatch.setattr(qp, "sigma_cd", sigma)
+
+    def run(options):
+        calls.clear()
+        result = jax.jit(lambda r: qp.solve_qp_batch(
+            r, jnp.array([0., -.19]), {}, {}, occupied=jnp.zeros(2, bool),
+            method="newton", tol=1e-10, policy="largest_weight", root_scan=options,
+            return_diagnostics=True))(reference)[2]
+        jax.effects_barrier()
+        return result, np.bincount(calls)
+
+    baseline, full = run(None)
+    result, adaptive = run(qp.QPScan(adaptive=True, points=None))
+    np.testing.assert_allclose(result.roots, [.31, 0.], atol=1e-10, rtol=0)
+    np.testing.assert_allclose(result.roots, baseline.roots, atol=1e-10, rtol=0)
+    np.testing.assert_array_equal(result.candidate_count, [1, 2])
+    assert np.all(result.branch_valid) and not np.any(result.candidates.scanned)
+    assert result.candidates.energies.shape == (2, 6)
+    assert np.isnan(result.candidates.energies[0, 1:]).all()
+    assert np.isfinite(result.candidates.energies[1]).all()
+    assert adaptive[0] * 3 < full[0] and adaptive[1] == full[1]
+
+
+@pytest.mark.parametrize("mode", ["implicit", "explicit"])
+def test_adaptive_derivatives_and_grid_recovery(monkeypatch, mode):
+    # The three lanes need one start, six starts and a grid search respectively.
+    monkeypatch.setattr(qp, "sigma_cd", lambda w, ctx: (.01/(w-.20)).astype(jnp.complex128))
+    reference = jnp.array([.02, .24, .26])
+
+    def solve(base):
+        return qp.solve_qp_batch(
+            reference, base-reference, {}, {}, occupied=jnp.zeros(3, bool),
+            method="newton", tol=1e-11, policy="largest_weight", diff_mode=mode, return_diagnostics=True,
+            root_scan=qp.QPScan(adaptive=True, points=24, half_width=.30, max_brackets=4))
+
+    base = jnp.full((3,), .05)
+    values, done, info = jax.jit(solve)(base)
+    assert done.all()
+    np.testing.assert_allclose(values, 0., atol=1e-10)
+    assert np.isnan(info.candidates.energies[0, 1:]).all()
+    np.testing.assert_array_equal(info.candidates.scanned, [False, True, True])
+    assert info.candidates.selected_index[2] >= 6
+    roots = jax.jit(lambda b: solve(b)[0])
+    tangent = jax.jit(lambda b: jax.jvp(roots, (b,), (jnp.ones_like(b),))[1])(base)
+    gradient = jax.jit(jax.grad(lambda b: roots(b).sum()))(base)
+    fd = (roots(base + 1e-5) - roots(base - 1e-5)) / 2e-5
+    np.testing.assert_allclose([tangent, gradient, fd], .8, atol=2e-8, rtol=0.)
+
+
+def test_adaptive_preserves_ambiguity_invalid_initial_guess_and_continuation():
+    options = dict(config=CFG, policy="largest_weight", root_scan=qp.QPScan(adaptive=True, points=None))
+    reference = jnp.array([.24])
+    tied = lambda w: w - .20 - .01 / (w - .20)
+    result = qp.solve_quasiparticle_roots(tied, reference, **options)
+    assert result.candidates.ambiguous[0] and not result.branch_valid[0]
+    failed_seed = qp.solve_quasiparticle_roots(dyson, reference, initial_guess=jnp.array([.2]), **options)
+    assert failed_seed.branch_valid[0]
+    np.testing.assert_allclose(failed_seed.roots, 0., atol=1e-10)
+    tracked = qp.solve_quasiparticle_roots(dyson, reference, target=jnp.array([.25]), **options)
+    np.testing.assert_allclose(tracked.roots, .25, atol=1e-10)
+
+
+def test_adaptive_search_controls():
+    with pytest.raises(ValueError, match="adaptive"):
+        qp.QPScan(points=None)
+    with pytest.raises(TypeError, match="adaptive"):
+        qp.QPScan(adaptive=1)
+    with pytest.raises(ValueError, match="largest_weight"):
+        qp.solve_quasiparticle_roots(dyson, jnp.array([.24]), root_scan=qp.QPScan(adaptive=True))

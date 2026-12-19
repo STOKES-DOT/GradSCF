@@ -5,8 +5,8 @@ PySCF uses a three-center density-fitting auxiliary basis (mp2fit);
 GradSCF uses spectral factorization of the full ERI (tol=1e-12). The
 same-branch comparison retains a 3e-4 Ha tolerance. It exercises the public
 array driver with cached resolvent screening, not the default dense facade.
-Default nearest-on-shell root selection is checked separately: a PySCF
-local root need not be the branch chosen by that policy.
+The default graphical search ranks finite-width crossings by weight.
+PySCF's local continuation can reach a different physical branch.
 """
 
 import numpy as np
@@ -96,8 +96,9 @@ def test_default_root_policy_can_select_a_different_water_branch(water_compariso
     assert np.all(np.asarray(same_branch.qp_weight)[indices] > 0)
     assert abs(float(default.mo_energy[orbital]-same_branch.mo_energy[orbital])) > 1e-2
     assert default.qp_weight[orbital] > same_branch.qp_weight[orbital]
-    assert max(int(default.qp_candidate_count[orbital]),
-               int(same_branch.qp_candidate_count[orbital])) >= 2
+    assert default.qp_graphical.count[orbital] >= 2
+    assert default.qp_graphical.selected_index[orbital] == 0
+    assert same_branch.qp_candidate_count[orbital] >= 2
 
 
 def test_g0w0_cd_restricted_hf_delta_v_vanishes(water_comparison):

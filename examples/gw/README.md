@@ -6,6 +6,11 @@ comparisons and plotting are separate from native electronic calculations.
 Float64, units, orbital windows and branch identity matter for the response
 examples. A converged Dyson root need not be the largest-weight peak.
 
+Molecular G₀W₀ defaults to [graphical selection](../../src/gradscf/gw/QP_SOLVERS.md#graphical-search).
+The water geometry example tracks the chosen spectrum with Newton when
+`qp_initial` is supplied. The archived results below retain their recorded
+solver settings and may select different branches from a new calculation.
+
 | Example | Scope and evidence |
 | --- | --- |
 | [Water native QP/BSE](water_primary_qp.py) | RHF/Cartesian 6-31G*, native eta=0 main-weight starting points, actual finite-eta G0W0 roots, all 70 TDA/full-BSE optical states. [Recorded calculation](../../reproducibility/ad_showcase/X02_water_gw_bse_response/README.md). |
@@ -15,7 +20,7 @@ examples. A converged Dyson root need not be the largest-weight peak.
 | [Water dynamic BSE response](../vibrations/water_bse_dynamic_raman.py) | All 70 full-BSE states and three relaxed harmonic mode derivatives; independent resolvent and full spectral FD checks. [Results](../../reproducibility/ad_showcase/V06_water_bse_dynamic_raman/README.md). Frequency-dependent Placzek activity, not vibronic KHD. |
 | [Water MolGW comparison](compare_water_molgw.py) / [figures](plot_water_molgw.py) | Saved-data independent energies/weights/optics and step convergence. Rejected coarse graphical-grid residue gates remain visible. |
 | [Water QP removal spectrum](water_photoelectron_response.py) | Compose the verified GW JVP with actual `2Z` weights; spectral area, missing tails and geometry sensitivity. [Results](../../reproducibility/ad_showcase/X14_water_qp_removal/README.md). Satellites and photoionization matrix elements are omitted. |
-| [Methane finite-eta resolvent](methane_resolvent_spectrum.py) / [figures](plot_methane_resolvent_spectrum.py) | Existing public CD resolvent representation, G0W0/evGW0/evGW, all 145 full-BSE states in the declared window. [Fresh MolGW comparisons](../../reproducibility/ad_showcase/MolGW_reference_build/methane_replay/README.md). |
+| [Methane finite-eta resolvent](methane_resolvent_spectrum.py) / [figures](plot_methane_resolvent_spectrum.py) | CD resolvent representation, G0W0/evGW0/evGW, all 145 full-BSE states in the declared window. [Archived MolGW comparisons](../../reproducibility/ad_showcase/MolGW_reference_build/methane_replay/README.md). |
 | [QP numerical methods](qp_solvers.py) / [branch diagnostics](plot_qp_branches.py) | Shared root algorithms and the distinction between implicit local derivatives and discrete branch selection. [Recorded failures and response gates](../../reproducibility/ad_showcase/GW_BSE_response_gates/README.md). |
 | [Outer implicit response](implicit_response.py) | Small fixed-frame method-specific checks. Do not interpret these as complete nuclear response without the moving-input workflow. |
 | [Matsubara scGW](scgw_matsubara_h2.py) / [implicit scGW](scgw_implicit_response_h2.py) | Existing finite-temperature matrix self-consistency and its separate response contract. |

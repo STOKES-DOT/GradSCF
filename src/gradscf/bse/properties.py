@@ -1,5 +1,7 @@
 """Unit-spatial-norm BSE transition moments and length-gauge strengths."""
 
+from numbers import Integral
+
 import jax
 import jax.numpy as jnp
 from ..solvers.diagnostics import require_converged_derivative
@@ -37,6 +39,41 @@ def transition_dipoles(result, dipole_mo, space):
         mu = mu + (sentinel - jax.lax.stop_gradient(sentinel))[:, None]
     mu = require_converged_derivative(mu, response[:, None])
     return jnp.where(valid[:, None], mu, jnp.nan)
+
+
+def transition_dipole_response(moments, *primals, cotangents=None, batch_size=None,
+                               has_aux=False):
+    """Return one real transition dipole and derivatives of its projections.
+
+    ``moments(*primals)`` must return a vector of shape (3,) for an isolated
+    state. Its BSE solve runs once. The default Cartesian unit cotangents
+    give the three dipole derivatives needed for Herzberg–Teller terms.
+    Supply (nrhs, 3) weights to request other linear combinations. Each
+    input gradient leaf has an extra leading dimension of size nrhs.
+    With has_aux=True, moments returns (mu, aux) and the result is
+    (mu, gradients, aux). Auxiliary data do not enter the pullback.
+
+    The static batch_size limits simultaneous adjoint workspaces. Each
+    GMRES lane retains its own residual check. A failed solve can return
+    nonfinite gradients even when the forward transition is valid.
+    """
+    if batch_size is not None and (isinstance(batch_size, bool)
+                                   or not isinstance(batch_size, Integral) or batch_size < 1):
+        raise ValueError("batch_size must be a positive integer or None")
+    mu, pullback, *aux = jax.vjp(moments, *primals, has_aux=has_aux)
+    if mu.shape != (3,) or not jnp.issubdtype(mu.dtype, jnp.floating):
+        raise ValueError("Expected one real dipole of shape (3,)")
+    weights = jnp.eye(3, dtype=mu.dtype) if cotangents is None else jnp.asarray(cotangents)
+    if weights.ndim != 2 or not weights.shape[0] or weights.shape[1] != 3 or jnp.iscomplexobj(weights):
+        raise ValueError("Expected real cotangents of shape (nrhs, 3) with nrhs > 0")
+    weights = weights.astype(mu.dtype)
+    if batch_size == 1:
+        gradients = jax.lax.map(pullback, weights)
+    elif batch_size is None or batch_size >= weights.shape[0]:
+        gradients = jax.vmap(pullback)(weights)
+    else:
+        gradients = jax.lax.map(pullback, weights, batch_size=batch_size)
+    return (mu, gradients, *aux)
 
 
 def oscillator_strengths(result, dipole_mo, space):

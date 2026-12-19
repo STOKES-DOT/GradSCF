@@ -27,6 +27,7 @@ class BSE:
         virtual=None,
         screening_occupied=None,
         screening_virtual=None,
+        matrix_free=None,
         **kwargs,
     ):
         from ..gw.ugw import UGW
@@ -34,6 +35,7 @@ class BSE:
             kwargs.setdefault("singlet", None)
         cfg = BSEConfig(**kwargs)
         self.source = source
+        self.matrix_free = matrix_free
         self.occupied = None if occupied is None else tuple(occupied)
         self.virtual = None if virtual is None else tuple(virtual)
         self.screening_occupied = (
@@ -61,17 +63,29 @@ class BSE:
             self.virtual,
             self.screening_occupied,
             self.screening_virtual,
+            self.matrix_free,
         )
 
     @recorded("bse")
     def kernel(self):
+        from ..gw.ugw import UGW
         self._state_key = None
         self.converged = None
         cfg = self._config()
+        tiled = cfg.solver == "davidson"
+        if self.matrix_free is not None:
+            if type(self.matrix_free) is not bool or not getattr(self.source, "_conventional", False):
+                raise ValueError("matrix_free is a boolean option for four-center GW sources")
+            if self.matrix_free and isinstance(self.source, UGW):
+                raise NotImplementedError("Four-center UGW-BSE uses explicit transition blocks")
+            if self.matrix_free and not tiled:
+                raise ValueError("matrix_free=True requires the Davidson solver")
+            tiled = self.matrix_free
         ref = reference_from_source(
             self.source,
             max_aux=cfg.max_aux,
             max_factor_elements=cfg.max_factor_elements,
+            matrix_free=tiled,
         )
         self.reference = ref
         nmo = np.shape(ref.qp_energy)[-1]
@@ -103,6 +117,7 @@ class BSE:
             ref.screening_energy,
             ref.mo_factors,
             space,
+            mo_eri=ref.mo_eri,
             screening_space=screen,
             qp_computed_mask=ref.qp_computed_mask,
             qp_converged_mask=ref.qp_converged_mask,
@@ -110,7 +125,7 @@ class BSE:
         )
         if not bool(self.result.screening_valid):
             raise ValueError(
-                "BSE screening requires finite symmetric factors and positive screening gaps"
+                "BSE screening requires finite symmetric integrals and positive screening gaps"
             )
         self.e = self.result.excitation_energies
         self.xy = (self.result.x_amplitudes, self.result.y_amplitudes)

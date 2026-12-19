@@ -63,7 +63,7 @@ report = {
     'nw': nw, 'eta_gw_ha': eta_gw, 'spectral_hwhm_ev': eta_ev,
     'bse': 'static full singlet, dense, all roots in the optical window',
     'bse_conv_tol_ha': 1e-9, 'evgw_conv_tol_ha': 1e-8,
-    'evgw_damping': .3, 'evgw_max_cycle': 80, 'qp_solver': 'secant',
+    'evgw_damping': .3, 'evgw_max_cycle': 80, 'qp_solver': 'graphical',
     'backend': jax.default_backend(), 'jax': jax.__version__,
     'python': platform.python_version(), 'platform': platform.platform(),
     'device': str(jax.devices()[0]), 'float64': bool(jax.config.x64_enabled),
@@ -75,6 +75,7 @@ for method in methods:
     mygw = gw.GW(
         mf, method=method, nw=nw, eta=eta_gw,
         max_cycle=80, conv_tol=1e-8, damp=.3,
+        qp_solver=report['qp_solver'] if method == 'g0w0' else None,
         g_orbitals=range(nmo), screening_occupied=occupied,
         screening_virtual=range(nocc, nmo),
     ).run(orbs=qp_orbitals)

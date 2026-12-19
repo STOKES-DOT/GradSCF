@@ -8,7 +8,9 @@ MolGW source: b831818d7a845c36f295d036dc8ceef59daf9991 (3.4).
 The default seven-case baseline uses HF/STO-3G, including matched Weigend RI
 for the independent virtual-window case. --suite extended adds eight cases
 with 6-31G, larger molecules, and water evGW0/evGW. Per-case settings include
-the MolGW self-energy grid and an explicit N2 RHF multistart. --keep-going
+the MolGW self-energy grid and an explicit N2 RHF multistart. Molecular
+G0W0 uses the matching graphical grid by default. The report separates
+the leading grid estimate from the CD-corrected energy. --keep-going
 preserves partial diagnostics and exits nonzero if any case fails.
 Atomic units unless explicitly marked.
 """
@@ -82,7 +84,7 @@ def ordered(mapping):
 
 
 def compare_case(executable, folder, case, *, nw=200, sigma_points=None,
-                 sigma_step=None, qp_solver='secant'):
+                 sigma_step=None, qp_solver='graphical'):
     name, atom, method = case.name, case.atom, case.method
     gcore, wcore, wend = case.gcore, case.wcore, case.wend
     sigma_points=case.sigma_points if sigma_points is None else sigma_points
@@ -148,7 +150,14 @@ def compare_case(executable, folder, case, *, nw=200, sigma_points=None,
     partial=dict(name=name,atom=atom,basis=case.basis,method=method,
                  qp_hartree=qp_reference.tolist(),gradscf_hf_hartree=float(mf.e_tot))
     (folder/'comparison.partial.json').write_text(json.dumps(partial,indent=2))
-    own=gw.GW(mf,method=method,nw=nw,eta=1e-5,max_cycle=100,conv_tol=1e-10,qp_solver=qp_solver,
+    # evGW and evGW0 solve coupled residuals without a scalar root search.
+    inner = dict(qp_solver=qp_solver) if method == 'g0w0' else {}
+    if inner.get('qp_solver') == 'graphical':
+        # MOLGW indexes the grid from -floor(N/2) through +floor(N/2).
+        half = sigma_points // 2
+        inner['qp_scan'] = gw.QPScan(half_width=half*sigma_step, points=2*half+1,
+                                     max_brackets=4)
+    own=gw.GW(mf,method=method,nw=nw,eta=1e-5,max_cycle=100,conv_tol=1e-10,**inner,
               g_orbitals=gi,screening_occupied=oi,screening_virtual=va).run(orbs=targets)
     if not own.converged:
         partial.update(gradscf_qp_hartree=np.asarray(own.mo_energy).tolist(),
@@ -163,7 +172,7 @@ def compare_case(executable, folder, case, *, nw=200, sigma_points=None,
     errors={'hf_hartree':abs(float(mf.e_tot)-hf_reference),
             'qp_hartree':float(np.max(np.abs(own_qp[target]-qp_reference[target])))}
     datum=dict(name=name,atom=atom,basis=case.basis,auxbasis=auxbasis,
-               hf_hartree=hf_reference,nw=nw,qp_solver=qp_solver,
+               hf_hartree=hf_reference,nw=nw,qp_solver=inner.get('qp_solver'),
                scf_amplitudes=case.scf_amplitudes,scf_seed=20260923,scf_attempts=scf_attempts,
                sigma_points=sigma_points,sigma_step=sigma_step,method=method,g_orbitals=gi,
                screening_occupied=oi,screening_virtual=va,qp_targets=targets,
@@ -172,6 +181,12 @@ def compare_case(executable, folder, case, *, nw=200, sigma_points=None,
                gradscf_qp_residual_max=float(np.max(np.abs(own.result.qp_residual))),
                gradscf_qp_weight=np.asarray(own.result.qp_weight)[target].tolist(),
                errors=errors,optical=[])
+    if inner.get('qp_solver') == 'graphical':
+        grid = own.result.qp_graphical
+        datum['grid_winner_hartree'] = np.asarray(grid.energies)[target, 0].tolist()
+        datum['grid_selected_index'] = np.asarray(grid.selected_index)[target].tolist()
+        errors['grid_qp_hartree'] = float(np.max(np.abs(
+            np.asarray(grid.energies)[target, 0]-qp_reference[target])))
     # Nonlinear MolGW iterations do not emit the same weight section.
     se=upstream.get('gw selfenergy',{})
     if 'renormalization factor' in se:
@@ -220,7 +235,8 @@ def main():
     parser.add_argument('--nw',type=int,default=200)
     parser.add_argument('--sigma-points',type=int,help='Override per-case frequency grid')
     parser.add_argument('--sigma-step',type=float,help='Override per-case spacing in Ha')
-    parser.add_argument('--qp-solver',choices=['secant','newton','hybrid'],default='secant')
+    parser.add_argument('--qp-solver',choices=['graphical','newton','secular'],default='graphical',
+                        help='Inner solver for G0W0 cases only')
     parser.add_argument('--keep-going',action='store_true',help='Record failures, continue, then exit nonzero')
     args=parser.parse_args()
     exe=args.executable.resolve()

@@ -61,6 +61,72 @@ def test_complete_bse_geometry_chain_and_transition_operator(reference, tda):
         np.testing.assert_allclose(derivative, finite, atol=3e-6, rtol=2e-5)
 
 
+@pytest.mark.parametrize("method,extra", [
+    ("g0w0", {}), ("g0w0", {"qp_solver": "secular"}), ("g0w0", {"qp_solver": "newton"}),
+    ("evgw", {}), ("evgw", {"continuation_steps": 3}),
+    ("qsgw", {}), ("qsgw", {"continuation_steps": 3}),
+    pytest.param("evgw", {"continuation_steps": 3, "continuation_method": "arclength"},
+                 id="evgw-arclength"),
+    pytest.param("qsgw", {"continuation_steps": 3, "continuation_method": "arclength"},
+                 id="qsgw-arclength"),
+])
+def test_single_forward_ht_matches_reconverged_geometry_difference(reference, method, extra, monkeypatch):
+    """Full singlet BSE on H2. Align the transition phase before differencing."""
+    options = dict(method=method, nw=24, eta=1e-3)
+    if method == "g0w0":
+        options["qp_policy"] = "largest_weight"
+    baseline = MolecularGW(reference, **options)
+    controls = (dict(retarded_config=gw.RetardedConfig(rtol=1e-11, restart=6))
+                if method == "g0w0" else dict(diis_space=6, response_preconditioner=True))
+    if extra.get("qp_solver") == "newton":
+        controls["qp_scan"] = gw.QPScan(adaptive=True, points=None)
+    model = MolecularGW(reference, **options, **controls, **extra)
+    config = bse.BSEConfig(tda=False, nroots=1, solver="davidson", conv_tol=1e-10, adjoint_tol=1e-10)
+    position = model.coordinates
+    direction = jnp.array([[0., 0., -.5], [0., 0., .5]])
+    calls = []
+    original = model._solve
+
+    def counted(r):
+        calls.append(1)
+        return original(r)
+
+    monkeypatch.setattr(model, "_solve", counted)
+    qp, excited, mu, derivative = jax.jit(
+        lambda r: model.transition_dipole_response(r, config=config))(position)
+    assert calls == [1]
+    assert qp.converged and excited.response_valid[0]
+
+    @jax.jit
+    def forward(r):
+        q, state, op, space = baseline.optical(r, config=config)
+        return q.mo_energy, state.excitation_energies, bse.transition_dipoles(state, op, space)[0]
+
+    e, omega, moment = forward(position)
+    np.testing.assert_allclose(qp.mo_energy, e, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(excited.excitation_energies, omega, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(mu, moment * jnp.sign(moment @ mu), atol=1e-9, rtol=0)
+    np.testing.assert_allclose(derivative.sum(axis=1), 0., atol=1e-9)
+    response = jnp.einsum("cij,ij->c", derivative, direction)
+    assert jnp.linalg.norm(response) > .01
+    for step in (3e-4, 1e-4):
+        plus = forward(position + step*direction)[2]
+        minus = forward(position - step*direction)[2]
+        fd = (plus*jnp.sign(plus @ mu) - minus*jnp.sign(minus @ mu))/(2*step)
+        np.testing.assert_allclose(response, fd, atol=1e-7, rtol=1e-6)
+
+
+def test_ht_requires_a_covered_state_and_amplitude_response(reference):
+    model = MolecularGW(reference)
+    for state in (-1, .5, True, 1):
+        with pytest.raises(ValueError, match="state"):
+            model.transition_dipole_response(
+                model.coordinates, state=state, config=bse.BSEConfig(nroots=1))
+    with pytest.raises(ValueError, match="amplitude"):
+        model.transition_dipole_response(
+            model.coordinates, config=bse.BSEConfig(nroots=1, gradient_mode="eigenvalue_only"))
+
+
 def test_molecular_gw_rejects_unvalidated_reference(reference):
     from copy import copy
     other = copy(reference)
@@ -73,6 +139,12 @@ def test_native_pole_seeds_feed_the_same_finite_eta_equation(reference):
     model = MolecularGW(reference, nw=48, eta=1e-5)
     seeds = model.pole_seeds(model.coordinates)
     assert np.all(seeds.valid) and np.all(seeds.weights > .5)
+    secular = model.pole_seeds(model.coordinates, solver="secular", max_dense=1)
+    assert np.all(secular.valid)
+    np.testing.assert_allclose(secular.seeds, seeds.seeds, atol=1e-11, rtol=0.)
+    np.testing.assert_allclose(secular.weights, seeds.weights, atol=1e-11, rtol=0.)
+    with pytest.raises(ValueError, match="solver"):
+        model.pole_seeds(solver="unknown")
     continued = MolecularGW(reference, nw=48, eta=1e-5, qp_solver="newton", qp_initial=seeds.seeds)
     result = jax.jit(continued)(model.coordinates)
     assert bool(result.converged)

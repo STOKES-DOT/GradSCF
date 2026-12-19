@@ -621,12 +621,14 @@ and distinguishes multiple candidates and extrapolation. It does not select
 the largest Z or perform automatic continuation between k points.
 [Full-frequency source](https://github.com/jwu277/BerkeleyGW-4.0/blob/a13c40f12e2e4db96c2d6afffc0ed52899a55e69/Sigma/shiftenergy_dyn.f90#L305)
 
-Current GradSCF starts each scalar solve at \(\epsilon^{KS}\pm0.01\) Ha.
-An optional hybrid retry uses the same original guess. Acceptance checks
-residual convergence and finite self-energy, without enumerating roots.
-`GWResult.qp_weight` exists, but this driver does not fill it. The stored
-complex `sigma_qp` is the correlation contribution; it is not a separately
-certified retarded linewidth.
+The periodic query driver includes \(\epsilon^{KS}\pm0.01\) Ha among the
+scalar seeds unless a continuation guess is supplied. It uses
+safeguarded Newton. The shared selector checks
+residuals, positive Dyson slopes and branch ambiguity, then the driver
+checks the finite self-energy. `GWResult.qp_weight`, `qp_candidate_count`
+and `qp_branch_valid` describe the sampled roots. An unsampled root can
+still have a larger weight. The stored complex `sigma_qp` is the correlation
+contribution, with no separately certified retarded linewidth.
 
 ### Reproduced multiroot behaviour
 

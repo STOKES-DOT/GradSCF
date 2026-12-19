@@ -28,7 +28,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
-from gradscf.integrals.molecular.jk import build_jk_from_df
+from gradscf.integrals.molecular.jk import build_jk_from_df, build_jk_from_eri_pair_matrix
 from ..scf._pytree import pytree_dataclass
 from ..scf.autodiff import SCFDifferentiationConfig
 from .g0w0 import _mo_factors
@@ -95,6 +95,8 @@ class SCGWResult:
 
 
 def _scgw_jk(b, density, grid):
+    if b.ndim == 2:
+        return build_jk_from_eri_pair_matrix(b, density)
     if isinstance(grid, SparseIRGrid):
         from ._scgw_tiles import build_jk
 
@@ -202,7 +204,10 @@ def scgw_matsubara_restricted(
     mo_energy: Array,
     mo_coeff: Array,
     nocc: int,
-    df_factors: Array,
+    df_factors: Array | None = None,
+    eri: Array | None = None,
+    eri_pair_matrix: Array | None = None,
+    direct_basis=None,
     hcore_matrix: Array,
     nuclear_repulsion: float = 0.0,
     nw: int | None = None,
@@ -223,7 +228,10 @@ def scgw_matsubara_restricted(
     """Solve the restricted matrix scGW equations at finite inverse temperature.
 
     Inputs use the molecular GW conventions. mo_coeff must span an
-    orthonormal basis (C.T S C=I); hcore/DF factors are supplied in AO form.
+    orthonormal basis (C.T S C=I). Supply hcore and a single AO interaction:
+    DF factors, a four-index ERI tensor, packed ERIs, or a direct basis.
+    The latter three transform to bare four-center MO integrals. Screening
+    uses the full symmetric MO product space on both frequency grids.
     The input spectrum initializes mu; the occupied orbitals initialize
     density. Both G and the self-energy subsequently have full matrices.
 
@@ -231,7 +239,7 @@ def scgw_matsubara_restricted(
     frequencies (2*nw total); both controls default to 100. An explicit
     SparseIRGrid specifies beta and the fermionic sample count. Refine its
     frequency cutoff and basis tolerance independently at fixed beta.
-    max_memory bounds estimated sparse-IR forward working arrays in decimal
+    max_memory bounds sparse-IR and four-center forward estimates in decimal
     MB, with reserved_bytes for caller-owned resident arrays. XLA runtime
     and differentiation workspaces have separate lifetimes.
     mixing applies to full Fock, Sigma(iw), and its high-frequency moment.
@@ -255,7 +263,10 @@ def scgw_matsubara_restricted(
     is claimed. electronic_energy reports only the electronic Hamiltonian
     part, excluding nuclear repulsion, electron-phonon and phonon energies.
     """
-    physical = (mo_energy, mo_coeff, df_factors, hcore_matrix, nuclear_repulsion, phonons)
+    source = dict(eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis)
+    if sum(x is not None for x in (df_factors, *source.values())) != 1:
+        raise ValueError("Supply exactly one of df_factors, eri, eri_pair_matrix or direct_basis")
+    physical = (mo_energy, mo_coeff, df_factors, hcore_matrix, nuclear_repulsion, phonons, source)
     if isinstance(beta, jax.core.Tracer) or (differentiation is None and any(
         isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(physical)
     )):
@@ -276,7 +287,8 @@ def scgw_matsubara_restricted(
         raise ValueError("Explicit beta and nw must match the sparse-IR grid")
     if isinstance(grid, SparseIRGrid) and phonons is not None:
         raise NotImplementedError("Sparse-IR scGW currently supports electronic GW only")
-    if (max_memory is not None or reserved_bytes != 0) and not isinstance(grid, SparseIRGrid):
+    if (df_factors is not None and (max_memory is not None or reserved_bytes != 0)
+            and not isinstance(grid, SparseIRGrid)):
         raise ValueError("scGW memory controls require a sparse-IR grid")
     coeff = jnp.asarray(mo_coeff, dtype=jnp.float64)
     energy = jnp.asarray(mo_energy, dtype=jnp.float64)
@@ -293,7 +305,11 @@ def scgw_matsubara_restricted(
     # Physical real Hamiltonians and pair vertices are symmetric. This also
     # defines the symmetric-matrix tangent convention for response inputs.
     hcore = 0.5 * (hcore + hcore.T)
-    if isinstance(grid, SparseIRGrid):
+    if df_factors is None:
+        from ._scgw_conventional import prepare
+        b = prepare(coeff, source, grid, max_memory=max_memory, reserved_bytes=reserved_bytes,
+                    other=(energy, hcore_ao, hcore, phonons))
+    elif isinstance(grid, SparseIRGrid):
         from .._memory import array_storage_bytes, validate_reserved_bytes
         from ._scgw_ir import _check_forward_memory
         from ._scgw_tiles import transform_mo_factors

@@ -1,5 +1,7 @@
 # Molecular GW controls
 
+See the [GW API guide](api.md) for runnable examples, method selection and diagnostics.
+
 For a common-orbital high-spin reference, see [RO-GW and X-BSE](../bse/XBSE.md).
 `rogw` supports a spin-scalar starting point and a spin-resolved
 semicanonical control, with separate charged and neutral operators.
@@ -31,11 +33,23 @@ to each dielectric matrix. In evGW0 the static and imaginary-axis
 screening projections are shared across outer steps. Real-axis residue
 frequencies still move with G.
 
+### Adaptive eigenvalue iteration
+
+For a difficult restricted spectrum, try
+`gw.GW(mf, method="evgw", ev_solver="adaptive", max_cycle=100, conv_tol=1e-9)`.
+Choose RI or four-center integrals as below. The result records predictor
+and CD step counts in `ev_iterations`. The solver can select a different
+physical branch. Compare the orbital spectrum and downstream properties
+before attributing any speed difference to numerical efficiency. See the
+[algorithm and response](OUTER_RESPONSE.md#adaptive-evgw-prediction-and-correction).
+
 ### Outer iteration records
 
 Inside `with io.record(...)`, the molecular `GW` and `UGW` facades keep one
 scalar per metric per outer cycle in `iteration_history`. The archive exposes
-the same columns through `io.load(path).history`.
+the same columns through `io.load(path).history`. Adaptive evGW records
+one endpoint row with `predictor_steps` and `cd_steps`. Its numerical
+trajectory has no checkpoint contract.
 
 | Method | `residual_norm` (Ha) | Other columns |
 | --- | --- | --- |
@@ -95,10 +109,13 @@ Selection requires real factors, positive broadening, default screening,
 at least eight MOs and sixteen auxiliaries. With T spin-conserving
 transitions and N orbitals, the planner requires T ≤ 768, TN² ≤ 4,000,000
 and enough memory for both projected frames. A failed spectral check
-uses the direct dielectric action. Selected windows, GPU and hybrid
-keep direct contour-deformation screening. The functional
-`g0w0_cd_unrestricted` defaults to direct screening and accepts
-`resolvent_expansion=True` to request the bounded CPU route.
+uses the direct dielectric action. The functional `g0w0_cd_unrestricted`
+accepts `resolvent_expansion=True` for this bounded CPU route. For direct
+CD the two spin channels can also reuse one real dRPA basis as a
+preconditioner for their complex shifted systems. The external probes,
+G poles, ordered couplings, local derivatives and root masks remain
+spin-specific. A perturbation of the beta screening spectrum can therefore
+move an alpha QP. See [the shifted solver](QP_SOLVERS.md#shared-frequency-solves).
 
 ## Three independent windows
 
@@ -186,6 +203,30 @@ solve. It reduces the number of dense Gram products when the selected
 time grid is shorter than the frequency grid. Complete occupied-virtual
 vertices remain available for the exact retarded CD residues.
 
+## Matched molecular integral paths
+
+```python
+from gradscf import gw, bse
+
+driver = gw.GW(mf, retarded_config=gw.RetardedBatch(size=16))
+qp = driver.conventional().run()
+optical = bse.BSE(qp, nroots=6, tda=False, solver="davidson").run()
+```
+
+To compare RI and four-center inputs throughout the chain, use the
+corresponding SCF calculation for each branch. On the RI branch replace
+`.conventional()` with `.density_fit("def2-universal-jkfit")`.
+For true four-center integrals `.conventional()` is explicit. Omitting an
+auxiliary basis alone can still produce an AO-pair factorization.
+
+Four-center CD uses a real screened product on the imaginary axis. For
+`RetardedBatch`, the real-axis equation (I − DV)Y = DR is solved in complex
+transition space, reusing LU factors at equal frequencies in a bounded
+tile. Frequency derivatives remain independent. The same setting can
+batch imaginary frequencies within the memory plan. Use the unbatched
+path for a scalar reference. For the additional four-center BSE data and
+memory requirements see [the BSE guide](../bse/README.md).
+
 ## Independent retarded screening
 
 Pass `retarded_config=LinearSolverConfig(method="gmres")` to molecular
@@ -199,17 +240,103 @@ is omitted, including when G0W0 or evGW uses an `iw_time_grid`. An explicit
 is omitted.
 
 ```python
-from gradscf.gw import GW
+from gradscf import gw
 from gradscf.solvers import LinearSolverConfig
 
 real_axis = LinearSolverConfig(method="gmres", rtol=1e-10, atol=1e-13)
-gw = GW(mf, method="g0w0", retarded_config=real_axis).density_fit("weigend", streamed=True)
-gw.run(orbs=(homo, lumo))
+driver = gw.GW(mf, method="g0w0", retarded_config=real_axis).density_fit("weigend", streamed=True)
+driver.run(orbs=(homo, lumo))
 ```
+
+Use `gw.RetardedConfig(rtol=1e-10, atol=1e-13)` in place of the linear
+configuration for complex Jacobi preconditioning. The solver computes
+the dielectric diagonal in tiles from the RI vertices at the current
+frequency. Its real transpose uses conjugate scaling. Small or nonfinite
+diagonal entries receive unit scaling. Both solves check the original
+residual. Set `jacobi=False` for an unpreconditioned comparison.
+
+For on-shell evaluations with matching ordered QP and G windows, the
+restricted projected CD path can share a single retarded zero-frequency
+action across all diagonal poles. The memory planner first checks that
+the block fits. The imaginary-axis static subtraction is separate and
+retains its original convention. Derivatives with respect to independent
+external frequencies still use the original probes. There is no grouping
+by numerical proximity and no cache across changes to G, W or geometry.
 
 The restarted Krylov solver uses the shared implicit response rules. Its
 runtime depends on the pole frequency, the gap, the number of right-hand
 sides and the hardware. The dense solver remains the default.
+
+### Bounded retarded panels
+
+Pass `retarded_config=gw.RetardedBatch(size=8)` to restricted
+`g0w0_cd_restricted`, `evgw_cd_restricted` or `qsgw_cd_restricted`.
+The same control is available to the restricted GW facade. This selects
+dense panels on the real axis. It is independent of the imaginary-axis solver
+and replaces GMRES on the retarded path. The default is unchanged.
+
+The solver orders active transfers and processes at most the requested
+number per tile. The memory planner can reduce the width. Equal frequencies
+within a tile share one LU factorization. Each distinct frequency keeps its
+own dielectric matrix. No rounding or interpolation is used. A shared
+numerical solve sits inside `custom_linear_solve`. Its live operator keeps
+the derivative of every transfer, including at equal values with different
+tangents. Empty tiles are skipped. Static subtraction and the separate
+finite-eta zero-frequency action remain in the same CD convention.
+
+The tiling tradeoff is workload dependent. Increasing the width exposes
+parallel work while increasing the number of live auxiliary matrices.
+Check the selected branch, the solver residuals and the peak allocation
+before increasing the width. See [QP solvers](QP_SOLVERS.md) for structured
+zero-width seeds and [evGW continuation](OUTER_RESPONSE.md) for direct RI
+tracking without a transition-space eigendecomposition.
+
+## Joint optical values and geometry derivatives
+
+For an isolated molecular transition start with a converged reference.
+`MolecularGW` uses four-center blocks by default for G₀W₀, evGW₀ and
+evGW on real restricted and unrestricted frames, and for restricted
+qsGW and scGW. The fixed-orbital methods reuse compatible
+transition blocks in BSE. qsGW uses its final rotated coefficients.
+Small CPU direct problems can cache a packed AO matrix up to 1 MiB
+within the workspace budget. Larger direct cases retain the native
+source. Neither route diagonalizes the AO-pair matrix for these methods.
+
+With `auxbasis="weigend"` the auxiliary and orbital centers follow the
+nuclei. Primitive parameters are fixed and the auxiliary metric must be
+full rank. The moving SCF J/K calculation remains full or direct.
+Both UHF/UKS spin frames support G₀W₀, evGW₀ and evGW with coupled
+charge response. Choose `singlet=None` for spin-conserving UGW-BSE.
+Use `MolecularROGW` for a highest-weight ROHF/ROKS reference and
+`bse.xbse` for the experimental spin-adapted model. Without RI the
+geometry adapters bypass the AO-pair square root. For spin G₀W₀,
+the charge screening space contains both spin transition lists.
+Empty or full spin channels contribute no transitions. Their self-energy
+still samples the shared W with the correct particle or hole labels.
+See [open-shell examples](api.md#open-shell-calculations).
+The array-level [BSE dipole response](../bse/README.md) accepts
+a differentiable function of the original inputs.
+
+```python
+import jax
+from gradscf import bse
+from gradscf_tools.gw_response import MolecularGW
+
+model = MolecularGW(mf)
+cfg = bse.BSEConfig(tda=False, solver="davidson", nroots=1)
+joint = jax.jit(lambda r: model.transition_dipole_response(r, config=cfg))
+qp, excited, mu, dmu = joint(model.coordinates)
+```
+
+The single linearization returns the forward GW and BSE diagnostics along
+with the selected dipole and its Cartesian derivatives. Check
+`qp.converged`, `excited.response_valid[0]` and the finiteness of `dmu`.
+For zero-point displacements in bohr, the HT amplitude for each mode is
+`einsum("cai,kai->kc", dmu, displacements)`. The sign follows the local
+exciton phase. Align phases and check the QP branch before comparing
+finite differences. `batch_size=1` reuses the same forward pass with
+serial cotangents to reduce peak working memory. The [QP search](QP_SOLVERS.md)
+and [outer response](OUTER_RESPONSE.md) settings are independent.
 
 ## Molecular Matsubara scGW
 
@@ -232,11 +359,11 @@ bandwidth refinement and memory controls.
 W energies, original-MO correlation windows and the producing method.
 `qp_weight = 1/(1-d Re Sigma/d omega)` is evaluated at returned energies with
 G/W fixed. Unrequested levels and singular slopes have NaN weights. A finite
-weight does not certify root convergence or guarantee a physical main peak;
-negative weights are not clipped. Nonlinear diagonal drivers keep the nearest-on-shell
-rule by default. For molecular G0W0, `qp_policy="largest_weight"` ranks the
-accepted roots by their local Z. Add `qp_scan=gw.QPScan()` for a bounded
-search on suspect orbitals. Explicit continuation takes precedence.
+weight alone cannot certify convergence. Negative weights remain visible.
+For molecular G₀W₀, `qp_graphical` records the default grid candidates,
+their estimated weights and the slot that passed CD correction. The final
+`qp_weight` comes from the CD slope. Newton users can specify
+`qp_policy="largest_weight"` to rank converged CD roots by that slope.
 `qp_candidates` exposes the per-trial diagnostics alongside the selected
 `qp_weight`, `qp_on_shell`, `qp_linearized`, `qp_candidate_count` and
 `qp_branch_valid`. See [branch selection and tracking](QP_SOLVERS.md#selecting-a-molecular-quasiparticle-branch)
@@ -333,14 +460,21 @@ The executable comparison uses MolGW's independent analytic spectral route;
 its graphical QP weights require a separate frequency-grid convergence check.
 
 
-## Optional QP forward solvers
+## QP forward solvers
 
-`GW(mf, qp_solver='newton')` and `GW(mf, qp_solver='hybrid')` use AD frequency
-slopes for the inner G0W0 root calculation. `UGW` accepts the same choice.
-The default remains secant; the measured small CPU cases do not show a speedup.
-Forward method selection does not change the implicit backward. See
-[algorithms, safeguards and measured costs](QP_SOLVERS.md).
+`gw.GW(mf).run()` and `gw.UGW(mf).run()` use graphical selection for
+nonlinear molecular G₀W₀. It requires positive `eta`. The solver ranks
+finite-width crossings and applies safeguarded Newton corrections in CD.
+Choose `qp_solver="newton"` for a local multi-start search, or `"secular"`
+for a zero-width dominant pole followed by CD correction. Check
+`qp_computed_mask`, `converged_mask` and `qp_branch_valid` together.
+See [QP solvers](QP_SOLVERS.md) for controls and limitations.
 
+Restricted evGW, evGW0 and qsGW accept `continuation_steps=N` to follow
+the correlation self-energy from zero to full strength. Zero disables
+continuation. With positive N, `continuation_method="arclength"` selects
+the augmented state and coupling corrector. Inspect `result.continuation_trace`
+for its stopped diagnostics. The endpoint retains the [original implicit response](OUTER_RESPONSE.md).
 
 ## Contour-boundary treatment
 

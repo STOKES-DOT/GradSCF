@@ -97,7 +97,7 @@ def test_native_gamma_cell_correlation_matches_uncompressed_numpy_dielectric():
     nw, eta = 8, .001
     result = query.g0w0_bands(mf, np.zeros((1, 3)), [0], nw=nw, eta=eta,
         fc=True, q0_order=2, max_memory_bytes=128*1024**2,
-        root_config=ScalarRootConfig(method='hybrid', ftol=1e-9, xtol=1e-9, maxiter=100))
+        root_config=ScalarRootConfig(method='newton', ftol=1e-9, xtol=1e-9, maxiter=100))
     assert bool(result.converged)
     assert result.method.endswith('_qcell2')
     omega = float(result.mo_energy[0, 0])

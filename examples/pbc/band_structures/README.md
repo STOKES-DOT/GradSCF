@@ -135,11 +135,11 @@ retain their reference spectra, completed point indices and diagnostics.
 
 The denser paths retain the declared source k mesh, FFT, basis and frequency
 grid. The stored 19-point and 61-point records use different query source
-hashes; the latter includes the bounded hybrid retry, so their comparison
-does not isolate path sampling alone. Additional samples reduce polygonal
-plotting artifacts; failed
-roots and changes between independently selected nonlinear roots can still
-produce gaps or jumps. The figures preserve those numerical results.
+hashes. The 61-point run used a now-retired bounded retry, so the comparison
+also reflects a solver change. Additional samples reduce polygonal
+plotting artifacts. Failed roots and changes between independently selected
+nonlinear roots can still produce gaps or jumps. The figures preserve those
+numerical results.
 
 The [completed 61-point GW paths](../../../reproducibility/ad_showcase/material_gw_bands/dense61/README.md)
 contain the denser gallery, raw arrays and adjacent-correction diagnostics.
@@ -171,12 +171,10 @@ The ordinary query API keeps its previous protocol by default; a band-touching
 call always uses the subtraction. Independent low-frequency RPA pole and
 complex-frame checks are part of the 63-test remote validation.
 
-Stable failed scalar secants receive one bounded retry through the shared
-AD-hybrid root solver, starting again from the original energy guess. This
-does not create a second self-energy model or a private solver. Matrix
-branches and the default non-subtracted protocol retain their stated solver
-behavior; a failed retry remains masked. The final focused query gate has
-67 passes, including four regressions for this scalar recovery.
+The path example and standalone query use safeguarded Newton with shared
+QP branch checks. Failed or ambiguous branches stay masked. The example sets
+`ftol=xtol=1e-9` Ha and at most 80 iterations per seed. The convergence
+counts above describe archived runs with the earlier solver.
 
 Long eager paths release JIT executables between points. `resume_from=...`
 can reuse a partial path in a new case after matching the model, physical
