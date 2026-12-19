@@ -35,17 +35,18 @@ the test is strictly `g(i)*g(i+1)<0`. For f(x)=0.1, it returned x=0.1, Z=1.
 This demonstrates a grid-endpoint detection limitation, not failure of every
 molecular calculation. Probe: `/private/tmp/molgw-design-review/root_probe.f90`.
 
-GradSCF's secant/Newton/hybrid methods converge a locally selected root; its
-current Z diagnostic does not perform dominant-root selection. Methane's high
+The original comparison used local root selection. Current molecular G₀W₀
+defaults to [graphical selection](QP_SOLVERS.md#graphical-search) followed
+by a safeguarded Newton correction on the CD residual. The secular solver
+tracks the dominant isolated zero-width pole. Methane's high
 virtual states can therefore have small residuals but low Z and different
 roots within a nominally degenerate shell. This is consistent with branch
 selection sensitivity; it does not establish that every low-Z root is wrong.
 
-Borrow the separation of candidate detection, root refinement and physical
-selection. Use AD slopes and the existing shared scalar solver for refinement.
-A sign change across a self-energy pole is not sufficient evidence of a root:
-require a small final Dyson residual. Do not copy fixed-grid finite differences,
-the four-candidate cap, or implicit fallback energies.
+GradSCF uses grid slopes only for ranking. It retains four candidates by
+default and lets users adjust the limit via `QPScan`. Acceptance requires a
+small Dyson residual and a positive CD slope evaluated by AD. A failed
+search leaves the orbital uncertified.
 
 ### 2. MolGW evGW is not graphical multiroot selection inside every iteration
 

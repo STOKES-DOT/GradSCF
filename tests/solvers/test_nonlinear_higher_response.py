@@ -11,6 +11,34 @@ from gradscf.solvers.nonlinear import attach_root, NonlinearConfig, solve_nonlin
 LINEAR = LinearSolverConfig(method="direct", max_dense=4, rtol=1e-11)
 
 
+def test_preconditioned_root_respects_shape_transpose_and_higher_response():
+    # With a one-step Krylov budget a missing or incorrect transpose is visible.
+    matrix = jnp.array([[3., .5, 0., .8], [-.3, 2., .4, .2],
+                        [.6, .25, 1.1, 0.], [.2, .3, -.2, 2.5]])
+    weights = jnp.array([.4, .25, -.6, 1.])
+    cfg = LinearSolverConfig(rtol=1.e-11, restart=1, maxiter=1)
+
+    def objective(t, implicit):
+        a = matrix + t*jnp.eye(4)
+        target = jnp.sin(t + weights)
+        x = jnp.linalg.solve(a, target)
+        if implicit:
+            inverse = jax.lax.stop_gradient(jnp.linalg.inv(a))
+            x = attach_root(
+                lambda z: (a @ z.ravel() - target).reshape(2, 2), x.reshape(2, 2),
+                config=cfg, preconditioner=lambda v: (inverse @ v.ravel()).reshape(2, 2))
+        return weights @ x.ravel()
+
+    def measure(t, implicit):
+        loss = lambda u: objective(u, implicit)
+        return jax.jvp(jax.value_and_grad(loss), (t,), (jnp.ones_like(t),))
+
+    observed = jax.jit(lambda t: measure(t, True))(.1)
+    np.testing.assert_allclose(observed, measure(.1, False), atol=1.e-11, rtol=1.e-10)
+    with pytest.raises(ValueError, match="preconditioner"):
+        attach_root(lambda v: v, weights, config=LINEAR, preconditioner=lambda v: v)
+
+
 def _upstream(parameters):
     target = 1.+jnp.sum(parameters**2)
     seed = jnp.sqrt(jax.lax.stop_gradient(target))[None]

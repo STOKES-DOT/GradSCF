@@ -32,7 +32,7 @@ def _context():
     return shared, stacked
 
 
-@pytest.mark.parametrize("method", ["secant", "newton", "hybrid"])
+@pytest.mark.parametrize("method", ["graphical", "newton", "secular"])
 @pytest.mark.parametrize("mode", ["implicit", "unrolled"])
 def test_jit_preserves_nonconvergence_with_custom_iteration_limit(mode,method):
     shared, stacked = _context()
@@ -60,7 +60,7 @@ def test_orbital_wrapper_preserves_nonconvergence_under_jit():
     assert not bool(done)
 
 
-@pytest.mark.parametrize("method", ["secant", "newton", "hybrid"])
+@pytest.mark.parametrize("method", ["graphical", "newton", "secular"])
 def test_context_only_implicit_gradient_matches_finite_difference(method):
     shared, stacked = _context()
 
@@ -79,9 +79,9 @@ def test_context_only_implicit_gradient_matches_finite_difference(method):
 
 @pytest.mark.parametrize("scan", [False, True])
 def test_small_step_without_small_residual_is_not_converged(scan):
-    # A jump can yield a tiny secant step although no root exists.
-    fn = lambda x: jnp.where(x > 0.0, 1e12, 1.0)
-    out = solve_scalar_roots(fn, jnp.array([1.0]), x1=jnp.array([0.0]), config=ScalarRootConfig(maxiter=3), scan=scan)
+    # The discontinuity has large positive slopes and no root on either side.
+    fn = lambda x: 1e12*x + jnp.where(x > 0.0, 1.0, -1.0)
+    out = solve_scalar_roots(fn, jnp.array([0.0]), config=ScalarRootConfig(maxiter=3), scan=scan)
     root, done = out.roots, out.converged
     assert not bool(done[0])
     assert np.isfinite(root).all()

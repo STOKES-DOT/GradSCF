@@ -29,7 +29,7 @@ def test_continued_query_reuses_executable_and_matches_complete_old_matrix_selec
     module = importlib.import_module('gradscf.gw.pbc.spectrum')
     helper = module._continued_query
     helper.clear_cache()
-    config = ScalarRootConfig(method='hybrid', ftol=1e-9, xtol=1e-9, maxiter=80)
+    config = ScalarRootConfig(method='newton', ftol=1e-9, xtol=1e-9, maxiter=80)
     compiled = None
     for reference, fock, residues, poles, mu, broadening, nocc in _queries(eta):
         def correlation(omega):

@@ -1,5 +1,6 @@
 """Small molecular GW/BSE geometry maps using GradSCF's existing methods."""
 from dataclasses import replace
+from numbers import Integral
 
 import jax
 import jax.numpy as jnp
@@ -7,23 +8,46 @@ import numpy as np
 
 from gradscf import bse, gw, scf
 from gradscf._memory import array_device, resolve_memory_mb, tree_storage_bytes, workspace_bytes
-from gradscf.integrals.molecular.factorization import eri_pair_matrix_to_df_factors_traceable
-from gradscf.gw.conventional import _coulomb
-from gradscf.gw.g0w0 import _exchange_mo, _mo_factors
+from ._gw_geometry import geometry_auxiliary, geometry_factors, geometry_source
+from gradscf.gw._continuation import check_steps
+from gradscf.gw import conventional
+from gradscf.gw.integrals import prepare_restricted
+from gradscf.gw.g0w0 import (
+    _graphical_batch, _mo_factors, _prepare_unrestricted, _requested_orbitals,
+    _validate_qp_controls, _window_indices,
+)
 from gradscf.solvers import EigenResponseConfig, EigenSolverConfig, solve_hermitian
 from .molecular_response import MolecularEnergy
+from ._ro_gw_response import MolecularROGW
+
+__all__ = ["MolecularGW", "MolecularROGW"]
+
+
+def _canonical(c, f, density, metric, nocc, occupancy):
+    """Canonicalize one spatial or spin frame with differentiable eigenpairs."""
+    h = c.T @ f @ c
+    orbitals = solve_hermitian(.5*(h+h.T),
+        config=EigenSolverConfig(method="dense", nroots=c.shape[1], atol=1e-10),
+        response=EigenResponseConfig(target="eigenpairs"))
+    c = c @ orbitals.vectors
+    expected = jnp.diag(jnp.where(jnp.arange(c.shape[1]) < nocc, occupancy, 0.))
+    error = c.T @ metric @ density @ metric @ c - expected
+    valid = jnp.all(orbitals.response_valid) & (jnp.max(jnp.abs(error)) < 1e-8)
+    return orbitals.values, c, valid
 
 
 class MolecularGW:
-    """Real Aufbau RHF/RKS -> molecular GW, with moving native inputs.
+    """Real RHF/RKS or UHF/UKS molecular GW, with moving native inputs.
 
     Coordinates are in bohr and energies in Hartree. All AO integrals, the
     metric, KS orbitals, QP roots and screening are rebuilt inside the map.
     Canonical MO roots must be isolated; orbital crossings are not assigned
-    individual derivatives. Full-shape symmetric factors of the exact AO-pair
-    Coulomb matrix restrict this helper to small molecules, including when the
-    KS solve uses direct J/K. This is not auxiliary-basis RI geometry AD.
-    Factor eigenvalues must remain separated from the fixed truncation threshold.
+    individual derivatives. Reuse the actual four-center AO source by default.
+    With auxbasis, only post-SCF GW/BSE uses RI. The auxiliary Coulomb metric
+    must have full rank and all primitive parameters must stay fixed. Without
+    auxbasis, UGW and Matsubara scGW also use four-center interactions
+    directly. Unrestricted G0W0, evGW0 and evGW share charge screening,
+    keep separate spin spectra, and require singlet=None for spin BSE.
 
     evGW0 holds W0 fixed only during its QP iteration. W0 still depends on the
     geometry. evGW updates both G and W. Both use the existing outer implicit
@@ -42,22 +66,55 @@ class MolecularGW:
     CPU placement; the moving reference otherwise follows MolecularEnergy.
     """
 
-    def __init__(self, mf, *, method="g0w0", nw=100, eta=None, qp_solver="secant", qp_tol=1e-11,
-                 factor_tolerance=1e-12, orbs=None, g_orbitals=None,
+    def __init__(self, mf, *, method="g0w0", nw=100, eta=None, qp_solver=None, qp_tol=1e-11,
+                 auxbasis=None, factor_tolerance=1e-12, orbs=None, g_orbitals=None,
                  screening_occupied=None, screening_virtual=None, qp_initial=None,
                  max_cycle=100, conv_tol=1e-10, damp=.3, diis_space=0, beta=20., mixing=.5,
-                 jk_backend="full", max_memory=None, forward="minimize"):
-        if np.asarray(mf.mo_coeff).ndim != 2 or np.iscomplexobj(mf.mo_coeff):
-            raise NotImplementedError("This geometry adapter requires a real restricted RHF/RKS reference.")
+                 jk_backend=None, max_memory=None, forward="minimize",
+                 qp_policy="nearest_on_shell", qp_scan=None, retarded_config=None,
+                 response_preconditioner=False, continuation_steps=0,
+                 continuation_method="coupling", continuation_eta=None, ev_solver="standard"):
+        ndim = jnp.ndim(mf.mo_coeff)
+        if ndim not in (2, 3) or jnp.iscomplexobj(mf.mo_coeff):
+            raise NotImplementedError("Use a real restricted or collinear unrestricted reference.")
+        self.unrestricted = ndim == 3
+        if not self.unrestricted and np.any(np.asarray(mf.mo_occ) == 1):
+            raise ValueError("Use MolecularROGW for a common-orbital ROHF/ROKS reference.")
         method = str(method).lower()
         if method not in {"g0w0", "evgw0", "evgw", "qsgw", "scgw"}:
             raise ValueError("Choose g0w0, evgw0, evgw, qsgw or scgw.")
+        if self.unrestricted:
+            if method not in {"g0w0", "evgw0", "evgw"}:
+                raise NotImplementedError("UGW geometry supports g0w0, evgw0 and evgw")
+            if any(x is not None for x in (g_orbitals, screening_occupied, screening_virtual)):
+                raise NotImplementedError("UGW geometry requires full internal spin windows")
+            if ev_solver != "standard" or continuation_steps or response_preconditioner:
+                raise NotImplementedError("Use the coupled standard solver for unrestricted evGW")
         if not np.isfinite(conv_tol) or conv_tol <= 0:
             raise ValueError("conv_tol must be finite and positive.")
         if method == "g0w0" and conv_tol != 1e-10:
             raise ValueError("G0W0 has no outer conv_tol; configure its inner qp_tol instead.")
-        if qp_solver not in {"secant", "newton", "hybrid"} or (method != "g0w0" and qp_solver != "secant"):
-            raise ValueError("QP solver selects only the inner G0W0 root method.")
+        self.eta = None if method == "scgw" else (1e-5 if eta is None else eta)
+        self.qp_solver = _validate_qp_controls(qp_solver, qp_policy, qp_scan,
+                                               method=method, eta=self.eta, qp_initial=qp_initial)
+        check_steps(continuation_steps, continuation_method, continuation_eta)
+        if continuation_steps and method not in {"evgw", "evgw0", "qsgw"}:
+            raise ValueError("continuation_steps requires evGW, evGW0 or qsGW")
+        if continuation_steps and qp_initial is not None:
+            raise ValueError("continuation_steps is incompatible with qp_initial")
+        if ev_solver != "standard" and method not in {"evgw", "evgw0"}:
+            raise ValueError("ev_solver requires evGW or evGW0")
+        self.ev_solver = ev_solver
+        self.continuation_steps = continuation_steps
+        self.continuation_method = continuation_method
+        self.continuation_eta = continuation_eta
+        if type(response_preconditioner) is not bool:
+            raise TypeError("response_preconditioner must be boolean")
+        if response_preconditioner and method not in {"evgw", "evgw0", "qsgw"}:
+            raise ValueError("Response preconditioning requires evGW, evGW0 or qsGW")
+        self.response_preconditioner = response_preconditioner
+        if method == "g0w0" and diis_space:
+            raise ValueError("G0W0 has no outer DIIS iteration.")
         if not np.isfinite(factor_tolerance) or factor_tolerance <= 0:
             raise ValueError("The factor truncation tolerance must be positive and finite.")
         windows = dict(orbs=orbs, g_orbitals=g_orbitals,
@@ -65,9 +122,11 @@ class MolecularGW:
         if method in {"qsgw", "scgw"}:
             if any(value is not None for value in windows.values()):
                 raise ValueError("qsGW/scGW require the complete orbital space.")
-            if qp_initial is not None or diis_space != 0 or qp_tol != 1e-11:
-                raise ValueError("qsGW/scGW do not use diagonal-QP seeds, DIIS or qp_tol.")
+            if qp_initial is not None or qp_tol != 1e-11:
+                raise ValueError("qsGW/scGW do not use diagonal-QP seeds or qp_tol.")
         if method == "scgw":
+            if diis_space or retarded_config is not None:
+                raise ValueError("Matsubara scGW does not use DIIS or retarded screening.")
             if eta is not None or damp != .3:
                 raise ValueError("Matsubara scGW uses beta/mixing, not eta/damp.")
         elif beta != 20. or mixing != .5:
@@ -76,88 +135,126 @@ class MolecularGW:
         self.reference = MolecularEnergy(mf, gradient_tolerance=1e-10, jk_backend=jk_backend,
                                          max_memory=self.max_memory, forward=forward)
         self.coordinates = self.reference.coordinates
+        self._cpu_reference = getattr(array_device(mf.mo_coeff), "platform", None) == "cpu"
         self.method, self.nw = method, nw
-        self.eta = None if method == "scgw" else (1e-5 if eta is None else eta)
         self.beta, self.mixing = beta, mixing
-        self.qp_solver = qp_solver
+        self.qp_policy, self.qp_scan = qp_policy, qp_scan
+        self.retarded_config = (retarded_config if retarded_config is not None else
+                                 _graphical_batch(self.qp_solver, mf.mo_coeff, None))
         self.qp_initial = qp_initial
         self.qp_tol = qp_tol
         self.max_cycle, self.damp = max_cycle, damp
         self.conv_tol = float(conv_tol)
         self.diis_space = diis_space
-        self.nmo = mf.mo_coeff.shape[1]
-        self.nocc = int(np.count_nonzero(np.asarray(mf.mo_occ)))
+        self.nmo = mf.mo_coeff.shape[-1]
+        self.nocc = (tuple(int(x.sum()) for x in self.reference.occupations)
+                     if self.unrestricted else int(np.count_nonzero(np.asarray(mf.mo_occ))))
         self.factor_tolerance = factor_tolerance
-        self.pairs = np.tril_indices(mf.mo_coeff.shape[0])
-        self.windows = windows
+        self.auxiliary = geometry_auxiliary(mf, self.reference, auxbasis)
+        self.windows = dict(orbs=_requested_orbitals(orbs, self.nmo))
+        if not self.unrestricted:
+            self.windows.update(
+                g_orbitals=_window_indices(g_orbitals, range(self.nmo), "g_orbitals"),
+                screening_occupied=_window_indices(screening_occupied, range(self.nocc), "screening_occupied"),
+                screening_virtual=_window_indices(screening_virtual, range(self.nocc, self.nmo), "screening_virtual"))
         self.outer_response = scf.SCFDifferentiationConfig(tolerance=1e-10, max_iter=100, restart=40)
 
     def _prepare(self, coordinates):
         state, inputs = self.reference.solve_with_inputs(coordinates)
-        coefficients = state.mo_coeff
-        fock = state.fock_matrix.mean(axis=0)
-        fock_mo = coefficients.T@fock@coefficients
-        orbitals = solve_hermitian(.5*(fock_mo+fock_mo.T),
-            config=EigenSolverConfig(method="dense", nroots=self.nmo, atol=1e-10),
-            response=EigenResponseConfig(target="eigenpairs"))
-        coefficients = coefficients@orbitals.vectors
-        density = state.density_matrix.sum(axis=0)
         metric = inputs["overlap"]
-        occupation = coefficients.T@metric@density@metric@coefficients
-        expected = jnp.diag(jnp.concatenate([jnp.full(self.nocc, 2.), jnp.zeros(self.nmo-self.nocc)]))
-        reference_valid = state.stationary & jnp.all(orbitals.response_valid)
-        reference_valid &= jnp.max(jnp.abs(occupation-expected)) < 1e-8
-        owners = (self.reference._memory_inputs(), coordinates, state, inputs, orbitals,
-                  fock, fock_mo, coefficients, density)
-        pairs = len(self.pairs[0])
-        # Pair extraction, eigensolver/root matrices, and unpacked factors are
-        # simultaneous known owners; do this check before native pair assembly.
-        workspace_bytes(self.max_memory, resident_bytes=tree_storage_bytes(*owners)
-            + 8*(5*pairs*pairs + 2*pairs*coefficients.shape[0]**2), device=array_device(coordinates))
-        eri = inputs["eri"]
-        direct = inputs.get("direct_basis")
-        rows, columns = self.pairs
-        if direct is not None:
-            source = dict(direct_basis=direct)
-            pair = direct.response_eri_pair_matrix()
-        elif eri.ndim == 2:
-            source = dict(eri_pair_matrix=eri)
-            pair = eri
+        density = state.density_matrix.sum(axis=0)
+        diagonal = self.method in {"g0w0", "evgw0", "evgw"}
+        if self.unrestricted:
+            fock = state.fock_matrix
+            frames = [_canonical(c, f, d, metric, n, 1.) for c, f, d, n in zip(
+                state.mo_coeff, fock, state.density_matrix, self.nocc, strict=True)]
+            levels, coefficients, valid = map(jnp.stack, zip(*frames))
         else:
-            source = dict(eri=eri)
-            pair = eri[rows, columns][:, rows, columns]
-        factors = eri_pair_matrix_to_df_factors_traceable(
-            pair, nao=coefficients.shape[0], tol=self.factor_tolerance)
-        common = dict(mo_energy=orbitals.values, mo_coeff=coefficients, nocc=self.nocc,
-                      df_factors=factors, hcore_matrix=inputs["hcore"], nw=self.nw)
-        owners += (pair, factors)
-        if self.method in {"g0w0", "evgw0", "evgw"}:
-            extra = tree_storage_bytes(*owners, exclude=(source, density))
-            coulomb = _coulomb(source, density, self.max_memory, reserved_bytes=extra)
-            common.update(fock_matrix=fock, density_matrix=density,
-                          v_mf_matrix=fock-inputs["hcore"]-coulomb,
-                          eta=self.eta, **self.windows)
-        elif self.method == "scgw":
+            fock = state.fock_matrix.mean(axis=0)
+            levels, coefficients, valid = _canonical(
+                state.mo_coeff, fock, density, metric, self.nocc, 2.)
+        reference_valid = state.stationary & jnp.all(valid)
+        owners = (self.reference._memory_inputs(), coordinates, state, inputs,
+                  levels, coefficients, fock, density)
+        reserved = tree_storage_bytes(*owners)
+        available = workspace_bytes(self.max_memory, resident_bytes=reserved,
+                                    device=array_device(coordinates))
+        needs_factors = self.auxiliary is not None
+        source = geometry_source(inputs, cache_small=self._cpu_reference and not needs_factors,
+                                 available=available)
+        common = dict(mo_energy=levels, mo_coeff=coefficients, nocc=self.nocc,
+                      hcore_matrix=inputs["hcore"], nw=self.nw)
+        if diagonal:
+            common.update(fock_matrix=fock, density_matrix=state.density_matrix if self.unrestricted
+                          else density, eta=self.eta, **self.windows)
+
+        factors = None
+        if needs_factors:
+            factors = geometry_factors(self.reference, coordinates, inputs, coefficients,
+                self.auxiliary, max_memory=self.max_memory, reserved_bytes=reserved,
+                tol=self.factor_tolerance, packed=diagonal and not self.unrestricted)
+        if factors is None:
+            common.update(source)
+        elif diagonal:
+            # Subtract the actual SCF Hartree contribution even if the
+            # post-SCF auxiliary basis differs from the reference J/K.
+            extra = tree_storage_bytes(*owners, factors, exclude=(source, density))
+            j = conventional._coulomb(source, density, self.max_memory, reserved_bytes=extra)
+            common.update(v_mf_matrix=fock-inputs["hcore"]-j)
+        else:
+            common["df_factors"] = factors
+
+        if self.method == "scgw":
             common["nuclear_repulsion"] = inputs["nuclear_repulsion"]
-        if self.method != "scgw":
-            common.update(max_memory=self.max_memory,
-                          reserved_bytes=tree_storage_bytes(*owners, exclude=(common,)))
-        return common, reference_valid
+            if factors is None:
+                common.update(max_memory=self.max_memory,
+                              reserved_bytes=tree_storage_bytes(*owners, exclude=(common,)))
+        else:
+            extra = tree_storage_bytes(*owners, exclude=(common,))
+            common.update(max_memory=self.max_memory, retarded_config=self.retarded_config,
+                          reserved_bytes=extra)
+            if self.unrestricted:
+                common["df_factors"] = factors
+                common["_preparation"] = _prepare_unrestricted(
+                    **{k: v for k, v in common.items() if k != "eta"})["_preparation"]
+            elif diagonal:
+                # One live AO-to-MO preparation per geometry, shared with BSE.
+                prep = dict(nocc=self.nocc, nw=self.nw, fock=fock, hcore=inputs["hcore"],
+                            density=density, max_memory=self.max_memory, reserved_bytes=extra,
+                            retarded_config=self.retarded_config)
+                if factors is None:
+                    data = conventional.prepare(coefficients, levels, source=source,
+                        orbs=self.windows["orbs"], gi=self.windows["g_orbitals"],
+                        oi=self.windows["screening_occupied"], va=self.windows["screening_virtual"],
+                        config=None, v_mf=None, **prep)
+                else:
+                    data = prepare_restricted(factors, coefficients, levels,
+                        v_mf=common["v_mf_matrix"], **self.windows, **prep)
+                common["_preparation"] = data
+        return common, reference_valid, factors
 
     def _solve(self, coordinates):
-        common, reference_valid = self._prepare(coordinates)
+        common, reference_valid, factors = self._prepare(coordinates)
+        if self.continuation_steps:
+            common.update(continuation_steps=self.continuation_steps,
+                          continuation_method=self.continuation_method,
+                          continuation_eta=self.continuation_eta)
         if self.method == "g0w0":
-            result = gw.g0w0_cd_restricted(**common, resolvent_expansion=True,
-                                          qp_solver=self.qp_solver, qp_initial=self.qp_initial,
-                                          qp_tol=self.qp_tol)
+            driver = gw.g0w0_cd_unrestricted if self.unrestricted else gw.g0w0_cd_restricted
+            result = driver(**common, qp_policy=self.qp_policy, qp_scan=self.qp_scan,
+                            qp_solver=self.qp_solver, qp_initial=self.qp_initial, qp_tol=self.qp_tol)
         elif self.method in {"evgw0", "evgw"}:
-            result = gw.evgw_cd_restricted(**common, update_w=self.method == "evgw",
+            driver = gw.evgw_cd_unrestricted if self.unrestricted else gw.evgw_cd_restricted
+            if not self.unrestricted:
+                common.update(ev_solver=self.ev_solver, response_preconditioner=self.response_preconditioner)
+            result = driver(**common, update_w=self.method == "evgw",
                 max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
                 diis_space=self.diis_space, initial_guess=self.qp_initial,
                 differentiation=self.outer_response)
         elif self.method == "qsgw":
             result = gw.qsgw_cd_restricted(**common, eta=self.eta,
                 max_iter=self.max_cycle, tol=self.conv_tol, tol_density=self.conv_tol, damping=self.damp,
+                diis_space=self.diis_space, response_preconditioner=self.response_preconditioner,
                 differentiation=self.outer_response)
             result = replace(result, qp_computed_mask=jnp.ones(self.nmo, dtype=bool),
                 converged_mask=jnp.full(self.nmo, result.converged, dtype=bool),
@@ -171,28 +268,32 @@ class MolecularGW:
                 total_energy=jnp.where(reference_valid, result.total_energy, jnp.nan),
                 density_matrix=jnp.where(reference_valid, result.density_matrix, jnp.nan),
                 chemical_potential=jnp.where(reference_valid, result.chemical_potential, jnp.nan))
-            return result, common["df_factors"]
+            return result, None
         # Preserve the GW driver's per-level diagnostics on numerical failure.
         # The result's masks certify QP convergence; its implicit rule rejects
         # derivatives of failed roots. An invalid KS frame invalidates all levels.
         result = replace(result, mo_energy=jnp.where(reference_valid, result.mo_energy, jnp.nan),
                           converged=result.converged & reference_valid,
                           converged_mask=result.converged_mask & reference_valid)
-        return result, common["df_factors"]
+        return result, (common, factors)
 
-    def pole_seeds(self, coordinates=None, *, max_dense=2048):
+    def pole_seeds(self, coordinates=None, *, max_dense=2048, solver="dense"):
         """Host-only eta=0 largest-weight seeds for the full G0W0 orbital space.
 
         Native KS and the existing direct-RPA pole expansion provide the
-        model; the shared Hermitian solver selects isolated spectral groups.
+        model. The default dense solver returns isolated spectral groups.
+        With solver="secular", rank the dominant central weight directly.
+        max_dense still bounds the upstream RPA dimension in this mode.
         Use the resulting seeds in the finite-eta CD solve and check its actual
         roots/residues. The seed selector itself is not differentiated and does
         not certify finite-eta global maximum weight or geometric continuity.
         Partial G/W windows are deliberately excluded from this small adapter.
         """
         from gradscf.gw.branches import pole_seeds
-        from gradscf.gw.poles import rpa_pole_expansion
+        from gradscf.gw.poles import rpa_pole_expansion, transition_poles
 
+        if self.unrestricted:
+            raise NotImplementedError("pole_seeds requires a restricted orbital spectrum")
         if self.method == "scgw":
             raise NotImplementedError("Matsubara scGW supplies no QP poles for starting-branch seeds.")
         coordinates = self.coordinates if coordinates is None else coordinates
@@ -205,21 +306,32 @@ class MolecularGW:
                        screening_virtual=tuple(range(self.nocc, self.nmo)))
         if any(value is not None and tuple(value) != allowed[name] for name, value in self.windows.items()):
             raise NotImplementedError("Molecular pole seeds currently require the full G/W/QP windows")
-        dimension = 1+self.nocc*(self.nmo-self.nocc)*self.nmo
+        if solver not in ("dense", "secular"):
+            raise ValueError("Pole seed solver must be dense or secular")
+        transitions = self.nocc*(self.nmo-self.nocc)
+        dimension = transitions if solver == "secular" else 1+transitions*self.nmo
         if dimension > max_dense:
             raise ValueError(f"Pole seed dimension {dimension} exceeds max_dense={max_dense}")
-        inputs, valid = self._prepare(jnp.asarray(coordinates))
+        inputs, valid, _ = self._prepare(jnp.asarray(coordinates))
         if not bool(valid):
             raise RuntimeError("Converge an isolated canonical Aufbau KS reference before making seeds")
-        c, factors = inputs["mo_coeff"], inputs["df_factors"]
-        mo_factors = _mo_factors(factors, c)
-        # Reuse the same exchange subtraction as the production CD driver.
-        v_mf = c.T@inputs["v_mf_matrix"]@c
-        delta_v = jnp.diag(_exchange_mo(mo_factors, self.nocc)-v_mf)
-        poles, couplings = rpa_pole_expansion(inputs["mo_energy"],
-            mo_factors[:, :self.nocc, self.nocc:], mo_factors)
-        return pole_seeds(inputs["mo_energy"]+delta_v, inputs["mo_energy"], self.nocc,
-                          poles, couplings, max_dense=max_dense)
+        data = inputs["_preparation"]
+        e = inputs["mo_energy"]
+        workspace_bytes(self.max_memory, device=array_device(e),
+            resident_bytes=tree_storage_bytes(inputs) +
+            8 * (8*transitions**2 + 4*transitions*self.nmo**2))
+        if "vertices" in data:
+            v = data["vertices"]
+            poles, couplings = rpa_pole_expansion(e, v["b_ov"], v["b_pm"])
+        else:
+            gap = (e[None, self.nocc:]-e[:self.nocc, None]).ravel()
+            pair = data["right"].transpose(1, 0, 2).reshape(transitions, -1)
+            poles, couplings = transition_poles(gap, data["matrix"], pair)
+            couplings = couplings.reshape(transitions, self.nmo, self.nmo)
+        args = (e+data["delta_v"], e, self.nocc, poles, couplings)
+        if solver == "secular":
+            return gw.dominant_pole_seeds(*args, max_memory=self.max_memory)
+        return pole_seeds(*args, max_dense=max_dense)
 
     def __call__(self, coordinates):
         """Return GWResult, or SCGWResult for finite-T matrix scGW."""
@@ -234,16 +346,82 @@ class MolecularGW:
         """
         if self.method == "scgw":
             raise NotImplementedError("Matsubara scGW has no QP poles for a static optical/BSE reference.")
-        result, ao_factors = self._solve(coordinates)
-        factors = _mo_factors(ao_factors, result.mo_coeff)
+        result, (inputs, packed) = self._solve(coordinates)
+        full = tuple(range(self.nmo))
+        complete = self.windows["orbs"] == self.windows.get("g_orbitals", full) == full
+        data = inputs.get("_preparation")
+        factors = mo_eri = None
+        if self.unrestricted and self.auxiliary is not None:
+            if complete:
+                factors = jnp.stack([v["b_pm"] for v in data["vertices"]])
+            else:
+                factors = jnp.stack([_mo_factors(packed, c, max_memory=self.max_memory)
+                                     for c in result.mo_coeff])
+        elif self.auxiliary is None:
+            source = {k: inputs[k] for k in ("eri", "eri_pair_matrix", "direct_basis") if k in inputs}
+            if complete and self.unrestricted:
+                sw = bse.make_bse_space(self.nmo, self.nocc)
+                # Undo the spin multiplicity folded into the CD kernel.
+                vertex = data["right"].reshape(2,self.nmo,sw.size,self.nmo)
+                source.update(transition_matrix=2*data["matrix"],
+                    transition_vertices=jnp.sqrt(2.)*vertex.transpose(0,2,3,1),
+                    screening_window=(sw.occupied, sw.virtual))
+            elif complete and data is not None:
+                source.update(transition_matrix=data["matrix"],
+                    transition_vertices=data["right"].transpose(1, 2, 0),
+                    screening_window=(self.windows["screening_occupied"], self.windows["screening_virtual"]))
+            # Charge any extra GW preparation still live in the caller. The
+            # BSE planner already owns the transition matrix and RHS view.
+            cached = ((data["matrix"], data["right"])
+                      if complete and data is not None and not self.unrestricted else ())
+            held = tree_storage_bytes(data, result, exclude=(
+                *cached, result.mo_coeff, result.mo_energy, result.screening_energy))
+            mo_eri = bse.ConventionalSource(result.mo_coeff, **source, max_memory=self.max_memory,
+                                            reserved_bytes=inputs["reserved_bytes"]+held)
+        elif complete and data is not None:
+            factors = data["vertices"]["b_pm"]
+        else:
+            # qsGW changes the orbital frame. Partial windows may also
+            # require optical columns absent from the original QP request.
+            factors = _mo_factors(packed, result.mo_coeff, max_memory=self.max_memory)
         space = bse.make_bse_space(self.nmo, self.nocc, occupied=occupied, virtual=virtual)
         screening = bse.make_bse_space(self.nmo, self.nocc,
             occupied=result.screening_occupied, virtual=result.screening_virtual)
         response = bse.run_bse(result.mo_energy, result.screening_energy, factors, space,
-            screening_space=screening, qp_computed_mask=result.qp_computed_mask,
+            mo_eri=mo_eri, screening_space=screening, qp_computed_mask=result.qp_computed_mask,
             qp_converged_mask=result.converged_mask, config=config)
         moving = replace(self.reference.parameters, centers=coordinates[self.reference.owners],
                          nuclear_coords=coordinates)
-        position = self.reference.plan.evaluate("dipole", moving, origin=jnp.zeros(3))
-        dipole = jnp.einsum("xpq,pi,qj->xij", position, result.mo_coeff, result.mo_coeff)
+        position = self.reference._position_integrals(moving)
+        dipole = jnp.einsum("xpq,...pi,...qj->...xij", position, result.mo_coeff, result.mo_coeff)
         return result, response, dipole, space
+
+    def transition_dipole_response(self, coordinates, *, config=None, state=0,
+                                   cotangents=None, batch_size=None):
+        """Return (GW, BSE, dipole, d_dipole/dR) from a single optical solve.
+
+        The differentiated outputs are Cartesian components of one isolated
+        transition, or linear combinations specified by cotangents. The
+        remaining states and GW diagnostics are auxiliary outputs. One VJP
+        retains the live orbital, screening and moving-integral dependencies
+        for every RHS. Set batch_size=1 to trade time for less working memory.
+        Coordinates are in bohr. The derivative has shape (nrhs, natom, 3)
+        and follows the local phase of the returned transition dipole.
+        """
+        if not isinstance(state, Integral) or isinstance(state, bool) or state < 0:
+            raise ValueError("state must be a nonnegative integer")
+        if config is None:
+            config = bse.BSEConfig(tda=False, nroots=state + 1, singlet=None if self.unrestricted else True)
+        if state >= config.nroots:
+            raise ValueError("state must index one of the requested BSE roots")
+        if config.gradient_mode != "implicit_eigenvector":
+            raise ValueError("Transition dipole derivatives require BSE amplitude response")
+
+        def moments(r):
+            qp, excited, dipole, space = self.optical(r, config=config)
+            mu = bse.transition_dipoles(excited, dipole, space)[state]
+            return mu, (qp, excited)
+
+        mu, (gradient,), (qp, excited) = bse.transition_dipole_response(
+            moments, coordinates, cotangents=cotangents, batch_size=batch_size, has_aux=True)
+        return qp, excited, mu, gradient

@@ -42,7 +42,7 @@ def test_native_hf_source_query_projects_the_actual_nonhartree_potential(source_
 def test_native_hf_source_query_has_a_full_signed_forward_path(source_hf):
     result = query.g0w0_bands(source_hf, np.asarray(source_hf.inputs.kpoints), [0, 1],
         nw=16, eta=.001, fc=False, pole_subtraction=True,
-        root_config=ScalarRootConfig(method='hybrid', ftol=1e-9, xtol=1e-9, maxiter=120))
+        root_config=ScalarRootConfig(method='newton', ftol=1e-9, xtol=1e-9, maxiter=120))
     assert bool(result.converged)
     assert np.asarray(result.qp_computed_mask).all()
     assert np.asarray(result.qp_branch_valid).all()

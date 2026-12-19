@@ -13,6 +13,7 @@ import jax.numpy as jnp
 from jax.lax import Precision
 
 from ._scgw_tiles import correlation_self_energy, polarizability
+from . import _scgw_conventional as _bare
 
 
 def _check_forward_memory(factors, coeff, hcore, grid, max_memory, reserved_bytes=0):
@@ -111,7 +112,8 @@ def _time_green(shifted_energy, coefficients, tau, vector, beta):
 
 @jax.jit
 def _sparse_gw_step(green, mu, b, grid):
-    naux, nmo, _ = b.shape
+    naux, nmo = b.shape[0], green.reference.size
+    v = b if b.ndim == 2 else None
     shifted = green.reference - mu
     coeff = green.coefficients
     time_to_boson = _transform(grid.eval_b_iw, grid.fit_b_tau)
@@ -127,18 +129,18 @@ def _sparse_gw_step(green, mu, b, grid):
         left = _time_green(shifted, coeff, tau, grid.eval_f_tau_b[index], grid.beta)
         right = _time_green(shifted, coeff, grid.beta - tau,
                             grid.eval_f_beta_minus_tau_b[index], grid.beta)
-        pi = _symmetric(polarizability(left, right, b, auxiliary_block=grid.auxiliary_block))
+        pi = _symmetric(_bare.bubble(left, right) if v is not None else
+                        polarizability(left, right, b, auxiliary_block=grid.auxiliary_block))
         return pol + paired_weights[:, index, None, None] * pi
 
     pi_iv = jax.lax.fori_loop(
         0, paired_weights.shape[1], jax.checkpoint(accumulate_pi),
         jnp.zeros((grid.boson.size, naux, naux), dtype=b.dtype),
     )
-    eye = jnp.eye(naux, dtype=b.dtype)
 
     def accumulate_w(index, screened):
         pi = pi_iv[index]
-        wc = _symmetric(jnp.linalg.solve(eye - pi, pi))
+        wc = _symmetric(_bare.screen(pi, v))
         return screened + grid.fit_b_iw[:, index, None, None] * wc
 
     wc_coeff = jax.lax.fori_loop(
@@ -146,14 +148,17 @@ def _sparse_gw_step(green, mu, b, grid):
         jnp.zeros((grid.fit_b_iw.shape[0], naux, naux), dtype=b.dtype),
     )
     wc_zero = _transform(grid.eval_b_zero, wc_coeff)
-    moment = _symmetric(correlation_self_energy(
-        jnp.eye(nmo, dtype=b.dtype), wc_zero, b, orbital_block=grid.orbital_block
-    ))
+    def self_energy(g, wc):
+        if v is not None:
+            return _symmetric(-_bare.contract(g, wc))
+        return _symmetric(correlation_self_energy(g, wc, b, orbital_block=grid.orbital_block))
+
+    moment = self_energy(jnp.eye(nmo, dtype=b.dtype), wc_zero)
 
     def accumulate_sigma(index, sigma):
         gt = _time_green(shifted, coeff, grid.tau_f[index], grid.eval_f_tau[index], grid.beta)
         wt = _transform(grid.eval_b_tau_f[index], wc_coeff)
-        st = _symmetric(correlation_self_energy(gt, wt, b, orbital_block=grid.orbital_block))
+        st = self_energy(gt, wt)
         # The inverse Fourier transform of Sigma_1/(i*omega) is -Sigma_1/2.
         return sigma + grid.fit_f_tau[:, index, None, None] * (st + .5 * moment)
 

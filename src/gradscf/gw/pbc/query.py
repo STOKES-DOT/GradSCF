@@ -574,7 +574,7 @@ def g0w0_bands(mf, kpts, orbs, *, nw=32, eta=1e-3, fc=False,
     if fc and band_touching:
         raise NotImplementedError('Gamma-cell screening requires a gapped reference; gapless long-wave response is unsupported')
     stable = bool(pole_subtraction or band_touching)
-    config = ScalarRootConfig(method='hybrid') if root_config is None else root_config
+    config = ScalarRootConfig(method='newton') if root_config is None else root_config
     if not isinstance(config, ScalarRootConfig):
         raise TypeError('root_config must be a ScalarRootConfig')
     linear_config = (LinearSolverConfig(method='direct', rtol=1e-11, atol=1e-13)

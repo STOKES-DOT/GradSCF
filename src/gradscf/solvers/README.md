@@ -383,13 +383,13 @@ Hermitianization, a pseudoinverse, or a new degenerate-root AD policy.
 ## Independent scalar roots
 
 `solvers.nonlinear.solve_scalar_roots(function, x0, config=ScalarRootConfig(...))`
-provides bounded secant, AD-Newton and hybrid forward iterations. Each residual
-component must depend only on its corresponding trial component; for coupled
-systems use the general nonlinear interfaces. The result includes per-lane
-convergence/iterations and batch evaluation counters. `scan=True` permits
-explicit trajectory AD; an implicit physical root rule can wrap the default
-while-loop solver, as GW does. Rejected nonfinite trials do not enter the
-explicit derivative graph. See [QP usage and validation](../gw/QP_SOLVERS.md).
+uses safeguarded Newton iterations. Newton obtains
+slopes by JVP and backtracks when a trial increases the residual. Each
+component must depend only on its own trial value. Coupled systems use the
+general nonlinear interfaces. The result includes per-lane convergence and
+iteration counts and batch evaluation counters. `scan=True` permits explicit
+trajectory AD. The molecular GW layer owns spectral seeding, branch selection
+and implicit derivatives. See [QP usage and validation](../gw/QP_SOLVERS.md).
 
 ## Real non-Hermitian invariant clusters
 

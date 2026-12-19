@@ -760,6 +760,6 @@ commands above completed successfully.
 
 Scope: real collinear spin-conserving BSE, isolated optical roots; no spin-flip,
 SOC or excited-state S^2 diagnostic. qsGW outer response currently requires all
-orbital levels isolated; UGW requires occupied and virtual orbitals in both
-spins. The version tested here recomputed unrestricted fixed-W0 arrays per outer step. Periodic
+orbital levels isolated; the UGW version tested here required occupied and virtual orbitals in both
+spins. It recomputed unrestricted fixed-W0 arrays per outer step. Periodic
 outer response and Matsubara analytic continuation were not extended.

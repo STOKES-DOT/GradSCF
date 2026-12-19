@@ -23,7 +23,8 @@ class MolecularEnergy:
     """Relaxed real HF/LDA/GGA/hybrid E(R,F) in atomic units.
 
     Construct from converged RHF/RKS or UHF/UKS with real AOs and integer
-    occupations. Restricted open-shell and noncollinear references are excluded.
+    occupations. The RO-GW adapter explicitly opts into a common open-shell
+    frame. Closed-shell consumers still reject singly occupied orbitals.
     Spherical references with d or higher shells retain the native spherical
     derivative-order limits. Spherical s/p-only references use the equivalent
     Cartesian kernels and their existing higher-order products.
@@ -57,7 +58,7 @@ class MolecularEnergy:
     """
 
     def __init__(self, mf, *, mode="implicit", forward="minimize", gradient_tolerance=1e-9,
-                 jk_backend=None, max_memory=None, reserved_bytes=0):
+                 jk_backend=None, max_memory=None, reserved_bytes=0, _restricted_open=False):
         if forward not in ("minimize", "scf", "reference"):
             raise ValueError("forward must be 'minimize', 'scf' or 'reference'.")
         if jk_backend is None:
@@ -82,7 +83,17 @@ class MolecularEnergy:
         if np.iscomplexobj(coefficients) or coefficients.ndim not in (2, 3):
             raise ValueError("MolecularEnergy requires real restricted or unrestricted orbitals.")
         self.unrestricted = coefficients.ndim == 3
-        if self.unrestricted:
+        self.restricted_open = _restricted_open
+        if self.restricted_open:
+            if self.unrestricted or not isinstance(mf, scf.ROKS):
+                raise TypeError("Expected a common-orbital ROHF/ROKS reference.")
+            if (occupations.shape != (coefficients.shape[-1],)
+                    or not np.isin(occupations, (0, 1, 2)).all()
+                    or np.count_nonzero(occupations == 1) != mf.mol.spin
+                    or np.sum(occupations) != mf.mol.nelectron or mf.mol.spin <= 0):
+                raise ValueError("Expected integer high-spin RO occupations with alpha majority.")
+            self.occupations = np.stack((occupations > 0, occupations == 2)).astype(float)
+        elif self.unrestricted:
             if (coefficients.shape[0] != 2 or occupations.shape != (2, coefficients.shape[-1])
                     or not np.all((occupations == 0) | (occupations == 1))):
                 raise ValueError("Unrestricted orbitals require two integer 0/1 occupation rows.")
@@ -124,13 +135,17 @@ class MolecularEnergy:
                     np.flatnonzero(row == 0)]) for row in occupations)
                 self.scf_inverse = tuple(tuple(int(i) for i in np.argsort(row)) for row in self.scf_order)
             else:
-                self.nelectron = int(np.sum(occupations))
-                self.scf_order = tuple(int(i) for i in np.r_[np.flatnonzero(occupations == 2),
-                                                            np.flatnonzero(occupations == 0)])
+                self.nelectron = (tuple(int(row.sum()) for row in self.occupations)
+                                  if self.restricted_open else int(np.sum(occupations)))
+                self.scf_order = tuple(int(i) for i in np.argsort(-self.occupations.sum(0), kind="stable"))
                 self.scf_inverse = tuple(int(i) for i in np.argsort(self.scf_order))
         if self.kind != "HF" or forward == "scf":
             self.scf_config = replace(mf._config(), jk_backend=jk_backend,
                                       direct_scf_tol=self.direct_scf_tol)
+            if self.restricted_open and forward == "scf":
+                # The RO seed must satisfy the downstream stationarity gate.
+                self.scf_config = replace(self.scf_config, conv_tol_grad=min(
+                    self.scf_config.conv_tol_grad, gradient_tolerance))
             if self.max_memory is not None:
                 self.scf_config = replace(self.scf_config, max_memory=self.max_memory)
         topology, self.parameters = integrals.prepare_basis(
@@ -139,11 +154,16 @@ class MolecularEnergy:
         if not topology.cart and max(topology.angular_momenta) <= 1:
             topology = replace(topology, cart=True)
         self.plan = integrals.make_plan(topology)
-        distances = np.linalg.norm(np.asarray(self.parameters.centers)[:, None]
+        self.owners = self.center_owners(self.parameters)
+
+    def center_owners(self, parameters):
+        """Bind fixed orbital or auxiliary shells to their moving nuclei."""
+        distances = np.linalg.norm(np.asarray(parameters.centers)[:, None]
                                    - np.asarray(self.coordinates)[None], axis=-1)
-        self.owners = np.argmin(distances, axis=1)
-        if np.max(distances[np.arange(len(self.owners)), self.owners]) > 1e-12:
+        owners = np.argmin(distances, axis=1)
+        if np.max(distances[np.arange(len(owners)), owners]) > 1e-12:
             raise ValueError("Every basis center must belong to a molecular atom.")
+        return owners
 
     def _position_integrals(self, moving):
         origin = jnp.zeros(3, dtype=moving.nuclear_coords.dtype)
@@ -222,7 +242,8 @@ class MolecularEnergy:
             enuc = scf.nuclear_repulsion_energy(coordinates, jnp.asarray(self.spec.charges))
             ao, dao, weights = jnp.zeros((0, nao)), jnp.zeros((4, 0, nao)), jnp.zeros(0)
         else:
-            build = build_uks_integral_inputs if self.unrestricted else build_rks_integral_inputs
+            spin = self.unrestricted or self.restricted_open
+            build = build_uks_integral_inputs if spin else build_rks_integral_inputs
             options = {} if self.unrestricted else dict(include_dipole_integrals=False)
             data = build(
                 atom=replace(self.spec, coords_bohr=coordinates), basis=self.basis,
@@ -271,10 +292,19 @@ class MolecularEnergy:
         if reordered:
             coefficients = coefficients[:, jnp.asarray(self.scf_order)]
         coefficients = _orthonormalize(coefficients[None], numerical["overlap"])[0]
-        state = run_rks_from_integrals_traceable(
-            **numerical, nelectron=self.nelectron,
-            init_mo_coeff=coefficients, config=self.scf_config)
-        coefficients = jnp.where(state.converged, state.mo_coeff, jnp.nan)
+        if self.restricted_open:
+            state = scf.run_roks_from_integrals(
+                **numerical, nalpha=self.nelectron[0], nbeta=self.nelectron[1],
+                init_mo_coeff=coefficients, config=self.scf_config)
+            # ROKS picks singly occupied orbitals by majority-spin energy.
+            # Restore the original 2/1/0 labels before the common SCF response.
+            coefficients = state.mo_coeff[:, jnp.argsort(-state.mo_occ)]
+        else:
+            state = run_rks_from_integrals_traceable(
+                **numerical, nelectron=self.nelectron,
+                init_mo_coeff=coefficients, config=self.scf_config)
+            coefficients = state.mo_coeff
+        coefficients = jnp.where(state.converged, coefficients, jnp.nan)
         if reordered:
             coefficients = coefficients[:, jnp.asarray(self.scf_inverse)]
         return jax.lax.stop_gradient(coefficients)

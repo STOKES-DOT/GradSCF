@@ -106,7 +106,7 @@ def g0w0_model(model, *, nw=32, eta=1e-3, self_energy='matrix',
         raise ValueError("self_energy must be 'matrix' or 'diagonal'")
     if not np.isfinite(gap_tol) or gap_tol <= 0:
         raise ValueError('gap_tol must be finite and positive')
-    config = root_config or ScalarRootConfig(method='hybrid', ftol=1e-9, xtol=1e-9, maxiter=120)
+    config = root_config or ScalarRootConfig(method='newton', ftol=1e-9, xtol=1e-9, maxiter=120)
     energy = jnp.asarray(model.energy)
     if initial_guess is not None:
         initial_guess = jnp.asarray(initial_guess)

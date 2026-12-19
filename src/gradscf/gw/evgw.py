@@ -51,6 +51,7 @@ from .._memory import DEFAULT_MAX_MEMORY_MB
 from ..scf.autodiff import SCFDifferentiationConfig
 from ..solvers.nonlinear import NonlinearConfig, attach_root, solve_nonlinear
 from .outer_response import linear_config, require_occupation_gap, require_valid, require_real
+from ._continuation import check_steps, continuation_seed, path_width, stopped_trajectory
 
 
 def _converged_result(result, computed, tol, converged):
@@ -63,9 +64,75 @@ def _converged_result(result, computed, tol, converged):
     branch = ~computed | branch
     require_valid(jnp.all(branch), jnp.max(jnp.abs(result.qp_residual)),
                   "evGW quasiparticle slope")
-    return replace(result, converged=converged,
-                   converged_mask=(jnp.abs(result.qp_residual) < tol) & branch,
+    mask = ~computed | ((jnp.abs(result.qp_residual) < tol) & branch)
+    require_valid(jnp.all(mask), jnp.max(jnp.abs(result.qp_residual)), "evGW endpoint")
+    return replace(result, converged=converged & jnp.all(mask),
+                   converged_mask=mask,
                    qp_computed_mask=computed)
+
+
+def _minimum_slope(z, strength, computed):
+    # The native Z uses unscaled correlation at fixed G/W. Scale the
+    # self-energy derivative before inverting the partial slope.
+    slope = (1-strength)+strength/jnp.where(computed, z, 1.)
+    finite = jnp.isfinite(z) & jnp.isfinite(slope)
+    # Sort a nonfinite computed level first and exclude frozen orbitals.
+    rank = jnp.where(computed, jnp.where(finite, slope, -jnp.inf), jnp.inf)
+    orbital = jnp.argmin(rank).astype(jnp.int32)
+    return jnp.where(finite[orbital], slope[orbital], jnp.nan), orbital
+
+
+def _continue_evgw(base, computed, nocc, residual, weight, inverse, *, steps, tol, max_iter,
+                   damping, diis_space, memory):
+    """Solve E - base - lambda Sigma_c(E) on the requested levels only."""
+    from ..solvers.memory import plan_nonlinear
+    from ..solvers.nonlinear.diis import diis_extrapolate
+
+    history = ()
+    if diis_space:
+        cfg, _ = plan_nonlinear(base.size, base.dtype, NonlinearConfig(diis_space=diis_space),
+                                memory["max_memory"], resident_bytes=memory["reserved_bytes"],
+                                operator_min_bytes=memory["operator_min_bytes"],
+                                device=getattr(base, "device", None))
+        ring = jnp.zeros((cfg.diis_space, base.size), dtype=base.dtype)
+        zero = jnp.array(0, dtype=jnp.int32)
+        history = (ring, ring, zero, zero)
+
+    def correct(seed, strength):
+        def step(loop):
+            energy, iteration, _, _, hist = loop
+            valid = (jnp.all(jnp.isfinite(energy)) &
+                     (jnp.max(energy[:nocc]) < jnp.min(energy[nocc:])))
+            error = jax.lax.cond(valid, lambda: (1 - strength) * (energy - base)
+                                 + strength * residual(energy),
+                                 lambda: jnp.full_like(base, jnp.nan))
+            norm = jnp.max(jnp.abs(error))
+            done = norm < tol
+            # Only the update drops smooth terms. Acceptance always checks
+            # the full CD residual at the current strength.
+            delta = jax.lax.cond(~done & jnp.isfinite(norm),
+                                 lambda: inverse(energy, strength)(error),
+                                 lambda: jnp.zeros_like(error))
+            trial = energy - (1 - damping) * delta
+            if diis_space:
+                trial, *updated = diis_extrapolate(trial, error, *hist)
+                hist = tuple(updated)
+            trial = jnp.where(computed, trial, base)
+            return jnp.where(done, energy, trial), iteration + 1, norm, done, hist
+
+        state, _, norm, done, _ = jax.lax.while_loop(
+            lambda loop: (loop[1] < max_iter) & ~loop[3] & jnp.isfinite(loop[2]),
+            step, (seed, 0, jnp.array(0.), False, history))
+
+        def check_slope():
+            return _minimum_slope(weight(state), strength, computed)[0] > 1.e-10
+
+        accepted = jax.lax.cond(done, check_slope, lambda: False)
+        return state, accepted, norm
+
+    # At lambda=0 the energy Jacobian is identity, so E'(0) = Sigma_c(base).
+    return continuation_seed(base, correct, lambda x: -residual(x),
+                             steps=steps, tol=tol, method="evGW")
 
 
 def _evgw_loop(
@@ -79,6 +146,14 @@ def _evgw_loop(
     initial_guess=None,
     differentiation: SCFDifferentiationConfig | None = None,
     residual_driver: Callable[..., Array] | None = None,
+    continuation_steps=0,
+    continuation_method="coupling",
+    continuation_eta=None,
+    continuation_inverse=None,
+    ev_solver="standard",
+    reuse_inverse=False,
+    response_preconditioner=None,
+    response_bytes=0,
     _on_iteration=None,
     _progress=None,
     **kwargs,
@@ -102,12 +177,44 @@ def _evgw_loop(
     e_old = jnp.asarray(mo_energy_mf, dtype=jnp.float64)
     plan = kwargs.get("_preparation", {}).get("plan")
     memory = ({} if plan is None else dict(max_memory=plan.max_memory,
-        reserved_bytes=plan.resident_bytes, operator_min_bytes=plan.working_bytes))
+        reserved_bytes=plan.resident_bytes + response_bytes, operator_min_bytes=plan.working_bytes))
     occupations = kwargs.get("nocc")
     selected = kwargs.get("orbs")
     selected = (jnp.arange(e_old.shape[-1]) if selected is None
                 else jnp.asarray(tuple(selected), dtype=jnp.int32))
     computed = jnp.zeros_like(e_old, dtype=bool).at[..., selected].set(True)
+    trace = None
+    if continuation_steps:
+        base = jnp.where(computed, e_old + kwargs["_preparation"]["delta_v"], e_old)
+        require_occupation_gap(base, occupations, "evGW exchange anchor")
+        def width(s):
+            return path_width(kwargs["eta"], continuation_eta, s)
+
+        def dyson(energy, s=1.):
+            return residual_driver(mo_energy_poles=energy, **dict(kwargs, eta=width(s)))
+
+        def weight(energy, s=1.):
+            return driver(mo_energy_poles=energy, evaluate_only=True,
+                          **dict(kwargs, eta=width(s))).qp_weight
+
+        if continuation_method == "arclength":
+            from ._arclength import arclength_seed
+
+            def equation(x, strength):
+                # Identity rows retain the frozen orbital boundary conditions.
+                return jnp.where(computed, (1-strength)*(x-base)+strength*dyson(x, strength), x-base)
+
+            initial_guess, trace = arclength_seed(
+                base, equation, lambda x: -dyson(x, 0.), steps=continuation_steps,
+                max_iter=max_iter, tol=tol, method="evGW",
+                inverse=lambda x, s: continuation_inverse(x, s, width(s)),
+                admissible=lambda x: jnp.max(x[:occupations]) < jnp.min(x[occupations:]),
+                slope_check=lambda x, s: _minimum_slope(weight(x, s), s, computed), memory=memory)
+        else:
+            initial_guess = _continue_evgw(
+                base, computed, occupations, dyson, weight, continuation_inverse,
+                steps=continuation_steps, tol=tol, max_iter=max_iter,
+                damping=damping, diis_space=diis_space, memory=memory)
     if initial_guess is not None:
         guess = jnp.asarray(initial_guess)
         if guess.shape != e_old.shape or jnp.iscomplexobj(guess):
@@ -117,7 +224,8 @@ def _evgw_loop(
         e_old = jnp.where(computed, jax.lax.stop_gradient(guess), e_old)
     if occupations is not None:
         require_occupation_gap(e_old, occupations, "evGW")
-    if differentiation is not None or diis_space:
+    adaptive = ev_solver == "adaptive"
+    if differentiation is not None or diis_space or adaptive:
         config = linear_config(differentiation or SCFDifferentiationConfig())
 
         def residual(energy):
@@ -136,7 +244,25 @@ def _evgw_loop(
             energy = energy - jnp.where(done, 0., 1. - damping) * error
             return energy, iteration + 1, norm, done
 
-        if diis_space:
+        info = None
+        if adaptive:
+            from ._adaptive import adaptive_root
+            energy, norm, done, inverse, info = adaptive_root(
+                residual, e_old, mo_energy_mf, kwargs["_preparation"], orbs=kwargs["orbs"],
+                green=kwargs["g_orbitals"], occupied=kwargs["screening_occupied"],
+                virtual=kwargs["screening_virtual"], nocc=occupations,
+                update_w=kwargs["screening_energy"] is None, eta=kwargs["eta"],
+                max_iter=max_iter, tol=tol, damping=damping, warm_start=initial_guess is not None)
+            if _on_iteration is not None:
+                _on_iteration(residual_norm=norm, predictor_steps=info.predictor_steps,
+                              cd_steps=info.cd_steps)
+        elif continuation_steps:
+            # A further extrapolation can move the accepted endpoint away
+            # from a repelling fixed point. Check it in the physical graph.
+            energy = jax.lax.stop_gradient(e_old)
+            norm = jnp.max(jnp.abs(residual(energy)))
+            done = jnp.isfinite(norm) & (norm < tol)
+        elif diis_space:
             # Keep the same physical residual; only the numerical trajectory
             # changes. The shared solver owns DIIS and implicit JVP/VJP.
             shape = e_old.shape
@@ -146,7 +272,7 @@ def _evgw_loop(
                 observable=jnp.sum,
                 config=NonlinearConfig(maxiter=max_iter, residual_tol=tol, energy_tol=tol,
                                        diis_space=int(diis_space), damping=damping),
-                linear_config=config, **memory)
+                linear_config=config, response_preconditioner=response_preconditioner, **memory)
             energy, norm = solved.solution.reshape(shape), solved.residual_norm
             done = solved.converged & (norm < tol)
         else:
@@ -154,18 +280,20 @@ def _evgw_loop(
                 return jax.lax.while_loop(
                     lambda state: (state[1] < max_iter) & ~state[3], body,
                     (seed, jnp.array(0), jnp.array(jnp.inf), jnp.array(False)))
-            # As in the shared nonlinear solver, stop captured physical
-            # inputs before tracing the seed trajectory, including nested AD.
-            forward, parameters = jax.closure_convert(numerical_forward, e_old)
-            state = forward(jax.lax.stop_gradient(e_old),
-                            *jax.tree.map(jax.lax.stop_gradient, parameters))
-            energy, _, norm, done = jax.tree.map(jax.lax.stop_gradient, state)
+            energy, _, norm, done = stopped_trajectory(numerical_forward, e_old)
         norm, done = jax.tree.map(jax.lax.stop_gradient, (norm, done))
         require_valid(done, norm, "evGW")
-        if not diis_space:
-            energy = attach_root(residual, jax.lax.stop_gradient(energy), config=config, converged=done, **memory)
+        if not diis_space or continuation_steps:
+            if adaptive and reuse_inverse and inverse is not None:
+                # Reuse the already available inverse for the full coupled
+                # implicit response, including the transpose solve.
+                apply = lambda v: inverse @ v
+            else:
+                apply = None if response_preconditioner is None else response_preconditioner(energy)
+            energy = attach_root(residual, energy, config=config, converged=done,
+                                 preconditioner=apply, **memory)
         result = driver(mo_energy_poles=energy, evaluate_only=True, **kwargs)
-        return _converged_result(result, computed, tol, done)
+        return _converged_result(replace(result, continuation_trace=trace, ev_iterations=info), computed, tol, done)
     start = _progress.step if _progress is not None else 0
     if start:
         restored = _progress.take("spectrum", e_old.shape, e_old.dtype)
@@ -189,7 +317,7 @@ def _evgw_loop(
         if _on_iteration is not None:
             _on_iteration(residual_norm=delta)
         if delta < tol:
-            return _converged_result(result, computed, tol, True)
+            return _converged_result(replace(result, continuation_trace=trace), computed, tol, True)
         e_old = e_old - (1.0 - damping) * residual
         if _progress is not None:
             _progress.save(spectrum=e_old)
@@ -218,8 +346,13 @@ def evgw_cd_restricted(
     damping: float = 0.0,
     diis_space: int = 0,
     initial_guess: Array | None = None,
+    ev_solver: str = "standard",
+    continuation_steps: int = 0,
+    continuation_method: str = "coupling",
+    continuation_eta: float | None = None,
     update_w: bool = True,
     differentiation: SCFDifferentiationConfig | None = None,
+    response_preconditioner: bool = False,
     g_orbitals: Sequence[int] | None = None,
     screening_occupied: Sequence[int] | None = None,
     screening_virtual: Sequence[int] | None = None,
@@ -258,6 +391,24 @@ def evgw_cd_restricted(
     its shape is the full mean-field spectrum. Unrequested levels stay at MF.
     Its tangent is ignored, while the original MF/G/W inputs retain response.
     Neither an initial guess nor DIIS selects a global largest-weight branch.
+    ``ev_solver="adaptive"`` builds a numerical multipole predictor,
+    repairs weak or stalled rows, then uses coupled inverse secant updates
+    on the complete CD equation. The response always uses that equation.
+    With RI or four-center inputs, positive ``continuation_steps=N`` follows the exchange-only
+    diagonal root to full correlation with adaptive increments of at most
+    1/N and max_iter iterations per stage. The pole Jacobian accelerates
+    corrections. Each converged stage requires positive fixed-G/W slopes
+    at the current correlation strength. The original residual and response
+    still define the result.
+    Set ``continuation_method="arclength"`` to track the state and coupling
+    jointly using bordered Newton–GMRES. Optional ``continuation_eta``
+    sets the starting broadening in Ha on a linear path to ``eta``.
+    The final unscaled equation and
+    implicit derivative are unchanged. Both modes exclude ``initial_guess``
+    and restart.
+    response_preconditioner=True builds a numerical GMRES inverse from
+    retarded residue derivatives in the chosen auxiliary or OV space.
+    The tangent and adjoint solve still use the full CD residual.
     The fixed occupied/virtual labels require a finite positive occupation
     gap at every G/W evaluation; an inverted or closed gap is rejected.
     Final computed levels also require a finite positive fixed-G/W weight.
@@ -270,30 +421,51 @@ def evgw_cd_restricted(
     nocc = int(nocc)
     if not 0 < nocc < mo_energy.size:
         raise ValueError("Restricted GW requires occupied and virtual orbitals")
+    if ev_solver not in ("standard", "adaptive"):
+        raise ValueError("ev_solver must be 'standard' or 'adaptive'")
+    if ev_solver == "adaptive":
+        if continuation_steps or diis_space or _progress is not None:
+            raise ValueError("Adaptive evGW uses its own predictor and secant history, without DIIS, continuation or restart")
+        if not (0 < float(eta) < float("inf")):
+            raise ValueError("Adaptive evGW requires finite positive eta")
     if type(update_w) is not bool:
         raise TypeError("update_w must be boolean")
+    if type(response_preconditioner) is not bool:
+        raise TypeError("response_preconditioner must be boolean")
+    if response_preconditioner and differentiation is None:
+        raise ValueError("response_preconditioner requires implicit differentiation")
+    if (response_preconditioner or continuation_steps) and all(x is None for x in (
+            df_factors, _preparation, eri, eri_pair_matrix, direct_basis)):
+        raise ValueError("The pole preconditioner requires RI vertices or four-center integrals")
+    check_steps(continuation_steps, continuation_method, continuation_eta)
+    if continuation_steps:
+        if initial_guess is not None or (_progress is not None and _progress.step):
+            raise ValueError("evGW continuation cannot use initial_guess or resume a partial iteration.")
     from .g0w0 import _requested_orbitals, _window_indices
     from .integrals import prepare_restricted, screen_restricted
+    from .conventional import prepare, screened
     from .freq import scaled_legendre_grid
     orbs = _requested_orbitals(orbs, mo_energy.shape[0])
     gi = _window_indices(g_orbitals, range(mo_energy.size), "g_orbitals")
     oi = _window_indices(screening_occupied, range(nocc), "screening_occupied")
     va = _window_indices(screening_virtual, range(nocc, mo_energy.size), "screening_virtual")
     if _preparation is not None:
-        if "vertices" not in _preparation or any(x is not None for x in (
-                df_factors, eri, eri_pair_matrix, direct_basis)):
-            raise ValueError("Precomputed selected RI requires a single streamed integral source")
+        sources = sum(x is not None for x in (eri, eri_pair_matrix, direct_basis))
+        if "vertices" in _preparation:
+            if df_factors is not None or sources:
+                raise ValueError("Precomputed selected RI requires a single streamed integral source")
+        elif "matrix" not in _preparation or df_factors is not None or sources != 1:
+            raise ValueError("Precomputed transition vertices require one four-center source")
         data = _preparation
     elif df_factors is None:
-        if iw_time_grid is not None or retarded_config is not None:
-            raise NotImplementedError("Separate CD screening requires selected molecular RI vertices")
-        from .conventional import prepare, screened
+        if iw_time_grid is not None:
+            raise NotImplementedError("Imaginary-time screening requires selected molecular RI vertices")
         data = prepare(mo_coeff, mo_energy,
             source=dict(eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis),
             nocc=nocc, orbs=orbs, gi=gi, oi=oi, va=va, nw=nw,
             fock=fock_matrix, hcore=hcore_matrix, density=density_matrix,
             max_memory=max_memory, reserved_bytes=reserved_bytes,
-            config=screening_config, v_mf=v_mf_matrix)
+            config=screening_config, v_mf=v_mf_matrix, retarded_config=retarded_config)
     else:
         if any(x is not None for x in (eri, eri_pair_matrix, direct_basis)):
             raise ValueError("Supply exactly one integral representation")
@@ -311,9 +483,46 @@ def evgw_cd_restricted(
                      if "vertices" in data
                      else screened(data, (pair[1][None, :]-pair[0][:, None]).reshape(-1), frequencies))
         data = {**data, "projected": projected}
+    inverse = None
+    response_bytes = 0
+    if ev_solver == "adaptive" and response_preconditioner:
+        response_bytes = mo_energy.size**2 * mo_energy.dtype.itemsize
+    if (response_preconditioner and ev_solver != "adaptive") or continuation_steps:
+        from ._pole_response import make_pole_inverse, pole_workspace_bytes
+        from .._memory import array_device, workspace_bytes
+
+        plan = data["plan"]
+        transitions = len(oi)*len(va)
+        if "vertices" in data:
+            vertices = data["vertices"]
+            size = vertices["b_ov"].shape[0]
+        else:
+            vertices = {k: data[k] for k in ("matrix", "left_r", "right")}
+            size = transitions
+        response_bytes = pole_workspace_bytes(
+            mo_energy.size, len(orbs), transitions, size, mo_energy.dtype)
+        if "matrix" in vertices and plan.screening_config.method == "direct":
+            # Extra realified dense cotangent of the transition operator.
+            response_bytes += 4*transitions**2*mo_energy.dtype.itemsize
+        if continuation_steps:
+            response_bytes += 6 * mo_energy.nbytes
+        workspace_bytes(plan.max_memory,
+                        resident_bytes=plan.resident_bytes + plan.working_bytes + response_bytes,
+                        device=array_device(mo_energy))
+
+        def inverse(energy, strength=1., width=eta):
+            return make_pole_inverse(
+                energy, vertices, targets=orbs, green=gi, occupied=oi, virtual=va,
+                nocc=nocc, eta=width, plan=plan,
+                fixed_screen=None if update_w else mo_energy, strength=strength)
+
     result = _evgw_loop(
         _run_g0w0_numerics,
         mo_energy,
+        response_preconditioner=inverse if response_preconditioner else None,
+        continuation_steps=continuation_steps, continuation_method=continuation_method,
+        continuation_inverse=inverse, continuation_eta=continuation_eta, ev_solver=ev_solver,
+        response_bytes=response_bytes, reuse_inverse=response_preconditioner,
         residual_driver=_run_g0w0_residual,
         _on_iteration=_on_iteration,
         _progress=_progress,
@@ -352,7 +561,8 @@ def evgw_cd_unrestricted(
     mo_energy: tuple[Array, Array],
     mo_coeff: tuple[Array, Array],
     nocc: tuple[int, int],
-    df_factors: Array,
+    df_factors: Array | None = None,
+    eri=None, eri_pair_matrix=None, direct_basis=None,
     fock_matrix: tuple[Array, Array] | None = None,
     hcore_matrix: Array | None = None,
     density_matrix: tuple[Array, Array] | None = None,
@@ -369,6 +579,9 @@ def evgw_cd_unrestricted(
     update_w: bool = True,
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     reserved_bytes: int = 0,
+    v_mf_matrix=None,
+    retarded_config=None,
+    _preparation=None,
     _on_iteration=None,
     _progress=None,
 ) -> GWResult:
@@ -383,18 +596,27 @@ def evgw_cd_unrestricted(
     ``initial_guess`` is an optional real (2,nmo) full numerical pole spectrum;
     the original MF base and unrequested levels are unchanged.
     """
-    require_real(mo_energy, mo_coeff, df_factors, fock_matrix, hcore_matrix, density_matrix)
+    require_real(mo_energy, mo_coeff, df_factors, fock_matrix, hcore_matrix, density_matrix, v_mf_matrix)
     if type(update_w) is not bool:
         raise TypeError('update_w must be boolean')
     inputs = _prepare_unrestricted(
         mo_energy=mo_energy, mo_coeff=mo_coeff, nocc=nocc, df_factors=df_factors,
         fock_matrix=fock_matrix, hcore_matrix=hcore_matrix, density_matrix=density_matrix,
-        nw=int(nw), orbs=orbs, max_memory=max_memory, reserved_bytes=reserved_bytes)
+        nw=int(nw), orbs=orbs, max_memory=max_memory, reserved_bytes=reserved_bytes,
+        v_mf_matrix=v_mf_matrix, retarded_config=retarded_config, _preparation=_preparation,
+        eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis)
     e0 = jnp.stack(inputs["mo_energy"])
     if not update_w:
         require_occupation_gap(e0, inputs["nocc"], "evGW0")
         preparation = inputs["_preparation"]
-        preparation["projected"] = _screen_unrestricted(preparation, inputs["mo_energy"])
+        if "matrix" in preparation:
+            from ._spin_conventional import transition_gaps
+            from .conventional import screened
+            gap = transition_gaps(inputs["mo_energy"], inputs["nocc"])
+            projected = screened(preparation, gap, jnp.concatenate((jnp.zeros(1), preparation["grid"][0])))
+        else:
+            projected = _screen_unrestricted(preparation, inputs["mo_energy"])
+        inputs["_preparation"] = dict(preparation, projected=projected)
 
     result = _evgw_loop(
         _run_ugw_numerics,

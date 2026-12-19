@@ -167,6 +167,34 @@ validation; use the functional drivers inside JAX transformations. Nuclear/basis
 response also requires differentiable upstream inputs. This does not provide a
 Matsubara-to-real-axis continuation or root tracking across GW pole crossings.
 
+### Multiple transition-dipole adjoints
+
+For Herzberg–Teller response, select one isolated root and return its three
+Cartesian dipole components. A single `jax.vjp` retains the forward state,
+including static screening, for the three adjoints. With `has_aux=True` the
+same call also returns the requested forward diagnostics.
+
+```python
+config = bse.BSEConfig(tda=False, solver="davidson", nroots=1)
+
+def moment(qp, screening, factors, dipole):
+    result = bse.run_bse(qp, screening, factors, space, config=config)
+    return bse.transition_dipoles(result, dipole, space)[0], result.response_valid
+
+mu, (dqp, dscreen, dfactors, ddipole), valid = bse.transition_dipole_response(
+    moment, qp_energy, screening_energy, mo_factors, dipole_mo, has_aux=True
+)
+```
+
+Each derivative carries a leading Cartesian axis. Pass `cotangents` of shape
+`(nrhs, 3)` to differentiate selected projections of the dipole. The default
+vectorizes the independent adjoint solves over all RHS. Each GMRES lane has
+its own Krylov basis, scaling and true-residual check. The solver skips retry
+work when all lanes pass. Use `batch_size=1` for sequential adjoints or a
+larger tile size to bound simultaneous workspaces. All output rows still
+occupy memory. Check the forward status and the finiteness of each derivative.
+Use a consistent eigenvector phase when comparing signed dipole gradients.
+
 ## Storage and solver boundaries
 
 The default Davidson path does not form the transition-space A/B matrices or
@@ -285,8 +313,16 @@ The functional entry point remains `run_bse`; construct its static space with
 Occupied/virtual windows are paired tuples, e.g. `occupied=((4,), (3,))`.
 Amplitudes are `(X_alpha, X_beta)` and `(Y_alpha, Y_beta)`, each block shaped
 `(nroots, nocc_window_spin, nvir_window_spin)`. Empty transition channels are
-supported for explicit references, although UGW currently requires occupied
-and virtual orbitals in each spin.
+supported for explicit references and molecular UGW. One channel may be
+empty or fully occupied. At least one optical pair must exist overall.
+
+Use `gw.UGW(mf).conventional().run()` for spin-resolved four-center GW.
+The BSE facade resolves the AO source automatically. For array calls supply
+`mo_factors=None` and `mo_eri=bse.ConventionalSource(mo_coeff, eri=eri)`
+with two spin coefficient matrices in AO order. The implementation builds
+bare and screened transition blocks and applies the standard dense or
+Davidson eigensolver. It stores the optical A/B matrices and checks their
+budget. Explicit `matrix_free=True` is limited to restricted four-center BSE.
 
 The common static dielectric is
 
@@ -353,3 +389,43 @@ retain true-residual checks; failed solves still invalidate derivatives.
 Changing this setting on a completed facade invalidates its cached optical
 properties. A converged forward eigenpair and a valid isolated-root gap alone
 do not certify that the subsequently requested response solve will converge.
+
+
+## Restricted four-center calculations
+
+```python
+from gradscf import gw, bse
+
+qp = gw.GW(mf).conventional().run()
+assert qp.converged
+excited = bse.BSE(qp, nroots=3, tda=False, solver="davidson").run()
+```
+
+For differentiable array code supply
+`bse.run_bse(qp_energy, screening_energy, None, space, mo_eri=eri_mo, config=cfg)`.
+Use chemists' MO indices and real restricted orbitals in the same frame.
+This path uses the occupied–virtual transition block T to form selected
+static matrix elements
+
+```math
+W_{xy}=V_{xy}-V_{xT}\left[\operatorname{diag}(\Delta_T/4)+V_{TT}\right]^{-1}V_{Ty}.
+```
+
+For an explicit `mo_eri` array, the implementation solves for the smaller
+OO or VV panel together with the optical OV panel when needed. The bare
+tensor and the assembled A/B matrices must fit the configured bounds.
+
+For a conventional GW object, Davidson now uses a tiled operator.
+`bse.BSE(qp, solver="davidson", matrix_free=False)` requests the
+explicit layout for small systems. Set `matrix_free=True` to require
+the tiled path. The array-level equivalent is
+`mo_eri=bse.ConventionalSource(C, eri_pair_matrix=packed)`. A dense AO
+`eri` or a native `direct_basis` can replace `eri_pair_matrix`.
+This path generates the needed blocks on demand without materializing
+the full MO ERIs, W, or A/B. It can cache the transition matrix and
+Cholesky factors when they fit. A streamed GMRES route and smaller
+occupied/virtual panels reduce storage at the cost of more operator
+evaluations. `block_size` and `max_factor_elements` constrain the panels.
+The eigenproblem still needs its trial subspace. This implementation
+covers real restricted singlet and triplet TDA or full BSE. Native direct
+integrals retain the underlying basis-derivative limitations.

@@ -176,6 +176,7 @@ def sigma_residue_part(
     g_indices: Array | None = None,
     del_w_static: Array | None = None,
     execution_plan=None,
+    own_projection=None,
 ) -> Array:
     """Residue part of Sigma_p(omega) from poles inside the contour.
 
@@ -267,8 +268,13 @@ def sigma_residue_part(
                 return jnp.dot(left, solved, precision=Precision.HIGHEST)
             return jax.lax.cond(enabled, evaluate,
                                 lambda _: jnp.zeros((), dtype=dtype), None)
+        if own_projection is not None:
+            own = g_indices == p_index
+            active = active & ~own
         contrib = jax.lax.map(jax.checkpoint(project),
             (probe_freqs, b_pm.T, b_mp.T, active))
+        if own_projection is not None:
+            contrib = jnp.where(own, own_projection, contrib)
         if wmn_static is not None:
             contrib = contrib - jnp.asarray(wmn_static)
         result = jnp.sum(weights * contrib)
@@ -355,6 +361,65 @@ def sigma_residue_part(
     return sigma_r if wmn_static is not None else fm * sigma_r
 
 
+def _batched_molecular_cd(omega, shared, stacked, active):
+    """Evaluate selected molecular CD self-energies in bounded pole panels."""
+    from ._retarded import contract_poles
+
+    energy = shared["mo_energy"]
+    sign = shared["occupation_sign"]
+    # Mask inactive Newton lanes before the quadrature, too. A discarded
+    # trial may have a nonfinite frequency and must have zero pullback.
+    if active is not None:
+        omega = jnp.where(active, omega, 0.)
+    if not energy.size:
+        return jnp.zeros_like(omega, dtype=jnp.complex128)
+    static = stacked["wmn_static"]
+    imag = jax.vmap(lambda w, values, zero: _imag_axis_integral(
+        w, values, energy, shared["ef"], shared["freqs"], shared["wts"],
+        shared["eta"], zero, sign))(omega, stacked["wmn_p"], static)
+    weights = _static_residue_weights(omega[:, None], energy, shared["ef"], sign)
+    if active is not None:
+        weights = jnp.where(active[:, None], weights, 0.)
+    result = imag - jnp.sum(weights * static, axis=1)
+    if "own_projection" in stacked:
+        own = shared["g_indices"][None, :] == stacked["p_index"][:, None]
+        result += jnp.sum(jnp.where(own, weights, 0.), axis=1) * stacked["own_projection"]
+        weights = jnp.where(own, 0., weights)
+
+    plan = shared["execution_plan"]
+    action = None
+    width = plan.retarded_batch_size
+    if "shifted" in shared:
+        from ._shifted_cd import shifted_action
+        left, vertices = stacked["shift_left"], stacked["shift_right"]
+        # The shifted operator consumes a single RHS panel and shares one
+        # frame. Its dense repair solves at most one column at a time.
+        width = min(256, weights.size)
+
+        def action(freq, rhs):
+            return shifted_action(shared["shifted"], freq, rhs, shared["eta"])
+    elif "transition" in shared:
+        from .conventional import retarded_action
+        left, vertices = stacked["c_left"], stacked["c_right"]
+
+        def action(freq, rhs):
+            return retarded_action(freq, rhs, shared["transition"], shared["eta"],
+                                   plan.screening_config)
+    else:
+        left, vertices = stacked["b_pm"], stacked["b_mp"]
+
+    def right(p, m):
+        return vertices[p, :, m, None]
+
+    def contract(p, m, y):
+        return jnp.dot(left[p, :, m], y[:, 0], precision=Precision.HIGHEST)
+
+    result += contract_poles(jnp.abs(energy[None, :] - omega[:, None]), weights,
+                             shared["channels"], shared["eta"], width,
+                             right, contract, action=action)
+    return result if active is None else jnp.where(active, result, 0.)
+
+
 def sigma_cd(omega: float | Array, ctx: dict) -> Array:
     """Full contour-deformation self-energy Sigma_p(omega) from a context.
 
@@ -432,6 +497,7 @@ def sigma_cd(omega: float | Array, ctx: dict) -> Array:
         p_index=ctx.get("p_index"),
         resolvent_data=ctx.get("resolvent_data"),
         execution_plan=ctx.get("execution_plan"),
+        own_projection=ctx.get("own_projection"),
         g_indices=ctx.get("g_indices"),
         del_w_static=ctx.get("del_w_static"),
     )

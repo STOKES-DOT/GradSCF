@@ -1,4 +1,4 @@
-"""Spin-free projected action of the screened RI Hamiltonian.
+"""Spin-free projected action of the screened neutral Hamiltonian.
 
 Each determinant has at most one electron in V. If the spectator string
 after deletion already contains it, every deleted orbital is in C+O.
@@ -94,10 +94,17 @@ def _charge_vertices(model, basis):
     factors = {"cv0": np.sqrt(2.), "co": 1., "ov": 1.}
     weights = jnp.asarray([factors.get(s, 0.) for s in channels], dtype=model.f0.dtype)
     i, j = np.asarray(p), np.asarray(q)
+    cv0 = np.asarray(channels) == "cv0"
+    if model.mo_eri is not None:
+        # Restrict the correction to the actual optical charges. Either
+        # endpoint must be CV(0), including the intersection only once.
+        key = (i[:, None], j[:, None], i[None, :], j[None, :])
+        delta = model.mo_eri[key]-model.screened_eri[key]
+        return (cv0[:, None] | cv0[None, :])*weights[:, None]*delta*weights, None, cv0
     bare = model.factors[:, i, j] * weights
     diff = bare - model.screened_factors[:, i, j] * weights
     # Keep this topology mask on the host across JAX spectral closure conversion.
-    return bare, diff, np.asarray(channels) == "cv0"
+    return bare, diff, cv0
 
 
 def tensor_operator(model, basis, *, max_memory):
@@ -114,17 +121,27 @@ def tensor_operator(model, basis, *, max_memory):
     maps = 4 * ndet * (4 * nelec + 5 * (nelec * (nelec - 1) // 2))
     pair_size = n * m if nelec >= 2 else 0
     selective = model.kernel == "selective" and model.ncore > 0 and basis.reference_index is not None
-    vertices = 2 * len(left) * size if selective else 0
-    reserved = (left.nbytes + right.nbytes + maps
+    if model.mo_eri is not None:
+        vertices = 4*size**2 if selective else 0
+        resident = model.mo_eri.nbytes + model.screened_eri.nbytes
+    else:
+        vertices = 2 * len(left) * size if selective else 0
+        resident = left.nbytes + right.nbytes
+    reserved = (resident + maps
                 + (4 * pair_size**2 + vertices) * h.dtype.itemsize)
     available = workspace_bytes(max_memory, resident_bytes=reserved)
     panels = _deletions(basis.determinants, n, m)
     direct = exchange = None
     if pair_size:
         # <p i|q j> = (p q|i j), <p i|j q> = (p j|q i).
-        direct = jnp.einsum("Ppq,Pij->piqj", left, right[:, :m, :m]).reshape(pair_size, pair_size)
-        exchange = jnp.einsum("Ppj,Pqi->piqj", left[:, :, :m],
-                              right[:, :, :m]).reshape(pair_size, pair_size)
+        if model.screened_eri is not None:
+            w = model.screened_eri
+            direct = w[:, :, :m, :m].transpose(0, 2, 1, 3).reshape(pair_size, pair_size)
+            exchange = w[:, :m, :, :m].transpose(0, 3, 2, 1).reshape(pair_size, pair_size)
+        else:
+            direct = jnp.einsum("Ppq,Pij->piqj", left, right[:, :m, :m]).reshape(pair_size, pair_size)
+            exchange = jnp.einsum("Ppj,Pqi->piqj", left[:, :, :m],
+                                  right[:, :, :m]).reshape(pair_size, pair_size)
     weights = jnp.asarray(basis.values, dtype=h.dtype)
     rows, cols = basis.rows, basis.cols
     workspace = sum(4 * p.width * (p.strings + 1) + 2 * p.links.shape[1] for p in panels)
@@ -135,7 +152,7 @@ def tensor_operator(model, basis, *, max_memory):
     diagonal = eps[labels[:, 0]] - eps[labels[:, 1]]
     if selective:
         bare, diff, cv0 = _charge_vertices(model, basis)
-        diagonal = diagonal + cv0 * jnp.sum(bare * diff, axis=0)
+        diagonal = diagonal + (jnp.diag(bare) if diff is None else cv0*jnp.sum(bare*diff, axis=0))
 
     def apply(block):
         if workspace * block.shape[1] * h.dtype.itemsize > available:
@@ -150,8 +167,11 @@ def tensor_operator(model, basis, *, max_memory):
         projected = jnp.zeros_like(block).at[cols].add(weights[:, None] * y[rows])
         if selective:
             # Include either CV(0) endpoint, counting the intersection once.
-            projected += jnp.where(cv0[:, None], diff.T @ (bare @ block),
-                                   diff.T @ (bare @ (cv0[:, None] * block)))
+            if diff is None:
+                projected += bare @ block
+            else:
+                projected += jnp.where(cv0[:, None], diff.T @ (bare @ block),
+                                       diff.T @ (bare @ (cv0[:, None] * block)))
         return projected - model.reference_energy * block
 
     def vector(x):

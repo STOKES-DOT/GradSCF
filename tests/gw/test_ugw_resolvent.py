@@ -35,9 +35,12 @@ def test_full_qp_multiple_candidates_and_failed_roots(monkeypatch):
 
     monkeypatch.setattr(poles, "factor_shifted", count)
     g0w0._run_ugw_numerics.clear_cache()
+    # This stress test compares multiple corrected roots. The strong-coupling
+    # roots lie outside the default graphical window.
     for scale in (1., 20., 100.):
-        expected = g0w0.g0w0_cd_unrestricted(**_full(scale))
-        actual = g0w0.g0w0_cd_unrestricted(**_full(scale), resolvent_expansion=True)
+        inputs = dict(_full(scale), qp_solver="newton")
+        expected = g0w0.g0w0_cd_unrestricted(**inputs)
+        actual = g0w0.g0w0_cd_unrestricted(**inputs, resolvent_expansion=True)
         _compare(actual, expected)
         if scale == 20.:
             assert np.max(np.asarray(expected.qp_candidate_count)) > 1

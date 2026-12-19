@@ -37,19 +37,19 @@ def water_reference():
 def run(method="g0w0", *, tda=True, nw=100, track_qp=True, qp_anchor=None, output=OUTPUT,
         max_cycle=100, damp=.3, diis_space=0):
     mf = water_reference()
-    qp_solver = "newton" if method == "g0w0" else "secant"
     if qp_anchor is not None and not track_qp:
         raise ValueError("A supplied QP anchor requires tracked roots.")
-    model = MolecularGW(mf, method=method, nw=nw, eta=1e-5, qp_solver=qp_solver,
+    model = MolecularGW(mf, method=method, nw=nw, eta=1e-5,
                         qp_initial=qp_anchor, max_cycle=max_cycle, damp=damp, diis_space=diis_space)
     anchor = None
+    anchor_solver = model.qp_solver if track_qp else None
     start = perf_counter()
     if track_qp:
-        # This defines a local root branch. It does not select the largest-Z
-        # solution or turn a satellite into a dominant quasiparticle peak.
+        # For G0W0, choose the central crossing graphically unless the
+        # caller supplied a seed. Track that branch locally with Newton.
         anchor = jax.jit(model)(model.coordinates)
         assert bool(anchor.converged)
-        model = MolecularGW(mf, method=method, nw=nw, eta=1e-5, qp_solver=qp_solver,
+        model = MolecularGW(mf, method=method, nw=nw, eta=1e-5,
                             qp_initial=anchor.mo_energy, max_cycle=max_cycle, damp=damp,
                             diis_space=diis_space)
     anchor_seconds = perf_counter()-start
@@ -129,7 +129,7 @@ def run(method="g0w0", *, tda=True, nw=100, track_qp=True, qp_anchor=None, outpu
         source_paths.extend(Path("src/gradscf", module).glob("*.py"))
     record = dict(validation_passed=accepted, method=method, tda=tda, basis="6-31g*", cart=True, symbols=SYMBOLS,
         coordinates_bohr=COORDINATES.tolist(), direction=np.asarray(direction).tolist(),
-        qp_solver=qp_solver, qp_branch_continuation=anchor is not None,
+        qp_solver=model.qp_solver, anchor_qp_solver=anchor_solver, qp_branch_continuation=anchor is not None,
         qp_tolerance_hartree=1e-11 if method == "g0w0" else None,
         outer_gw_tolerance_hartree=None if method == "g0w0" else 1e-10,
         outer_max_cycle=None if method == "g0w0" else max_cycle,

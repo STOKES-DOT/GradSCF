@@ -4,7 +4,9 @@ from .space import BSESpace, SpinBSESpace, make_bse_space
 from .types import BSEConfig, BSEResult
 from .kernel import build_tda_operator, build_bse_operators
 from .response import run_bse
-from .properties import transition_dipoles, oscillator_strengths, polarizability, absorption_cross_section
+from .conventional import ConventionalSource
+from .properties import (transition_dipoles, transition_dipole_response, oscillator_strengths,
+                         polarizability, absorption_cross_section)
 from .reference import (
     BSEReference,
 )
@@ -22,7 +24,9 @@ __all__ = [
     'build_tda_operator',
     'build_bse_operators',
     'run_bse',
+    'ConventionalSource',
     'transition_dipoles',
+    'transition_dipole_response',
     'oscillator_strengths',
     'polarizability',
     'absorption_cross_section',

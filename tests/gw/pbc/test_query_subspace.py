@@ -72,7 +72,7 @@ def test_frequency_degeneracy_with_splitting_derivative_is_not_a_gauge_independe
     energy = jnp.zeros(2)
     zero = jnp.zeros((2, 2), dtype=jnp.complex128)
     derivative = jnp.diag(jnp.array([.2, .4]))
-    config = ScalarRootConfig(method='hybrid', ftol=1e-10, xtol=1e-10)
+    config = ScalarRootConfig(method='newton', ftol=1e-10, xtol=1e-10)
     for frame in (jnp.eye(2), jnp.array([[1., 1j], [1j, 1.]])/jnp.sqrt(2.)):
         sigma = lambda omega: omega*(frame.conj().T@derivative@frame)
         result = query._solve_subspace_qp(energy, zero, zero, sigma,

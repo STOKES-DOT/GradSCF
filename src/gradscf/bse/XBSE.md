@@ -1,5 +1,13 @@
 # Experimental RO-GW and spin-adapted X-BSE
 
+For the four-center CD path use `gw.rogw(mf, conventional=True)` and
+pass the result directly to `bse.xbse`. The common-orbital result supplies
+`mo_eri` and `screened_eri`. Its two dense fourth-order MO tensors must
+fit the memory budget. No AO-pair spectral factorization is required.
+`MolecularROGW` defaults to this representation for CD without an
+auxiliary basis. The separate spectral reference (`frequency="poles"`)
+uses the original factor representation.
+
 This is a candidate static molecular TDA model for a highest-weight determinant
 with common spatial orbitals. It assumes real collinear orbitals, integer
 occupations, spin-independent interactions and no spin-orbit coupling or
@@ -81,7 +89,7 @@ is rejected. The default `nvir=None` keeps the complete space.
 
 | Option | Meaning and limits |
 | --- | --- |
-| `method="g0w0", frequency="cd"` | Default unrestricted contour deformation. Inspect `charged.gw.qp_weight` and `qp_residual`. The local solver may select a satellite. |
+| `method="g0w0", frequency="cd"` | Default unrestricted contour deformation with graphical selection. Check `charged.gw.qp_graphical`, `qp_weight` and `qp_residual` for competing peaks. |
 | `method="g0w0", frequency="poles"` | Small FP64 reference. All direct RPA modes, zero broadening, isolated QP with largest spectral weight. Dense pole dimension $1+n_{MO}\sum_\sigma n_{occ,\sigma}n_{vir,\sigma}\le 1024$. |
 | `method="evgw0"` or `"evgw"` | CD eigenvalue iterations, frozen or updated screening spectrum respectively. The static diagonal remains fixed. |
 | `method="hf"` | Unscreened control without correlation self-energy. The physical HF limit requires ROHF and a consistent interaction in both steps. |
@@ -112,7 +120,7 @@ the weights as well as the margin. An isolated winner can have a small
 weight, and an almost tied runner-up can cause a branch change. The
 diagnostic arrays are stopped during AD. The selected QP root still
 uses implicit differentiation. Omitting `nbranches` sets
-`qp.branches` to `None`. The CD backend uses a local root solver.
+`qp.branches` to `None`. For CD use the [molecular solver controls](../gw/QP_SOLVERS.md).
 
 Use `runner_up_ratio` ($Z_2/Z_1$) to measure competition and `pole_gap`
 to measure the distance in Ha to the closest bath energy
@@ -306,8 +314,9 @@ As an additional sensitivity check, the CH2 example above has a competing
 alpha QP pair at orbital index 2. The two spectral roots are approximately
 −0.598830 and −0.537857 Ha with weights 0.520 and 0.455. The largest-weight
 route predicts a first excited triplet at 10.920965 eV relative to the
-reference. CD with 48 points, 0.001 Ha broadening and a secant solve gives
-10.098528 eV. Both calculations use the scalar start and selective kernel.
+reference. A historical CD run with 48 points, 0.001 Ha broadening and the
+former secant solver gave 10.098528 eV. Both calculations used the scalar
+start and selective kernel.
 A small Dyson residual alone cannot distinguish the physical branches.
 
 ### HF comparison with XTDDFT

@@ -114,11 +114,11 @@ def test_unrestricted_evgw0_keeps_initial_screening_and_its_response():
     np.testing.assert_allclose(grad, fd, atol=2e-8, rtol=2e-5)
 
 
-def test_unrestricted_gw_rejects_empty_or_full_spin_before_fermi_indexing():
+def test_unrestricted_gw_rejects_out_of_range_spin_counts():
     from gradscf.gw import g0w0_cd_unrestricted
     kw = _inputs()
-    for nocc in ((1, 0), (2, 1)):
-        with pytest.raises(ValueError, match='occupied and virtual'):
+    for nocc in ((1, -1), (3, 1)):
+        with pytest.raises(ValueError, match='occupation count'):
             g0w0_cd_unrestricted(mo_energy=(kw['mo_energy'], kw['mo_energy']),
                 mo_coeff=(jnp.eye(2), jnp.eye(2)), nocc=nocc, df_factors=kw['df_factors'],
                 density_matrix=(jnp.eye(2), jnp.eye(2)), nw=4)

@@ -249,7 +249,7 @@ def test_small_real_periodic_unpaired_reference_uses_full_query(
     pbe = real_small_periodic_pbe_reference
     result = g0w0_bands(pbe, pbe.kpts, (0, 1), nw=8, pole_subtraction=True,
                        fc=fc, q0_order=2, self_energy="diagonal",
-                       root_config=ScalarRootConfig(method="hybrid", maxiter=120,
+                       root_config=ScalarRootConfig(method="newton", maxiter=120,
                                                     ftol=1e-10, xtol=1e-10))
     assert result.converged
     assert np.all(np.asarray(result.qp_branch_valid))

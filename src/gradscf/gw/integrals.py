@@ -334,3 +334,36 @@ def screen_restricted(preparation, screen_pairs, frequencies, *, iw_time_grid=No
     return screened_w_selected(vertices["b_mp"],
         lambda w: rho_response_iw(w, screen_pairs, ov, spin_factor=4.),
         frequencies, plan, channels=((screen_pairs, ov, 4.),))
+
+
+def conventional_source(mean_field):
+    """Reuse the real SCF Coulomb source without a pair eigendecomposition."""
+    from dataclasses import replace
+    inputs = mean_field._scf_inputs
+    for name in ("direct_basis", "eri_pair_matrix", "eri"):
+        value = getattr(inputs, name, None)
+        if value is not None and (name == "direct_basis" or np.size(value)):
+            if name == "eri" and np.ndim(value) == 2:
+                return {"eri_pair_matrix": value}
+            if name != "direct_basis" and np.ndim(value) == 1:
+                # Rebind the exact native source instead of expanding s8 here.
+                continue
+            return {name: value}
+    mol = getattr(mean_field, "mol", None)
+    route = _integral_device(mean_field)
+    if not getattr(mol, "cart", True):
+        from ..integrals import make_plan, prepare_basis
+        from ..integrals.backends.native.jk import NativeDirectBasis
+
+        topology, parameters = prepare_basis(mean_field._spec(), mol.basis, cart=mol.cart)
+        return {"direct_basis": NativeDirectBasis(make_plan(topology), parameters,
+                                                  integral_device=route)}
+    # Keep learned contraction/exponent values and their AO normalization;
+    # a named molecular basis need not describe the actual SCF basis.
+    from ..integrals.libcint import bind_cartesian
+    basis = getattr(inputs, "basis", None)
+    if basis is None:
+        raise RuntimeError("Conventional GW requires the actual AO basis or a native/packed Coulomb source")
+    provider = bind_cartesian(basis).direct()
+    primitive = replace(provider.primitive_basis, integral_device=route)
+    return {"direct_basis": replace(provider, primitive_basis=primitive)}

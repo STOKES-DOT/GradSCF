@@ -337,7 +337,7 @@ def continued_quasiparticles(data, *, mu, nocc, eta=.001, root_config=None):
             or residues.shape != (len(reference), len(poles), reference.shape[-1], reference.shape[-1])
             or not np.isfinite(eta) or eta < 0):
         raise ValueError('Inconsistent continued source/query matrices or broadening')
-    config = root_config or ScalarRootConfig(method='hybrid', ftol=1e-8, xtol=1e-8, maxiter=100)
+    config = root_config or ScalarRootConfig(method='newton', ftol=1e-8, xtol=1e-8, maxiter=100)
     chemical_potential, broadening, occupation = map(jnp.asarray, (mu, eta, nocc))
     outputs = []
     for k, energy in enumerate(reference):

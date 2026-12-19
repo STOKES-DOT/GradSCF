@@ -166,8 +166,13 @@ def test_public_conventional_direct_hf_never_factorizes(monkeypatch):
     result = gw.GW(mf, nw=12).conventional().run()
     assert bool(result.converged) and result._ao_factors is None
     assert mf._scf_inputs.eri_pair_matrix is None
-    with pytest.raises(NotImplementedError, match="conventional|four-center"):
-        result.get_bse_inputs()
+    from gradscf import bse
+    with pytest.raises(ValueError, match="max_factor_elements"):
+        result.get_bse_inputs(max_factor_elements=15)
+    optical = bse.BSE(result, tda=False, nroots=1).run()
+    assert optical.reference.mo_factors is None
+    assert optical.reference.mo_eri.shape == (2,)*4
+    assert optical.converged.all() and np.isfinite(optical.oscillator_strength()).all()
 
 
 def test_conventional_ri_source_uses_actual_ao_parameters_not_named_basis():
@@ -208,20 +213,29 @@ def test_native_direct_qp_complete_geometry_response():
     from gradscf import gto, scf
     from gradscf.gw import g0w0_cd_restricted
     from gradscf.scf.core import _diagonalize_fock
+    from gradscf.solvers.scf import orbital_orthogonalizer
     from gradscf_tools.molecular_response import MolecularEnergy
     seed = scf.RHF(gto.M(atom="H 0 0 0; H 0 0 .74", basis="sto-3g", cart=True),
                    conv_tol=1e-12).direct_scf().run()
     reference = MolecularEnergy(seed, jk_backend="direct", forward="scf", max_memory=64.)
-    def energy(coordinates):
+    def energy(coordinates, *, check=False):
         state, inputs = reference.solve_with_inputs(coordinates)
         fock = state.fock_matrix.mean(axis=0)
-        levels, coefficients = _diagonalize_fock(fock, inputs["overlap"])
+        overlap = inputs["overlap"]
+        levels, coefficients = _diagonalize_fock(fock, orbital_orthogonalizer(overlap))
+        if check:
+            np.testing.assert_allclose(coefficients.T @ overlap @ coefficients,
+                                       np.eye(2), atol=1.e-11, rtol=0.)
+            np.testing.assert_allclose(levels, seed.mo_energy, atol=1.e-9, rtol=0.)
         result = g0w0_cd_restricted(mo_energy=levels, mo_coeff=coefficients, nocc=1,
             direct_basis=inputs["direct_basis"], fock_matrix=fock,
             hcore_matrix=inputs["hcore"], density_matrix=state.density_matrix.sum(axis=0),
             orbs=(0,), nw=16, eta=.03, qp_tol=1e-11, max_memory=64.)
+        if check:
+            assert result.converged and result.qp_graphical.selected_index[0] == 0
         return result.mo_energy[0]
     coordinates = reference.coordinates
+    energy(coordinates, check=True)
     direction = jnp.zeros_like(coordinates).at[1, 2].set(1.)
     value, tangent = jax.jit(lambda r: jax.jvp(energy, (r,), (direction,)))(coordinates)
     reverse = jax.jit(jax.grad(energy))(coordinates)

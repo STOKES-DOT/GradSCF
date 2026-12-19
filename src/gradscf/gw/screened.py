@@ -34,6 +34,43 @@ from ..scf._pytree import pytree_dataclass
 from ..solvers.diagnostics import require_converged_derivative
 
 
+@dataclass(frozen=True)
+class RetardedConfig(LinearSolverConfig):
+    """Checked matrix-free real-axis solve with optional complex Jacobi scaling."""
+
+    jacobi: bool = True
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.method != "gmres":
+            raise ValueError("RetardedConfig requires GMRES")
+        if not isinstance(self.jacobi, bool):
+            raise TypeError("jacobi must be a bool")
+
+
+_JACOBI_ROWS = 32
+
+
+def _inverse_dielectric_diagonal(prepared, conjugate, dtype):
+    """Jacobi scaling for one retarded frequency, shared by all its RHS."""
+    diagonal = jnp.ones(prepared[0][0].shape[0], dtype=dtype)
+    for factors, weights in prepared:
+        # Reduce the transition axis directly. In particular never contract
+        # two auxiliary indices or form a complex copy of real RI factors.
+        def entry(row):
+            pair = row * (row.conj() if conjugate else row)
+            if not jnp.iscomplexobj(pair):
+                return jnp.sum(pair * weights.real) + 1j * jnp.sum(pair * weights.imag)
+            return jnp.sum(pair * weights)
+
+        # A full vmap may materialize a second Q-by-ov array on the CPU.
+        diagonal -= (jax.vmap(entry)(factors) if factors.shape[0] <= _JACOBI_ROWS else
+                     jax.lax.map(entry, factors, batch_size=_JACOBI_ROWS))
+    # A zero diagonal need not mean a singular physical operator.
+    usable = jnp.isfinite(diagonal) & (jnp.abs(diagonal) > jnp.sqrt(jnp.finfo(dtype).eps))
+    return 1 / jnp.where(usable, diagonal, 1.)
+
+
 def screened_action(frequency, channels, rhs, *, eta=None, config=None,
                      conjugate=False, response_scale=1.):
     """Return (epsilon^-1-I) rhs, with a checked matrix-free GMRES option.
@@ -41,7 +78,8 @@ def screened_action(frequency, channels, rhs, *, eta=None, config=None,
     The channel spin factors refer to the chosen frequency axis. eta=None
     selects imaginary-frequency weights; retarded eta keeps the asymmetric
     2i*eta convention. No auxiliary-square or transition Gram is formed for
-    GMRES. Numerical iteration stays in the shared implicit complex solver.
+    GMRES. RetardedConfig enables a complex Jacobi preconditioner with
+    unscaled primal and transposed residual checks in the shared solver.
     """
     rhs = jnp.asarray(rhs)
     if config is not None and not isinstance(config, LinearSolverConfig):
@@ -78,12 +116,13 @@ def screened_action(frequency, channels, rhs, *, eta=None, config=None,
     if config is None:
         pi = polarization(jnp.eye(rhs.shape[0], dtype=rhs.dtype))
         return jnp.linalg.solve(jnp.eye(rhs.shape[0], dtype=pi.dtype)-pi, pi@rhs)
-    if not isinstance(config, LinearSolverConfig) or config.method != "gmres":
-        raise ValueError("Use a shared direct or GMRES LinearSolverConfig")
     dtype = jnp.result_type(rhs, *[w.dtype for _, w in prepared], 1j)
     apply = lambda x: x-polarization(x)
     operator = LinearOperator((rhs.shape[0], rhs.shape[0]), dtype, apply, matmat=apply)
-    solved = solve_complex(operator, polarization(rhs), config=config)
+    jacobi = None
+    if eta is not None and prepared and isinstance(config, RetardedConfig) and config.jacobi:
+        jacobi = _inverse_dielectric_diagonal(prepared, conjugate, dtype)
+    solved = solve_complex(operator, polarization(rhs), config=config, inverse_diagonal=jacobi)
     real_problem = eta is None and not conjugate and not jnp.iscomplexobj(rhs) and all(
         not jnp.iscomplexobj(factors) for factors, _ in prepared)
     return solved.solution.real if real_problem else solved.solution
@@ -323,7 +362,7 @@ def screened_w_selected(factors, response_fn, frequencies, plan, *, channels=Non
                        batch_size=min(len(frequencies), plan.frequency_batch))
 
 
-__all__ = ["screened_w_imag_axis", "screened_w_imag_axis_matrix",
+__all__ = ["RetardedConfig", "screened_w_imag_axis", "screened_w_imag_axis_matrix",
            "StaticScreening", "build_static_screening", "apply_static_screening",
            "solve_static_screening", "solve_transition_screening",
            "TransitionHeadWingResult", "transition_head_wing"]
