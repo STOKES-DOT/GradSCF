@@ -61,6 +61,24 @@ def spectral_propagator(base, bath, vertices, z):
     return jax.lax.map(sample, z.ravel(), batch_size=min(64, z.size)).reshape(z.shape)
 
 
+def projected_weight(static, bath, vertices, center, width, *, count=None):
+    """Normalized Lorentzian-window mass of a real block arrowhead.
+
+    For H = [[static, V.T], [V, diag(bath)]], return the central trace
+    of width² / ((H-center)² + width²), divided by its dimension. Use a
+    Schur solve in that block only. For a padded block, the first count
+    columns are physical and the others must be decoupled.
+    """
+    size = static.shape[0]
+    count = size if count is None else count
+    z = center + 1j*width
+    eye = jnp.eye(size, dtype=static.dtype)
+    sigma = vertices.T @ (vertices/(z-bath)[:, None])
+    green = jnp.linalg.solve(z*eye-static-sigma, eye)
+    trace = jnp.sum(jnp.where(jnp.arange(size) < count, jnp.diag(green).imag, 0.))
+    return -width*trace/count
+
+
 def _moments(apply, size, order, center, scale):
     if isinstance(order, bool) or not isinstance(order, Integral) or order < 0:
         raise ValueError("order must be a nonnegative integer")

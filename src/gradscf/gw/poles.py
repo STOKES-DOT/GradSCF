@@ -26,11 +26,65 @@ def _rpa_matrices(mo_energy, b_ov, b_mn, *, eta=None):
     return matrix, coupling
 
 
+def _transition_operator(gaps, matrix):
+    scale = 2*jnp.sqrt(gaps)
+    return jnp.diag(gaps**2)+scale[:, None]*matrix*scale, scale
+
+
 def transition_poles(gaps, matrix, pair):
     """Real restricted dRPA modes and ordered couplings from OV blocks."""
-    t = 2*jnp.sqrt(gaps)
-    eigenvalues, u = jnp.linalg.eigh(jnp.diag(gaps**2)+t[:, None]*matrix*t)
-    return jnp.sqrt(eigenvalues), (u.T*t) @ pair
+    operator, scale = _transition_operator(gaps, matrix)
+    eigenvalues, u = jnp.linalg.eigh(operator)
+    return jnp.sqrt(eigenvalues), (u.T*scale) @ pair
+
+
+def contour_frame(gaps, matrix, pair, grid):
+    """Numerical on-shell correction and its first state linearization only.
+
+    In a frozen eigenframe of M, Q(M) = sum_j w_j/pi (M + nu_j² I)^-1
+    is diagonal. Its variation is the sum of -R_j dM R_j, including
+    off-diagonal terms at coincident eigenvalues. The grid is fixed.
+    """
+    operator, scale = _transition_operator(gaps, matrix)
+    values, u = jnp.linalg.eigh(jax.lax.stop_gradient(operator))
+    projected = u.T @ operator @ u
+    vertices = (u.T*scale) @ pair
+    nu, wt = grid
+    inv = 1/(values[:, None]+nu**2)
+    weighted = inv*(wt/jnp.pi)
+    q = weighted.sum(axis=1)
+
+    @jax.custom_jvp
+    def apply_grid(m, b):
+        return q[:, None]*b
+
+    @apply_grid.defjvp
+    def apply_jvp(primals, tangents):
+        m, b = primals
+        dm, db = tangents
+        dq = -(weighted @ inv.T)*dm
+        return apply_grid(m, b), q[:, None]*db + dq @ b
+
+    return projected, values, vertices, apply_grid(projected, vertices)
+
+
+def contour_contraction(frame, z, sign, blocks=1):
+    """Combine both terms of the finite-grid subtraction before summing poles."""
+    matrix, values, right, integrated = frame
+
+    def contract(args):
+        freq, s, b, q = args
+        left = (.5*s)*b + freq*q
+        return -_projected_contraction(matrix, values, left, b, freq**2)
+
+    if blocks == 1:
+        return contract((z, sign, right, integrated))
+
+    def panels(b):
+        return b.reshape(values.size, blocks, -1).swapaxes(0, 1)
+
+    inputs = (z.reshape(blocks, -1), sign.reshape(blocks, -1), panels(right), panels(integrated))
+    return jax.lax.map(jax.checkpoint(contract), inputs).ravel()
 
 
 def rpa_pole_expansion(mo_energy, b_ov, b_mn):

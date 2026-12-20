@@ -44,6 +44,24 @@ def align_fock(frame_overlap, energies, *, min_overlap=0.95):
     return (fock + fock.T) * .5, smallest
 
 
+def _cross_overlap_fn(topology, parameters, owners):
+    """Build one cross-geometry overlap map for a fixed primitive basis."""
+    doubled = BasisTopology(topology.angular_momenta * 2, topology.primitive_counts * 2,
+                            topology.contraction_counts * 2, topology.nuclear_charges,
+                            topology.cart)
+    plan = integrals.make_plan(doubled)
+
+    @jax.jit
+    def evaluate(left, right):
+        centers = jnp.concatenate((left[owners], right[owners]))
+        params = BasisParameters(parameters.exponents * 2, parameters.coefficients * 2,
+                                 centers, left)
+        overlap = plan.evaluate("overlap", params)
+        return overlap[:topology.nao, topology.nao:]
+
+    return evaluate
+
+
 class NativeRHF:
     """Reuse native integral plans and compiled SCF/gradient functions.
 
@@ -81,12 +99,7 @@ class NativeRHF:
         self._integrals = jax.jit(self._evaluate_integrals)
         self._scf = jax.jit(self._run_scf)
         self._gradient = jax.jit(jax.grad(self._lagrangian, argnums=0))
-        doubled = BasisTopology(
-            self.topology.angular_momenta * 2, self.topology.primitive_counts * 2,
-            self.topology.contraction_counts * 2, self.topology.nuclear_charges,
-            self.topology.cart)
-        self.cross_plan = integrals.make_plan(doubled)
-        self._cross_overlap = jax.jit(self._evaluate_cross_overlap)
+        self._cross_overlap = _cross_overlap_fn(self.topology, self.parameters, self.owners)
 
     def _parameters_at(self, coordinates):
         return replace(self.parameters, nuclear_coords=coordinates,
@@ -142,16 +155,6 @@ class NativeRHF:
         weighted = (coeff * (result.mo_occ * result.mo_energy)[None, :]) @ coeff.T
         force_gradient = self._gradient(coordinates, density, weighted)
         return result, np.asarray(force_gradient)
-
-    def _evaluate_cross_overlap(self, reference_coordinates, moving_coordinates):
-        centers = jnp.concatenate([reference_coordinates[self.owners],
-                                   moving_coordinates[self.owners]], axis=0)
-        parameters = BasisParameters(self.parameters.exponents * 2,
-                                     self.parameters.coefficients * 2,
-                                     centers, reference_coordinates)
-        overlap = self.cross_plan.evaluate("overlap", parameters)
-        nao = self.topology.nao
-        return overlap[:nao, nao:]
 
     def response(self, coordinates, reference, *, differentiation=None):
         """Build a reusable analytic ``direction -> (H @ direction, dF)``.
@@ -230,7 +233,7 @@ class NativeRHF:
             # eigenvector derivatives inside equal-occupation/degenerate blocks.
             weighted = .5*density @ fock @ density
             frame_fock = base[0].T @ fock @ base[0]
-            frame_overlap = coeff.T @ self._evaluate_cross_overlap(coordinates, r) @ base[0]
+            frame_overlap = coeff.T @ self._cross_overlap(coordinates, r) @ base[0]
             return density, weighted, frame_fock, frame_overlap
 
         @jax.jit

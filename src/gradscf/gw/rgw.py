@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
+from functools import partial
 
 from gradscf.io._hooks import recorded
 import jax
@@ -29,47 +30,15 @@ import numpy as np
 from gradscf.integrals.molecular.factorization import eri_pair_matrix_to_df_factors
 from .g0w0 import (
     g0w0_cd_restricted, _run_g0w0_numerics, _mo_factors, _requested_orbitals,
-    _validate_qp_controls, _window_indices,
+    _validate_drpa_rank, _validate_qp_controls, _window_indices,
 )
-from .evgw import evgw_cd_restricted
+from .evgw import _compiled_ev, _adaptive_driver, _width_layout, evgw_cd_restricted
 from .qp import SecularPath, resolve_qp_method
 from ._continuation import check_steps
-from ._iterations import progress_options, run_driver
+from ._iterations import evgw_options, progress_options, run_driver
 from .integrals import _integral_device
 from ..scf.reference import reference_state_signature, _array_signature
 from .._memory import DEFAULT_MAX_MEMORY_MB
-
-
-# Compile the full adaptive loop once per static algorithm and orbital layout.
-# All numerical reference data, including ERIs and prepared projections, are
-# dynamic leaves. Never cache a solution or a geometry-dependent dielectric.
-_compiled_ev = jax.jit(evgw_cd_restricted, static_argnames=(
-    "nocc", "orbs", "nw", "eta", "max_iter", "tol", "damping", "update_w",
-    "g_orbitals", "screening_occupied", "screening_virtual", "max_memory",
-    "reserved_bytes", "screening_config", "retarded_config", "ev_solver",
-    "continuation_steps", "continuation_method", "continuation_eta",
-))
-
-
-def _adaptive_driver(*, _on_iteration=None, _progress=None, **inputs):
-    if _progress is not None:
-        raise ValueError("Adaptive evGW cannot resume or checkpoint an outer iteration")
-    from .._memory import array_device, compiled_memory_mb, workspace_bytes
-    device = array_device(inputs["mo_energy"])
-    budget = compiled_memory_mb(inputs["max_memory"], device)
-    inputs["max_memory"] = budget
-    if "_preparation" in inputs:
-        data = inputs["_preparation"]
-        plan = data["plan"]
-        budget = min(budget, plan.max_memory)
-        workspace_bytes(budget, device=device, resident_bytes=plan.resident_bytes+plan.working_bytes)
-        inputs["_preparation"] = dict(data, plan=replace(plan, max_memory=budget))
-    result = _compiled_ev(**inputs)
-    if _on_iteration is not None and result.ev_iterations is not None:
-        _on_iteration(residual_norm=jnp.max(jnp.abs(result.qp_residual)),
-                      predictor_steps=result.ev_iterations.predictor_steps,
-                      cd_steps=result.ev_iterations.cd_steps)
-    return result
 
 
 def _use_cpu_resolvent(arrays, *, nmo, transitions, max_memory=DEFAULT_MAX_MEMORY_MB, nw=100, reserved_bytes=0):
@@ -116,6 +85,9 @@ class GW:
         the joint orbital-energy or Fock state and correlation strength.
     continuation_eta:
         Starting broadening (Ha) for an optional linear path to the physical eta.
+    broadening:
+        Molecular evGW and evGW0 accept "cd" (default) or "spectral" for a
+        single finite width on the self-energy poles.
     ev_solver:
         "standard" uses the ordinary eigenvalue iteration. "adaptive" uses
         a multipole predictor and a coupled CD corrector for evGW or evGW0.
@@ -164,10 +136,12 @@ class GW:
                  qp_scan=None, beta=None, mixing=.5,
                  max_memory=None, screening_config=None, retarded_config=None, iw_time_grid=None,
                  scgw_grid=None, diis_space=0, continuation_steps=0, continuation_method="coupling",
-                 continuation_eta=None, ev_solver="standard"):
+                 continuation_eta=None, ev_solver="standard", broadening="cd", drpa_rank: int | tuple[int, ...] | None = None):
         if getattr(mf, "mo_energy", None) is None:
             raise RuntimeError("GW requires a converged mean-field object; call mf.kernel() first.")
         self.ev_solver = ev_solver
+        self.broadening = broadening
+        self.drpa_rank = drpa_rank
         self.qp_policy, self.qp_scan = qp_policy, qp_scan
         self.method = str(method).lower()
         self.qp_solver = resolve_qp_method(qp_solver) if self.method == "g0w0" else qp_solver
@@ -244,8 +218,8 @@ class GW:
         return (
             self.nw,
             self.eta,
-            self.method, self.max_cycle, self.conv_tol, self.damp, self.diis_space, self.qp_solver, self.ev_solver,
-            self.qp_policy, self.qp_scan, self.continuation_steps, self.continuation_method,
+            self.method, self.max_cycle, self.conv_tol, self.damp, self.diis_space, self.qp_solver, self.ev_solver, self.broadening,
+            self.qp_policy, self.qp_scan, self.drpa_rank, self.continuation_steps, self.continuation_method,
             self.continuation_eta, self.beta, self.mixing,
             self.max_memory, self.screening_config, self.retarded_config,
             tuple(_array_signature(x) for x in jax.tree.leaves(self.iw_time_grid)),
@@ -402,6 +376,8 @@ class GW:
         factors = getattr(inputs, "df_factors", None) if inputs is not None else None
         if factors is not None:
             return factors
+        if self.drpa_rank is not None:
+            raise ValueError("drpa_rank requires RI factors from SCF or density_fit()")
         if _integral_device(self._scf) == "gpu":
             raise NotImplementedError("Strict GPU GW does not support host ERI factorization. "
                                       "Use an explicit auxiliary basis or conventional GW.")
@@ -456,7 +432,7 @@ class GW:
         return self
 
     @recorded("gw")
-    def kernel(self, orbs: Sequence[int] | None = None, *, resume=None, progress_file=None,
+    def kernel(self, orbs: Sequence[int] | None = None, *, initial_guess=None, resume=None, progress_file=None,
                checkpoint_interval=None):
         self.iteration_history = {}
         self.result = None
@@ -465,8 +441,7 @@ class GW:
         progress = progress_options(self, resume, progress_file, checkpoint_interval)
         if self.method not in {"g0w0", "evgw", "evgw0", "qsgw", "scgw"}:
             raise ValueError("GW method must be g0w0, evgw, evgw0, qsgw or scgw")
-        if self.ev_solver != "standard" and self.method not in {"evgw", "evgw0"}:
-            raise ValueError("ev_solver requires evGW or evGW0")
+        outer = evgw_options(self, initial_guess)
         check_steps(self.continuation_steps, self.continuation_method, self.continuation_eta)
         if self.continuation_steps and self.method not in {"evgw", "evgw0", "qsgw"}:
             raise ValueError("continuation_steps requires evGW, evGW0 or qsGW")
@@ -485,6 +460,8 @@ class GW:
             raise NotImplementedError("The imaginary-time CD grid supports restricted G0W0 and evGW methods")
         qp_solver = _validate_qp_controls(self.qp_solver, self.qp_policy, self.qp_scan,
                                           method=self.method, eta=self.eta)
+        _validate_drpa_rank(self.drpa_rank, selected=not self._conventional,
+                            solver=self.ev_solver if self.method in {"evgw", "evgw0"} else qp_solver)
         mf = self._scf
         signature=self._source_signature()
         result = getattr(mf, "scf_result", None)
@@ -559,7 +536,7 @@ class GW:
         g_window, occupied_window, virtual_window = (
             self.g_orbitals, self.screening_occupied, self.screening_virtual)
         if self.ev_solver == "adaptive":
-            driver = _adaptive_driver
+            driver = partial(_adaptive_driver, _compiled_ev)
         if self.method == "g0w0" or self._streamed_ri or self.ev_solver == "adaptive":
             nmo = result.mo_energy.shape[0]
             orbs = _requested_orbitals(orbs, nmo)
@@ -577,26 +554,26 @@ class GW:
                 nocc=nocc, orbs=orbs, g_orbitals=g_window, screening_occupied=occupied_window,
                 screening_virtual=virtual_window, nw=self.nw, v_mf=v_mf,
                 max_memory=self.max_memory, screening_config=self.screening_config,
-                retarded_config=self.retarded_config, reserved_bytes=extra+array_storage_bytes(
+                retarded_config=_width_layout(self.broadening, self.eta, self.retarded_config),
+                reserved_bytes=extra+array_storage_bytes(
                     result.fock_matrix, result.hcore_matrix, result.density_matrix))
         controls = dict(max_memory=self.max_memory, reserved_bytes=extra, v_mf_matrix=v_mf,
             screening_config=self.screening_config, retarded_config=self.retarded_config,
             iw_time_grid=self.iw_time_grid)
+        if self.drpa_rank is not None:
+            controls["drpa_rank"] = self.drpa_rank
         if self.method == "g0w0":
             use_default_screening = all(config is None for config in
                 (self.screening_config, self.retarded_config, self.iw_time_grid))
             controls.update(qp_solver=qp_solver, qp_policy=self.qp_policy, qp_scan=self.qp_scan,
-                resolvent_expansion=factors is not None and use_default_screening
+                resolvent_expansion=self.drpa_rank is None and factors is not None and use_default_screening
                 and not isinstance(qp_solver, SecularPath)
                 and _use_cpu_resolvent((result.mo_energy, result.mo_coeff, factors,
                     result.fock_matrix, result.hcore_matrix, result.density_matrix),
                     nmo=nmo, transitions=len(occupied_window)*len(virtual_window),
                     max_memory=self.max_memory, nw=self.nw, reserved_bytes=extra))
         else:
-            controls.update(max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
-                            update_w=self.method == "evgw")
-            if self.ev_solver != "standard":
-                controls["ev_solver"] = self.ev_solver
+            controls.update(outer)
             if self.continuation_steps:
                 controls.update(continuation_steps=self.continuation_steps,
                                 continuation_method=self.continuation_method,
@@ -628,10 +605,10 @@ class GW:
         self._dipole_ao = None
         return self.mo_energy
 
-    def run(self, orbs: Sequence[int] | None = None, *, resume=None, progress_file=None,
+    def run(self, orbs: Sequence[int] | None = None, *, initial_guess=None, resume=None, progress_file=None,
             checkpoint_interval=None) -> "GW":
-        """Resume or checkpoint the eager outer iteration with an absolute max_cycle budget."""
-        self.kernel(orbs, resume=resume, progress_file=progress_file,
+        """Optionally seed evGW with a full spectrum in matching orbital order."""
+        self.kernel(orbs, initial_guess=initial_guess, resume=resume, progress_file=progress_file,
                     checkpoint_interval=checkpoint_interval)
         return self
 

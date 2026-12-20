@@ -12,6 +12,7 @@ import jax.numpy as jnp
 from .._memory import DEFAULT_MAX_MEMORY_MB, array_device, workspace_bytes
 from ._graphical import graphical_root, grid_layout, grid_workspace
 from ._low_rank import drpa_eigh, projected_poles, reduced_size
+from .branches import _group_sum, _pole_bath
 
 
 class QPAnchor(NamedTuple):
@@ -29,7 +30,8 @@ class QPAnchor(NamedTuple):
 def _dominant(base, bath, group, vertices, *, panel_size=1):
     """Deflate repeated/dark poles. Retain their energies for isolation tests."""
     eps = jnp.finfo(base.dtype).eps
-    residues = jnp.zeros_like(bath).at[group].add(vertices**2)
+    squared = vertices**2
+    residues = _group_sum(squared, group)
     active = residues > 0
     # Pad with a finite exterior endpoint so that all shapes are static.
     total = residues.sum()
@@ -154,7 +156,7 @@ def _dominant(base, bath, group, vertices, *, panel_size=1):
     error = jnp.sqrt(weight)*jnp.hypot(x-base-jnp.dot(vertices, tail),
                                         jnp.linalg.norm(vertices-offsets*tail))
     valid = (regular & (separation > 1.e-8) & (gap > 1.e-10) & (error <= 1.e-10)
-             & ~jnp.any((vertices != 0) & (vertices**2 == 0)))
+             & ~jnp.any((vertices != 0) & (squared == 0)))
     return QPAnchor(jnp.where(valid, x, jnp.nan), weight, separation, gap,
                     error, valid, result[0].astype(jnp.int32), jnp.zeros_like(valid))
 
@@ -164,10 +166,11 @@ def _symmetric(left, right):
     return jnp.max(jnp.abs(left-right)) <= 128*jnp.finfo(left.dtype).eps*scale
 
 
-def anchor_workspace(size, naux, n_green, *, panel_size=1):
+def anchor_workspace(size, naux, n_green, *, panel_size=1, cached=False):
     """dRPA, vertices and bounded scratch for one orbital's interval tile."""
     bath = size*n_green
-    return 8*(8*size**2+4*size*naux+48*bath+(panel_size-1)*(8*bath+48))
+    eigensolve = 0 if cached else 8*size**2
+    return 8*(eigensolve+4*size*naux+48*bath+(panel_size-1)*(8*bath+48))
 
 
 def _panel_width(bath, spare):
@@ -178,8 +181,43 @@ def _panel_width(bath, spare):
     return min(128, bath, 1 << (lanes.bit_length()-1))
 
 
+def _full_spectrum(shared, channels, transition, graph, detached):
+    """Form or reuse the exact molecular dRPA spectral map."""
+    cached = shared.get("shifted", shared.get("anchor_frame"))
+    if transition is None:
+        gaps, panels = [], []
+        for e, ov, multiplicity in channels:
+            i, a = e if isinstance(e, tuple) else (e[:ov.shape[1]], e[ov.shape[1]:])
+            gap = (a[None, :]-i[:, None]).reshape(-1)
+            gaps.append(gap)
+            panels.append(ov.reshape(ov.shape[0], -1)*jnp.sqrt(2*multiplicity*gap))
+        d = jnp.concatenate(gaps)
+        t = jnp.concatenate(panels, axis=1)
+        # The real zero-width resolvent already contains the exact dRPA
+        # factorization. Its retarded (complex) partner cannot be reused.
+        model = shared.get("resolvent_data")
+        if cached is None and model is not None:
+            cached = model.get("factorization")
+    else:
+        d, v = transition["gap"], transition["matrix"]
+        t = 2*jnp.sqrt(d)
+    if cached is None:
+        matrix = jnp.diag(d**2)+(t.T@t if transition is None else t[:, None]*v*t)
+        values, vectors = drpa_eigh(matrix) if graph is not None else jnp.linalg.eigh(matrix)
+    else:
+        values, vectors = detached(cached.values), detached(cached.vectors)
+        # A shifted solve has a complex symmetric operator but retains
+        # the eigenvectors of the real dRPA matrix for preconditioning.
+        matrix = jax.lax.stop_gradient(cached.matrix)
+    omega = jnp.sqrt(values)
+    projection = vectors.T@t.T if transition is None else vectors.T*t
+    projection /= jnp.sqrt(2*omega)[:, None]
+    stable = jnp.all(d > 0) & jnp.all(values > 0) & _symmetric(matrix, matrix.T)
+    return omega, projection, stable
+
+
 def secular_anchor(base, shared, stacked, *, max_memory=DEFAULT_MAX_MEMORY_MB,
-                   graph=None, centers=None):
+                   graph=None, centers=None, rescan=None):
     """Prepare a zero- or finite-width anchor on the actual CD windows."""
     method = "graphical" if graph is not None else "secular"
     if shared.get("conjugate", False) or "q0" in shared:
@@ -209,11 +247,15 @@ def secular_anchor(base, shared, stacked, *, max_memory=DEFAULT_MAX_MEMORY_MB,
                         jnp.full_like(base, jnp.inf), jnp.zeros_like(base),
                         jnp.isfinite(base), jnp.zeros_like(base, dtype=jnp.int32),
                         jnp.zeros_like(base, dtype=bool))
+    reduced = shared.get("reduced") if graph is not None else None
+    if reduced is not None:
+        size = reduced.omega.size
     # Dense dRPA, projected transition vectors and linear bath scratch.
     plan = shared.get("execution_plan")
     resident = 0 if plan is None else plan.resident_bytes
     budget = max_memory if plan is None else plan.max_memory
-    required = anchor_workspace(size, left.shape[1], energy.size)
+    required = anchor_workspace(size, left.shape[1], energy.size,
+                                cached=reduced is not None or "shifted" in shared)
     if graph is not None:
         required += grid_workspace(graph[1], size*energy.size, base.size, graph[2])
     available = workspace_bytes(budget, resident_bytes=resident, device=array_device(base))
@@ -227,38 +269,13 @@ def secular_anchor(base, shared, stacked, *, max_memory=DEFAULT_MAX_MEMORY_MB,
                            (base, centers))
     panel_size = _panel_width(size*energy.size, available-required) if plan is not None else 1
     left, right, channels, transition = jax.tree.map(detached, (left, right, channels, transition))
-    cached = shared.get("shifted")
-    if transition is None:
-        gaps, panels = [], []
-        for e, ov, multiplicity in channels:
-            i, a = e if isinstance(e, tuple) else (e[:ov.shape[1]], e[ov.shape[1]:])
-            gap = (a[None, :]-i[:, None]).reshape(-1)
-            gaps.append(gap)
-            panels.append(ov.reshape(ov.shape[0], -1)*jnp.sqrt(2*multiplicity*gap))
-        d = jnp.concatenate(gaps)
-        t = jnp.concatenate(panels, axis=1)
-        # The real zero-width resolvent already contains the exact dRPA
-        # factorization. Its retarded (complex) partner cannot be reused.
-        model = shared.get("resolvent_data")
-        if cached is None and model is not None:
-            cached = model.get("factorization")
+    if reduced is None:
+        omega, projection, stable = _full_spectrum(shared, channels, transition, graph, detached)
     else:
-        d, v = transition["gap"], transition["matrix"]
-        t = 2*jnp.sqrt(d)
-    if cached is None:
-        matrix = jnp.diag(d**2)+(t.T@t if transition is None else t[:, None]*v*t)
-        values, vectors = drpa_eigh(matrix) if graph is not None else jnp.linalg.eigh(matrix)
-    else:
-        values, vectors = detached(cached.values), detached(cached.vectors)
-        # A shifted solve has a complex symmetric operator but retains
-        # the eigenvectors of the real dRPA matrix for preconditioning.
-        matrix = jax.lax.stop_gradient(cached.matrix)
-    omega = jnp.sqrt(values)
-    projection = vectors.T@t.T if transition is None else vectors.T*t
-    projection /= jnp.sqrt(2*omega)[:, None]
+        omega, projection = reduced.omega, reduced.projection
+        stable = jnp.all(jnp.isfinite(omega) & (omega > 0))
     sign = shared.get("occupation_sign", jnp.sign(energy-shared["ef"]))
-    bath = (energy+omega[:, None]*jax.lax.stop_gradient(sign)).reshape(-1)
-    stable = jnp.all(d > 0) & jnp.all(values > 0) & _symmetric(matrix, matrix.T)
+    bath = _pole_bath(energy, omega, jax.lax.stop_gradient(sign))
 
     if graph is not None:
         width = reduced_size(size)*energy.size
@@ -270,6 +287,17 @@ def secular_anchor(base, shared, stacked, *, max_memory=DEFAULT_MAX_MEMORY_MB,
             return projected_poles(evaluate, bath, (projection @ q).ravel(), width)
 
         inputs = base, centers, left, right
+        if rescan is not None:
+            # The new spectrum is common. Project and scan only unresolved rows.
+            previous, mask = rescan
+            indices = jnp.nonzero(mask, size=mask.size)[0]
+
+            def repair(k, result):
+                i = indices[k]
+                row = crossing(tuple(x[i] for x in inputs))
+                return jax.tree.map(lambda a, b: a.at[i].set(b), result, row)
+
+            return jax.lax.fori_loop(0, mask.sum(), repair, previous)
         group, panel = grid_layout(graph[1], bath.size, base.size,
                                    available-required if plan is not None else 0)
         if panel == 1:
@@ -284,7 +312,8 @@ def secular_anchor(base, shared, stacked, *, max_memory=DEFAULT_MAX_MEMORY_MB,
 
     order = jnp.argsort(bath)
     bath = bath[order]
-    # Map each repeated pole to its first occurrence.
+    # Exact deflation needs the original bath index, including the holes
+    # left by repeated poles. Compact eigenvalue labels would shift the gaps.
     start = jnp.concatenate((jnp.ones(1, dtype=bool), bath[1:] != bath[:-1]))
     group = jax.lax.cummax(jnp.where(start, jnp.arange(bath.size), 0))
     def one(args):

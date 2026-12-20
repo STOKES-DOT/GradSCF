@@ -11,18 +11,18 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .._subspace import complete_subspaces, solve_subspace_qp
 from ..evgw import _converged_result
 from ..qp import solve_quasiparticle_roots
 from ..types import GWResult
 from ...solvers.nonlinear import ScalarRootConfig, NonlinearConfig, iterate_eager
-from .query import _query_subspaces, _solve_subspace_qp
 from .source import (build_correlation, correlation_at, correlation_diagonal, hartree_exchange,
                      require_eager, validate_model)
 
 
 def _blocks(model, tolerance):
     nmo = model.energy.shape[-1]
-    return _query_subspaces(model.energy, np.arange(nmo), tolerance)
+    return complete_subspaces(model.energy, np.arange(nmo), tolerance)
 
 
 def _diagonal_functions(model, cache, k, groups, exchange):
@@ -126,7 +126,7 @@ def g0w0_model(model, *, nw=32, eta=1e-3, self_energy='matrix',
     groups = _blocks(model, gap_tol)
     for k in range(len(energy)):
         if self_energy == 'matrix':
-            out = _solve_subspace_qp(energy[k], exchange[k], model.reference_potential[k],
+            out = solve_subspace_qp(energy[k], exchange[k], model.reference_potential[k],
                 lambda omega: correlation_at(cache, k, omega), config=config,
                 occupied=jnp.arange(energy.shape[-1]) < model.nocc,
                 initial_guess=None if initial_guess is None else initial_guess[k])

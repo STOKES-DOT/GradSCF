@@ -171,3 +171,24 @@ def test_evgw_numerical_damping_preserves_outer_response(reference):
         results.append(jax.jit(lambda r: jax.jvp(values, (r,), (direction,)))(model.coordinates))
     for first, second in zip(results[0], results[1]):
         np.testing.assert_allclose(first, second, atol=3e-9, rtol=2e-8)
+
+
+def test_tracked_ev_branch_is_a_dynamic_seed_for_optics(reference):
+    model = MolecularGW(reference, method="evgw0", auxbasis="weigend", nw=24,
+                        ev_solver="adaptive", broadening="spectral", eta=.001)
+    start = model.coordinates
+    end = start + jnp.array([[0., 0., -.001], [0., 0., .001]])
+    path = model.track(start, end, max_shift=1.8e-5)
+    assert path.steps[-1].accepted and any(not s.accepted for s in path.steps)
+    assert model.qp_initial is None
+    config = bse.BSEConfig(tda=True, nroots=1, solver="dense")
+
+    @jax.jit
+    def evaluate(r, seed):
+        q, excited, _, _ = model.optical(r, config=config, initial_guess=seed)
+        return q.mo_energy, excited.excitation_energies, q.ev_iterations.predictor_steps
+
+    levels, omega, count = evaluate(end, path.result.mo_energy)
+    assert count == 1 and jnp.all(jnp.isfinite(omega))
+    np.testing.assert_allclose(levels, path.result.mo_energy, atol=1.e-9, rtol=0.)
+    assert model.qp_initial is None

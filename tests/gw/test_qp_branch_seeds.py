@@ -91,6 +91,18 @@ def test_equal_primary_weights_are_invalid():
     assert result.weight_gap[0] < 1e-13
 
 
+def test_host_cluster_centroid_and_dark_states_are_preserved():
+    # The zero-coupling pole at -2 joins the central level at -1.995.
+    # The host diagnostic includes both levels in the arithmetic centroid.
+    result = _module().pole_seeds(
+        np.array([-1.995, 0.]), np.array([-1., 1.]), 1, np.ones(1),
+        np.zeros((1, 2, 2)), orbs=(0,), gap_tol=.01)
+    assert not result.valid[0]
+    np.testing.assert_allclose(result.candidates.energies[0], [-1.9975, 2., np.nan, np.nan])
+    np.testing.assert_array_equal(result.candidates.sizes[0], [2, 1, 0, 0])
+    np.testing.assert_allclose(result.candidates.weights[0], [1., 0., 0., 0.])
+
+
 def test_dense_capacity_is_checked_before_solver(monkeypatch):
     module = _module()
     def unexpected(*args, **kwargs):

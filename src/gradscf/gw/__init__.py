@@ -37,7 +37,7 @@ References
 
 from __future__ import annotations
 
-from .branches import DominantPoleSeedResult, dominant_pole_seeds
+from .branches import DominantPoleSeedResult, dominant_pole_seeds, subspace_qp
 from .evgw import evgw_cd_restricted, evgw_cd_unrestricted
 from .evgw_seed import evgw_branch_seed
 from .freq import scaled_legendre_grid
@@ -62,6 +62,7 @@ from .self_energy import (
     sigma_cd,
 )
 from .types import GWResult
+from .tracking import track_evgw, EVPath, EVStep, TrackingError
 from .ugw import UGW
 from .ro import ROGWResult, ro_gw_from_integrals, rogw
 
@@ -72,6 +73,10 @@ __all__ = [
     'ro_gw_from_integrals',
     'rogw',
     'GWResult',
+    'track_evgw',
+    'EVPath',
+    'EVStep',
+    'TrackingError',
     'ReducedPropagator',
     'reduce_propagator',
     'spectral_moments',
@@ -80,6 +85,7 @@ __all__ = [
     'SecularPath',
     'DominantPoleSeedResult',
     'dominant_pole_seeds',
+    'subspace_qp',
     'RetardedConfig',
     'RetardedBatch',
     'g0w0_cd_restricted',

@@ -23,9 +23,9 @@ evGW0 for both references. W0 is fixed across the outer iteration but retains
 its parameter response, including dependence on the initial spectrum. Both
 paths reuse the static and imaginary-axis projections within a solve.
 The real-axis residue frequencies follow the current G poles.
-Both unrestricted spin channels currently
-require at least one occupied and one virtual orbital; empty/full spin
-channels are rejected before constructing a contour Fermi energy.
+An empty or full spin sector contributes no charge transitions.
+Its one-particle levels still respond to the other sector through W.
+Occupation gaps are checked separately within each mixed spin sector.
 
 For restricted qsGW, the differentiated variable is the upper triangle of
 a real symmetric effective Fock matrix in the fixed initial MO frame C0.
@@ -218,6 +218,70 @@ driver's convergence, masks and weights. Its solution carries the implicit
 response. A numerical seed provides no gradient.
 
 
+## External parameter continuation
+
+A geometry or model parameter changes the reference Hamiltonian. The
+[host tracker](api.md#tracking-an-evgw-branch-across-geometries-or-parameters)
+follows a line segment $p(t)=p_0+t(p_1-p_0)$, using the original
+molecular evGW₀ or evGW driver at each point. The state stored at
+an accepted point determines the next trial. Warm-started adaptive
+solves build the local inverse from the requested spectrum and omit the
+cold predictor, branch scans and promotion logic from their JAX trace.
+
+For each spin, form $M=C_0^T S_{01} C_1$ with the AO cross overlap.
+Maximize the sum of squared absolute overlaps over one-to-one assignments
+within the occupied and virtual sectors separately. The assignment
+$\pi(j)$ indexes the earlier frame for each trial orbital $j$. Check for
+competing assignments and changes to the requested windows. For a rotated
+multiplet, take the smallest singular value of the complete matched block.
+Joining the near-degenerate partitions from both frames also covers a
+split or merge. A scalar seed in a mixed block is permitted only when the
+spread in the diagonal QP corrections is within the gap tolerance and the
+weights are compatible. A general matrix cannot be transported from its
+diagonal alone. Well resolved signed permutations retain the individual
+corrections.
+
+For an isolated orbital the trial energy starts at
+
+$$
+E^{\rm seed}_{1j}=\epsilon^{\rm MF}_{1j}+
+  E^{\rm QP}_{0,\pi(j)}-\epsilon^{\rm MF}_{0,\pi(j)} .
+$$
+
+An optional `initial_tangent` reuses the starting response
+$\dot E_0 = -F_E^{-1} F_p (p_1-p_0)$ of the full QP spectrum. For a
+trial at fraction $t$ from the start, the predicted energy is
+$E^{\rm QP}_{0,\pi(j)}+t\dot E_{0,\pi(j)}$. The tracker rescales the
+same tangent on retries until the first step is accepted. It uses
+ordinary transport for mixed blocks, a prediction farther than
+`max_shift` from the ordinary seed, or an inverted occupation gap.
+Frozen orbitals follow the new mean field. All later steps, including
+the reverse solve, use ordinary transport. This keeps the return check
+independent of the predictor and avoids using a stale tangent.
+
+The test bounds the maximum change in $E^{\rm QP}-\epsilon^{\rm MF}$
+and the largest of $Z_1/Z_0$ and $Z_0/Z_1$ on all computed levels.
+Unrequested rows remain at the current mean-field values. The ordinary
+QP residual, convergence mask and positive partial slope are required.
+The optional return check transports the candidate corrections back to
+the last accepted frame, solves that frame again, and requires a maximum
+QP energy difference of at most eight times the requested residual
+tolerance. The checker reuses the reference inputs for the return solve.
+An unsuccessful step is bisected. Neither its energy vector nor its
+permutation can replace the accepted state.
+
+The checks are local. A reversible step does not prove branch uniqueness,
+and an inverse slope can exceed unity at finite broadening. A small step
+can still change the solution. Report sensitivity to step size and the
+window choices. At a fold or an unresolved orbital assignment the path
+can fail explicitly. Use the final numerical energy only as a stopped
+seed for a fresh differentiable endpoint evaluation. The implicit
+Jacobian still includes the response of the active Green and screening
+levels, including the reference W₀ response. Canonical orbital
+differentiation in the geometry adapter still requires isolated
+eigenpairs. The tracker provides no derivative for an arbitrary basis
+inside an exactly degenerate subspace.
+
 ## Optional continuation in correlation strength
 
 Use `continuation_steps=N` on restricted evGW, evGW0 or qsGW array
@@ -354,26 +418,74 @@ four-center route accepts packed ERIs, a full ERI or a native direct basis.
 
 ## Adaptive evGW prediction and correction
 
-For a real restricted reference, `ev_solver="adaptive"` prepares the
-bare transition matrix and the ordered couplings to requested orbital pairs.
+For real molecular references, `ev_solver="adaptive"` prepares the bare
+transition matrix and the ordered couplings to requested orbital pairs.
 Let the transition gaps be d, the transition interaction V and the pair
 vertices C. Diagonalize the real dRPA matrix
 `diag(d²) + 4 sqrt(d) V sqrt(d)` to obtain modes Ω and form squared
 couplings from `U.T @ (2 sqrt(d) C)` divided by `2 Ω`. The predictor reuses
 these for evGW0 and refreshes them for evGW.
 
+For UHF and UKS the predictor joins α and β charge transitions, in that
+order. Scale each spin OV vertex by $1/\sqrt{2}$ before applying the
+restricted dRPA expression. The four-center U driver already folds the
+same multiplicity into its transition matrix and pair vertices. Each
+external level contracts only its own spin's G poles. The numerical
+solver packs the two energy vectors into one state, checks occupied
+and virtual labels independently, and restores the original spin and
+orbital indices in the response. Only the restricted outer predictor
+accepts a rank sequence.
+
+With a rank tuple each predictor starts independently from the same
+mean-field spectrum. A supplied initial guess conflicts with that check.
+Skip a pair of CD corrections when the predicted spectra differ in max
+norm by more than max(2η, 8 tol). Otherwise both physical solves must
+converge and their corrected spectra must agree within 8 tol in Ha.
+Reuse the higher-rank correction for the next comparison if needed.
+The final full rank, when explicitly included, needs only its own
+converged physical solve. Exhausting the sequence without agreement
+raises an error before a usable response can be returned. The error
+can report predictor drift or endpoint disagreement even when the
+individual residuals are small. Never mix levels from distinct solutions.
+The accepted endpoint gets one implicit response. The iteration counters
+sum all attempted ranks, and the reported initial residual belongs to
+the last correction. Each attempt has the existing per-rank limits.
+
+For a cold start, the molecular predictor uses the same adjacent-gap
+partition as the periodic matrix selector. Group only complete requested
+clusters from one spin and one occupation sector. The reference gap
+threshold is 1e−6 Ha and the range of the static diagonal
+$\varepsilon+\Delta v$ within the group must also be at most 1e−6 Ha.
+A resolved static splitting, a partial selection or a warm start keeps
+the individual equations. These cutoffs are numerical heuristics for
+seed generation and do not identify a molecular symmetry group.
+
+For a group of size d the predictor contracts the normalized trace.
+It averages the diagonal self-energies and their derivatives. In the
+local peak scan it averages their squared vertices, evaluating each
+group once. Members share a numerical trial, while each Green line
+and spin contributes separately to screening. In the single-width
+model the individual pole equations resume once their maximum residual
+is below 0.05η. The final CD solve and its implicit response always use
+the original individual equations. The result can therefore have
+genuine splittings. The diagnostic [matrix Dyson solve](QP_SOLVERS.md#frequency-clusters-in-the-projected-dyson-equation)
+retains off-diagonal self-energies when supplied with explicit signed poles.
+
 Start with up to eight on-shell evaluations at the requested η. Form a
 trial with 70% of the raw residual and use the unmixed residual for DIIS.
 Reset the history on runaway extrapolation and keep the best tested
 spectrum with a positive gap. The ordering follows the on-shell updates
-in MOLGW 3.4 (`m_selfenergy_evaluation.f90`). The bounded history and
-safeguards are local choices. This stage uses the predictor budget.
+in [MOLGW's EVSC path](https://github.com/molgw/molgw/blob/7d5174ec37eeac8f23811ecd16472c6efde175d1/src/m_selfenergy_evaluation.f90#L579-L606).
+Its [screening loop](https://github.com/molgw/molgw/blob/7d5174ec37eeac8f23811ecd16472c6efde175d1/src/m_selfenergy_evaluation.f90#L161-L224)
+distinguishes fixed and updated W. The bounded history and safeguards
+are local choices. This stage uses the predictor budget.
 An explicit warm start bypasses it.
 
-Next, the approximate self-energy
-is a sum of real terms `r s / (s² + (2 eta)²)`, where s is the external
-energy minus the intermediate G energy and signed mode energy. This
-width is a numerical estimate only. It differs from the actual CD kernel.
+The predictor uses real terms of the form `r y / (y² + width²)`, with
+y the external energy minus the intermediate G level and signed mode
+energy. The original CD model uses a predictor width of 2η to estimate
+the resonant denominator. For `broadening="spectral"` the predictor uses
+η, consistent with the single-width pole sum below.
 
 The coupled predictor includes the changes in both the external
 frequency and the G poles. Its approximate Jacobian omits changes of W.
@@ -384,9 +496,96 @@ A near-zero residual with invalid slope triggers an earlier search.
 These finite searches offer no guarantee of a unique or globally
 dominant branch. They never remove levels from propagation or screening.
 
+A converged cold predictor reviews weak levels (estimated Z ≤ 0.5)
+over ±0.45 Ha. The local scan brackets positive-slope crossings and
+bisects when a Newton step would leave its bracket. A peak separated
+by more than the predictor width and carrying at least a quarter of the
+incumbent weight can set `ev_iterations.competing`. Warm starts, strong
+peaks and exhausted predictors can bypass the scan.
+
+The solver considers one joint retry for the four largest relative
+weight gains above 5%, retaining ties at the cutoff. Each complete
+group occupies one slot and uses its mean slope. The solver excludes
+candidates with formal Z > 1 from this automatic step. The predictor
+has up to 16 remaining sweeps for the retry, within its original cap.
+If convergence or a proposed weight improvement is lost, the solver
+restores the entire original prediction and Jacobian. These heuristic
+thresholds apply only to numerical initialization. The physical
+equation is checked on every requested level. Finite-width inverse
+slopes can exceed one and do not define probabilities.
+
+#### Isolated multiplet review
+
+A simultaneous retry can move several Green poles at once. Even when
+the equations converge, the strongest peak of one multiplet may move
+or the entire trial may fail on a different orbital. After that retry,
+the solver may revisit the weakest affected complete multiplet with
+estimated $Z\leq 0.5$. A single block of two to nine orbitals is eligible.
+Larger groups keep the joint trace prediction. The extra trial uses up
+to 16 sweeps within the same overall predictor cap. A warm start skips
+both searches.
+
+For this last comparison let $A$ be the static predictor block, $D$
+the real diagonal matrix of bath energies and $V$ the signed couplings
+to its $d$ target orbitals. The predictor uses the static trace mean times
+the identity for $A$. Define
+
+$$
+H=\begin{pmatrix} A&V^\top\\V&D \end{pmatrix},\qquad
+G_{\mathcal D}(z)=
+[zI-A-V^\top(zI-D)^{-1}V]^{-1}.
+$$
+
+A spectrally isolated group of poles $I$ carries the central projector
+weight $\operatorname{Tr}(P_{\mathcal D}P_I)$. For a complete partition
+the weights sum to $d$. A dense arrowhead is unnecessary. At the mean
+cluster energy $c$, use the normalized smooth score
+
+$$
+m_h(c)=-\frac{h}{d}\operatorname{Im}\operatorname{Tr}G_{\mathcal D}(c+ih)
+=\frac{1}{d}\sum_\lambda \operatorname{Tr}(P_{\mathcal D}P_\lambda)
+  \frac{h^2}{(c-\lambda)^2+h^2}.
+$$
+
+The score lies in $[0,1]$ and is invariant to a common orthogonal
+rotation of the central block and its vertices. Squaring the couplings
+before constructing the small matrix would lose off-diagonal terms.
+The predictor streams at most nine signed columns, then solves one
+small complex system. It uses $h=2\eta$ in spectral mode and $4\eta$
+for the original CD predictor. These windows are numerical choices.
+Overlapping windows cannot be summed as independent pole probabilities.
+
+Evaluate each converged predictor with its own current G and W. The
+extra branch must improve the score by more than a relative $10^{-6}$
+and increase the candidate's local weight. Reject the whole move if
+any other group slope increases by a factor greater than 1.05. A
+rejected move restores the previous spectrum and Jacobian. A gain is
+local to the chosen window, and nearby satellites can reverse the ranking
+at a larger width. The final physical CD equation remains unchanged.
+
 The predictor supplies a starting spectrum and inverse approximation H.
-Physical corrections use one CD residual per trial with the original
-width, static subtraction, occupation cut and all requested G/W feedback.
+Physical corrections use one CD residual per trial with the selected
+width convention and all requested G/W feedback.
+Use the requested damping for large corrections and release it for a
+decreasing residual with a proposed step smaller than η. The step cap
+is 0.05 Ha. If the residual retains at least 80% of its previous maximum,
+or at the first nonconverged warm-start step, refresh up to four columns
+whose residual exceeds 10% of the largest requested residual.
+
+For the exact CD Jacobian $J$, coordinate columns $E$ of the selected
+levels and approximate inverse $H$, the small block update is
+
+$$
+H' = H - (HJE-E)(E^\mathsf{T}HJE)^{-1}E^\mathsf{T}H.
+$$
+
+This is the inverse of the approximate Jacobian with those columns
+replaced by exact JVPs, when both inverses exist. In particular
+$H'JE=E$. The small solve accounts for coupling through the other
+levels. No physical orbital is dropped. Keep H if the update is
+nonfinite or fails the block residual check. JVPs run one direction
+at a time and are additional work outside the CD trial count.
+
 For a displacement s and residual change y the inverse secant update is
 `H ← H + (s − Hy) yᵀ/(yᵀy)`. Skip numerically unresolved changes. Frozen
 rows remain tied to the reference. A final CD evaluation checks the
@@ -394,9 +593,101 @@ actual residual and each requested partial QP slope. The stopped inverse
 can precondition the implicit response. Both the forward and transposed
 linear equations retain their full physical Jacobian.
 
-For t transitions, p targets, g G poles and n levels the main predictor
-arrays scale as O(t² + t p g + n²). A dense dRPA diagonalization costs
-O(t³). This is a bounded option for difficult molecular spectra. It is
-not a low-scaling large-system approximation. See [the API](api.md) for
+### Single-width molecular contour
+
+With `broadening="spectral"`, use one width η in the time-ordered pole
+denominator. For each intermediate level, let s be −1 for occupied
+and +1 for virtual, x = ω − εₘ and z = x + i s η. Suppress pair labels
+and use the correlation part of the screened interaction.
+
+$$
+\Sigma_s(x)=\frac{s}{2}W^c(z) -
+\frac{z}{\pi}\int_0^\infty
+\frac{W^c(i\nu)-W^c(z)}{\nu^2+z^2}\,d\nu.
+$$
+
+For a term $W^c(z)=2\Omega A/(z^2-\Omega^2)$ the numerator cancels
+the Green denominator. Integrating the remaining Lorentzian gives
+$A/(z-s\Omega)$, including at x = 0. Since W is even, evaluate W at
+$s x+i\eta$ on the upper half-plane with real transition gaps.
+When a Legendre frequency lies within 0.1η/nw of η, rescale all nodes
+and weights by 1+1/nw to avoid a removable 0/0. Check grid convergence
+for the requested accuracy. The original CD convention treats the
+imaginary integral with static subtraction and places 2iη in the
+resonant polarizability denominator. Changing η alone does not convert
+one convention into the other.
+
+For up to 512 transitions and enough transfers, the memory planner can
+use a shared shifted solve for the single-width model. The real dRPA
+basis preconditions the solve. The live matrix includes all requested
+transitions and the implicit derivative follows the full operator.
+Projected rank requests bypass this extra diagonalization. Larger
+systems retain bounded RI or four-center panels.
+
+### Reusing the discrete contour in checked tracking steps
+
+For a warm spectral trial, the same on-shell calculation is needed
+several times during one step. Let the real charge dRPA operator have
+eigenvalues $\lambda_l$ and let $C_{l,pm}$ be the projected vertices
+including the transition-gap factors, before pole normalization.
+With the actual quadrature nodes and weights define
+
+$$
+q_l=\sum_j\frac{w_j/\pi}{\nu_j^2+\lambda_l},\qquad
+\Sigma_{pm}=\sum_l C_{l,pm}^2
+  \frac{s_m/2+zq_l}{z^2-\lambda_l}.
+$$
+
+This follows by cancelling $\nu_j^2+z^2$ in each divided difference
+of the single-width subtraction above. It preserves the finite grid,
+even when $q_l$ differs from $1/(2\sqrt{\lambda_l})$. One charge
+frame serves both spins. The evGW₀ frame is fixed during each solve.
+evGW recomputes it as the screening energies change.
+
+During inverse updates the solver linearizes this equation once and
+applies it to the selected directions in sequence. In a fixed eigenbasis,
+the derivative of the integrated resolvent at fixed grid is
+
+$$
+(dQ)_{lk}=-(dM)_{lk}\sum_j
+\frac{w_j/\pi}{(\nu_j^2+\lambda_l)(\nu_j^2+\lambda_k)}.
+$$
+
+This includes off-diagonal perturbations within a degenerate block.
+The shifted contraction uses the existing implicit linear solve. This
+first-order rule is local to the stopped numerical trajectory. The
+original CD driver verifies the final residual and slopes and supplies
+the live implicit response for downstream quantities.
+
+Only trials and their independent return checks can use this optimization.
+The starting solve and unchecked paths keep their original algorithm.
+The fast path requires direct quadrature, a full, unstreamed transition
+representation, at most 512 transitions and at least as many target–G
+pairs as transitions. The workspace check reserves the usual solver
+budget and limits the additional estimate to 128 MiB. When the whole
+complex contraction does not fit, try 2, 4 or 8 equal panels of orbital
+pairs. The real spectral frame stays resident. Checkpointing each panel
+bounds the complex intermediates for Jacobian actions. If no panel fits,
+or if the representation is projected or streamed, the ordinary
+correction path remains active. Reordering
+floating-point sums can affect the convergence basin of a trial near a
+pole. Both forward and return tests still run and failed intervals are
+subdivided.
+
+### Predictor memory
+
+For t transitions, p targets, g G poles and n levels the fully projected
+predictor uses O(t² + t p g + n²) storage. For RI, if the estimated live
+target intermediates exceed 128 MiB, first form the common map
+`(U.T * (2 sqrt(d))) @ B_ov.T` and apply it to one target's ordered
+vertices at a time. Only a flagged target needs its weights again during
+a local repair. With q auxiliary functions, storage including the input
+vertices scales as O(t² + t q + q p g + t g + n²). The predictor releases
+its scratch before the CD correction. The full dRPA diagonalization
+costs O(t³). With [projected dRPA](QP_SOLVERS.md#projected-drpa-prediction),
+the solver instead builds a shared r-mode map, updates it with W in evGW,
+and reuses it for fixed W in evGW₀. The state, inverse update and physical
+response still include the requested Green and screening windows. A projected
+predictor can select another self-consistent branch. See [the API](api.md) for
 solver limits, warm starts and the distinction between adaptive
 single-shot and self-consistent calculations.

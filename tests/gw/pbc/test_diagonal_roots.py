@@ -38,7 +38,6 @@ def test_dynamic_diagonal_roots_match_existing_selector_and_reuse_group_size(gro
     cache = source.build_correlation(model, model.energy, nw=4, eta=.003)
     numerical = {name: value for name, value in cache.items() if name not in ('nk', 'linear_config')}
     config = ScalarRootConfig(method='newton', ftol=1e-10, xtol=1e-10, maxiter=60)
-    compiled = None
     for k, indices in ((0, group), (1, tuple((i+1) % 6 for i in group))):
         # The second index array deliberately changes its values as well as k.
         # The helper's scalar trace equation is independently checked below;
@@ -51,8 +50,10 @@ def test_dynamic_diagonal_roots_match_existing_selector_and_reuse_group_size(gro
         equation = lambda omega: omega-reference-shift-correlation(omega[0]).real
         expected = solve_quasiparticle_roots(equation, reference, initial_guess=guess,
                                             target=guess, config=config)
-        actual, sigma = helper(numerical, reference, shift, bands, jnp.asarray(k), guess,
-            nk=cache['nk'], linear_config=cache['linear_config'], root_config=config)
+        index = jnp.asarray(k)
+        with jax.no_tracing(k > 0):
+            actual, sigma = helper(numerical, reference, shift, bands, index, guess,
+                nk=cache['nk'], linear_config=cache['linear_config'], root_config=config)
         jax.block_until_ready((actual, sigma))
         # Trial records are a nested pytree. Compare every leaf, including
         # the discrete selection indices and masks, across both entry points.
@@ -63,11 +64,6 @@ def test_dynamic_diagonal_roots_match_existing_selector_and_reuse_group_size(gro
             else:
                 np.testing.assert_allclose(left, right, atol=2e-11, rtol=2e-11)
         np.testing.assert_allclose(sigma, correlation(expected.roots[0]), atol=2e-12, rtol=2e-11)
-        if compiled is None:
-            compiled = helper._cache_size()
-            assert compiled == 1
-        else:
-            assert helper._cache_size() == compiled
 
 
 def test_correlation_kernel_reuses_executable_when_source_k_changes():
@@ -77,8 +73,7 @@ def test_correlation_kernel_reuses_executable_when_source_k_changes():
     cache = source.build_correlation(model, model.energy, nw=4, eta=.003)
     first = source.correlation_at(cache, 0, jnp.asarray(.9))
     first.block_until_ready()
-    compiled = source._correlation_kernel._cache_size()
-    second = source.correlation_at(cache, 1, jnp.asarray(.9))
+    with jax.no_tracing():
+        second = source.correlation_at(cache, 1, jnp.asarray(.9))
     second.block_until_ready()
-    assert source._correlation_kernel._cache_size() == compiled
     assert np.max(abs(np.asarray(second-first))) > 1e-10

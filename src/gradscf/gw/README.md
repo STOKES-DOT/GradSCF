@@ -35,12 +35,13 @@ frequencies still move with G.
 
 ### Adaptive eigenvalue iteration
 
-For a difficult restricted spectrum, try
-`gw.GW(mf, method="evgw", ev_solver="adaptive", max_cycle=100, conv_tol=1e-9)`.
-Choose RI or four-center integrals as below. The result records predictor
-and CD step counts in `ev_iterations`. The solver can select a different
-physical branch. Compare the orbital spectrum and downstream properties
-before attributing any speed difference to numerical efficiency. See the
+For a difficult spectrum, set `ev_solver="adaptive"` on `gw.GW` or
+`gw.UGW` with `method="evgw"` or `method="evgw0"`. Choose RI or four-center
+integrals as below. Both paths use one coupled correction and record
+predictor steps, CD evaluations and possible competing peaks in
+`result.ev_iterations`. The default remains `"standard"`. Positive slopes
+and small residuals can occur on several branches. Compare the spectra
+and downstream properties when assessing speed. See the
 [algorithm and response](OUTER_RESPONSE.md#adaptive-evgw-prediction-and-correction).
 
 ### Outer iteration records
@@ -261,24 +262,33 @@ action across all diagonal poles. The memory planner first checks that
 the block fits. The imaginary-axis static subtraction is separate and
 retains its original convention. Derivatives with respect to independent
 external frequencies still use the original probes. There is no grouping
-by numerical proximity and no cache across changes to G, W or geometry.
+by numerical proximity. Only quantities independent of the changed
+spectrum can be reused. An evGW₀ calculation can retain the original
+screening frame and its derivatives while updating G.
 
 The restarted Krylov solver uses the shared implicit response rules. Its
 runtime depends on the pole frequency, the gap, the number of right-hand
-sides and the hardware. The dense solver remains the default.
+sides and the hardware. Explicit GMRES settings take priority over the
+automatic real-axis solver choice.
 
 ### Bounded retarded panels
 
 Pass `retarded_config=gw.RetardedBatch(size=8)` to restricted
 `g0w0_cd_restricted`, `evgw_cd_restricted` or `qsgw_cd_restricted`.
-The same control is available to the restricted GW facade. This selects
-dense panels on the real axis. It is independent of the imaginary-axis solver
-and replaces GMRES on the retarded path. The default is unchanged.
+The same control is available to the restricted GW facade. The requested
+width limits concurrent dense retarded solves. Within a dense tile, equal
+frequencies share one LU factorization. Large real RI calculations can
+instead share a static preconditioner across independent complex solves.
+The [shared solvers](QP_SOLVERS.md#shared-frequency-solves) plan the vector
+width separately and repair at most one frequency at a time. The planner
+uses dimensions and working memory rather than observed device timings.
 
-The solver orders active transfers and processes at most the requested
-number per tile. The memory planner can reduce the width. Equal frequencies
-within a tile share one LU factorization. Each distinct frequency keeps its
-own dielectric matrix. No rounding or interpolation is used. A shared
+On the imaginary axis a real direct sweep with at least twice as many RHS
+as auxiliary functions can solve for the correlation matrix once per
+frequency and apply it to orbital panels. This uses the same physical
+dielectric for all RHS, including both spins in UGW.
+
+The solver orders active transfers without rounding or interpolation. A shared
 numerical solve sits inside `custom_linear_solve`. Its live operator keeps
 the derivative of every transfer, including at equal values with different
 tangents. Empty tiles are skipped. Static subtraction and the separate
