@@ -10,6 +10,10 @@ import jax
 import jax.numpy as jnp
 
 
+# Cap each orbital's 65-point slabs at 24.375 MiB of FP64 values.
+_BATH_CHUNK = 48 * 1024
+
+
 class GraphicalRoots(NamedTuple):
     """Stopped grid estimates, ordered by decreasing positive grid weight."""
     energies: jax.Array
@@ -47,21 +51,66 @@ def diagnostic_bytes(targets, keep):
     return 8*targets*(3*keep+8)
 
 
+def _tile_bytes(bath_size, panel=1):
+    # Eight live FP64 intermediates for 65 fine nodes or 32 bound pairs.
+    return 8*8*65*min(_BATH_CHUNK, panel*bath_size)
+
+
 def grid_workspace(points, bath_size, targets, keep):
-    """One orbital's bounded tiles, crossing buffers and retained diagnostics."""
-    return 8*(14*points + 8*65*bath_size) + diagnostic_bytes(targets, keep)
+    """One orbital's residue vector, bounded tiles, crossings and diagnostics."""
+    return 8*(14*points+bath_size) + _tile_bytes(bath_size) + diagnostic_bytes(targets, keep)
 
 
 def grid_layout(points, bath_size, targets, spare_bytes):
     """Fit orbital groups and parallel frequency tiles in spare device memory."""
-    # The caller has already reserved a single orbital with one tile.
-    # Limit extra scratch even when a large memory budget is available.
+    # The caller has reserved one orbital with one tile. Additional orbital
+    # rows need projected vertices, compaction arrays and their own residues.
     budget = min(spare_bytes, 1 << 30)
+    if budget <= 0:
+        return 1, 1
+    row = 8*(14*points+8*bath_size)
     for group, panel in ((4, 4), (2, 4), (2, 2), (1, 4), (1, 2)):
-        extra = 8*((group-1)*14*points + (group*panel-1)*8*65*bath_size)
+        extra = (group-1)*row + group*_tile_bytes(bath_size, panel)-_tile_bytes(bath_size)
         if group <= targets and extra <= budget:
             return group, panel
     return 1, 1
+
+
+def _bath_sum(contract, bath, residues, panel):
+    """Sum each pole exactly once. Parallel tiles share the scratch cap."""
+    width = max(1, _BATH_CHUNK//panel)
+    if bath.size <= width:
+        return contract(bath, residues)
+
+    # Process a possibly short prefix first, then only full slices. No
+    # padded copy or overlapping endpoint appears in the accumulated sum.
+    blocks = (bath.size-1)//width
+    prefix = bath.size-blocks*width
+
+    def add(k, total):
+        start = prefix+k*width
+        d = jax.lax.dynamic_slice_in_dim(bath, start, width)
+        r = jax.lax.dynamic_slice_in_dim(residues, start, width)
+        return total+contract(d, r)
+
+    first = contract(bath[:prefix], residues[:prefix])
+    return jax.lax.fori_loop(0, blocks, add, first)
+
+
+def upward_crossings(lo, hi, last):
+    """Assign an exact zero to its right interval, except at the upper edge."""
+    hit = ((lo <= 0.) & (hi > 0.)) | ((lo < 0.) & (hi == 0.) & last)
+    return hit & jnp.isfinite(lo) & jnp.isfinite(hi)
+
+
+def crossing_estimates(w, f, step, last):
+    """Estimate the frequency and inverse slope of each upward crossing."""
+    lo, hi = f[:-1], f[1:]
+    hit = upward_crossings(lo, hi, last)
+    z = step/jnp.where(hit, hi-lo, 1.)
+    root = w[:-1]-lo*z
+    ok = hit & jnp.isfinite(z) & (z >= 1.e-5) & jnp.isfinite(root)
+    return jnp.where(ok, z, 0.), jnp.where(ok, root, 0.)
 
 
 def graphical_root(base, center, bath, vertices, eta, options, *, panel=1):
@@ -76,6 +125,7 @@ def graphical_root(base, center, bath, vertices, eta, options, *, panel=1):
     step = 2*half/(points-1)
     width = min(64, points-1)
     n = (points-2)//width+1
+    panel = min(panel, n)
     offsets = jnp.arange(n, dtype=jnp.int32)*width
     r = vertices**2
     regular = (jnp.isfinite(eta) & (eta > 0.) & jnp.isfinite(base)
@@ -92,16 +142,38 @@ def graphical_root(base, center, bath, vertices, eta, options, *, panel=1):
     guard = (128+4*bath.size)*jnp.finfo(base.dtype).eps*(
         1+abs(center)+half+abs(base)+r.sum()/(2*eta))
 
-    def possible(index):
-        lo, hi = grid(index), grid(jnp.minimum(index+width, points-1))
-        a, b = lo-bath, hi-bath
-        fa, fb = kernel(a), kernel(b)
-        lower = jnp.where((a <= -eta) & (-eta <= b), -.5/eta, jnp.minimum(fa, fb))
-        upper = jnp.where((a <= eta) & (eta <= b), .5/eta, jnp.maximum(fa, fb))
-        return regular & (lo-base-r@upper <= guard) & (hi-base-r@lower >= -guard)
+    def possible(index, span=width, margin=guard):
+        lo, hi = grid(index), grid(jnp.minimum(index+span, points-1))
 
-    active = jax.lax.map(possible, offsets, batch_size=min(32*panel, n))
-    panel = min(panel, n)
+        def bounds(d, weights):
+            a, b = lo-d, hi-d
+            fa, fb = kernel(a), kernel(b)
+            lower = jnp.where((a <= -eta) & (-eta <= b), -.5/eta, jnp.minimum(fa, fb))
+            upper = jnp.where((a <= eta) & (eta <= b), .5/eta, jnp.maximum(fa, fb))
+            return jnp.stack((weights@lower, weights@upper))
+
+        lower, upper = _bath_sum(bounds, bath, r, panel)
+        return regular & (lo-base-upper <= margin) & (hi-base-lower >= -margin)
+
+    if bath.size <= _BATH_CHUNK or n < 32:
+        active = jax.lax.map(possible, offsets, batch_size=min(32*panel, n))
+    else:
+        # A parent interval contains every child's Lorentzian range. Widen
+        # the parent guard for roundoff and refine only surviving groups.
+        group = 16
+        parents = offsets[::group]
+        coarse = jax.lax.map(lambda i: possible(i, group*width, 2*guard),
+                             parents, batch_size=min(32*panel, parents.size))
+        live = jnp.nonzero(coarse, size=parents.size)[0]
+
+        def refine(k, flags):
+            index = live[k]
+            child = jnp.minimum(index*group+jnp.arange(group), n-1)
+            return flags.at[index].set(jax.vmap(possible)(offsets[child]))
+
+        flags = jnp.zeros((parents.size, group), dtype=bool)
+        active = jax.lax.fori_loop(0, coarse.sum(), refine, flags).ravel()[:n]
+
     # Compact only tile indices. A padded index n is dropped by the
     # scatter, so a partial final batch cannot overwrite a real crossing.
     padded = ((n+panel-1)//panel)*panel
@@ -111,16 +183,9 @@ def graphical_root(base, center, bath, vertices, eta, options, *, panel=1):
     def samples(tile):
         index = tile*width+jnp.arange(width+1)
         w = grid(index)
-        f = w-base-kernel(w[:, None]-bath)@r
-        lo, hi = f[:-1], f[1:]
-        # Assign a grid-point zero to its right interval, except at the
-        # closed upper boundary. Keep one representative of each hit.
-        hit = ((lo <= 0.) & (hi > 0.)) | ((lo < 0.) & (hi == 0.) & (index[1:] == points-1))
-        hit &= (index[1:] < points) & jnp.isfinite(lo) & jnp.isfinite(hi)
-        z = step/jnp.where(hit, hi-lo, 1.)
-        root = w[:-1]-lo*z
-        ok = hit & jnp.isfinite(z) & (z >= 1.e-5) & jnp.isfinite(root)
-        return jnp.where(ok, z, 0.), jnp.where(ok, root, 0.)
+        f = w-base-_bath_sum(lambda d, v: kernel(w[:, None]-d)@v, bath, r, panel)
+        f = jnp.where(index < points, f, jnp.nan)
+        return crossing_estimates(w, f, step, index[1:] == points-1)
 
     def evaluate(k, tables):
         tiles = ids[k]

@@ -53,8 +53,12 @@ tile indices. For CUDA runs with a memory plan, available workspace
 allows up to four orbitals and four frequency tiles per orbital to run
 in parallel. Each tile covers at most 64 grid intervals.
 A partial batch is padded and its extra entries are ignored. The CPU
-path visits one orbital and one tile at a time. Both avoid a full
-grid-by-bath matrix. The dense dRPA eigensystem still limits system size.
+path visits one orbital and one tile at a time. For long pole lists,
+bound groups of 16 tiles first. Both bounds and grid samples stream the
+entire pole list in chunks of up to 49,152 entries across parallel tiles.
+Only a certified exclusion can discard an interval. Near a tie, addition
+order can affect the final floating-point comparison. By default the
+graphical predictor uses the complete real dRPA spectrum.
 
 Inspect `result.qp_graphical` in original MO order. `count` counts
 eligible crossings before truncation. `intervals_scanned` counts
@@ -77,6 +81,177 @@ The interpolated grid and its weights are stopped diagnostics.
 Implicit derivatives use the accepted CD equation at the requested
 width. Compare against MOLGW separately at the grid and CD stages.
 A change of branch can invalidate a finite-difference derivative.
+
+### Projected dRPA prediction
+
+`drpa_rank=r` is an experimental, static upper bound on the number of
+**predictor** poles per internal Green level. It applies to real molecular
+RI graphical G₀W₀ (R/U) and adaptive evGW₀/evGW (R). The default
+`None` or a bound at least as large as the transition count uses the full
+spectrum. An increasing tuple requests a [rank check](#checked-rank-sequences).
+The driver records the single rank or sequence in `result.drpa_rank` and
+returns `None` there for the default full calculation.
+
+Let the real charge vertex $T$ have $q$ auxiliary rows and $t$ transition
+columns. Scale each spin block by $\sqrt{2s\Delta}$ with $s=2$ for R and
+$s=1$ per U spin. For $D=\mathrm{diag}(\Delta^2)$ and orthonormal $Q$
+with $r<t$ columns the search uses
+
+$$
+A=D+T^\mathsf{T}T,\quad
+H=Q^\mathsf{T}DQ+(TQ)^\mathsf{T}(TQ),\quad
+HU=U\Omega^2,\quad
+L=(2\Omega)^{-1/2}U^\mathsf{T}(TQ)^\mathsf{T}.
+$$
+
+The only dense eigensolve for this predictor is $r\times r$. It uses
+the same positive-residue contractions $|(Lb)_{j}|^2$ and pole signs as
+the full search. The basis depends on the requested rank.
+
+| Rank range | Subspace | Property in exact arithmetic |
+|---|---|---|
+| $r<q$ | Two applications of $S=(T/\Delta)^\mathsf{T}(T/\Delta)$ to a fixed Gaussian sketch (seed 0), with intermediate QR, final row scaling by $1/\Delta$ and thin QR | Static response is approximate |
+| $q\le r<2q$ | Include the lowest $r-q$ bare gap directions. On the remaining rows use a thin QR of $D^{-1}T^\mathsf{T}$ | Static response is preserved |
+| $2q\le r<3q$ | Keep $r-2q$ low gaps and use both $D^{-1}T^\mathsf{T}$ and $T^\mathsf{T}$ on the remaining rows | Static response and the leading high-frequency moment are preserved |
+| $3q\le r<t$ | Write $r=mq+k$. Keep $k$ low gaps, both endpoint blocks and $m-2$ shifted inverse blocks | Also interpolates the transfer and its first derivative at the chosen imaginary frequencies |
+
+The first exact identity follows from
+$A^{-1}T^\mathsf{T}=D^{-1}T^\mathsf{T}(I+TD^{-1}T^\mathsf{T})^{-1}$.
+A basis containing $T^\mathsf{T}$ also preserves $TT^\mathsf{T}$.
+Each new block replaces some explicit low-gap columns. The subspaces
+need not be nested across multiples of $q$. A rank cut can also split a
+degenerate group. Do not infer monotone convergence from the rank.
+
+For the extra rational Krylov blocks, let $x=\Delta^2$ run over the
+remaining gaps, with endpoints $a,b$. The next shift $\sigma$ in Ha²
+maximizes the scalar interpolation error proxy
+
+$$
+\frac{x-a}{x+a}\frac{b-x}{b+x}
+\prod_j \left(\frac{x-\sigma_j}{x+\sigma_j}\right)^2 .
+$$
+
+The empty product favors gaps near the geometric mean. Each update
+requires one vector over the remaining transitions. Instead of subtracting
+nearly collinear inverse blocks, scale the rows of $T^\mathsf{T}$ by
+$(x-a)(b-x)\sigma/[xb(x+\sigma)]$ times the product of the unsquared
+ratios above. With distinct interior shifts this spans the same space as
+adding $(D+\sigma I)^{-1}T^\mathsf{T}$ to the existing columns.
+For $Y=(A+\sigma I)^{-1}T^\mathsf{T}$, the range identity above applies
+with $D+\sigma I$. The Galerkin solution reproduces $TY$ and the derivative
+$-Y^\mathsf{T}Y$ in exact arithmetic. This argument concerns the imaginary
+axis only. The shift rule is a GradSCF heuristic inspired by
+[Druskin and Simoncini's adaptive rational Krylov work](https://www.dm.unibo.it/~simoncin/ratkr_revrev1.pdf).
+The score cannot certify real-axis branch identity.
+
+The projection uses $O(qt+tr+qr+r^2)$ storage and
+$O(qtr+tr^2+r^3)$ work, excluding the separate scan, CD and derivative
+stages. These bounds depend on how $q$ and $r$ grow with $t$. A small
+rank may still cost more than a full solve for small molecules.
+
+**Branch check.** Even at matching static and high-frequency moments,
+narrow real-axis peaks can move. Grid counts, weights, isolation radii
+and indices describe the chosen predictor. A successful CD correction
+certifies a local solution, not its equivalence to a full-spectrum root.
+In all-orbital evGW a change on one level can feed back into the others.
+Compare energies, weights, residuals and coverage across ranks and
+against the full spectrum where feasible. Keep the full method for
+branch-sensitive work without such checks. There is no implicit dense
+retry on a projected run. Implicit JVPs and VJPs follow the accepted
+full CD equation and omit derivatives of the candidate selection.
+
+The basis construction is specific to GradSCF. [CP2K's exact RPA
+route](https://github.com/cp2k/cp2k/blob/ff5ed1c2570c257e02178e97d5e263b3f91f4675/src/rpa_gw.F#L6874-L6910)
+provides a full-spectrum comparison. [MOLGW's low-rank response](https://github.com/molgw/molgw/blob/7d5174ec37eeac8f23811ecd16472c6efde175d1/src/m_spectral_function.f90#L1003-L1044)
+filters response eigenvalues. Here the rank limit affects numerical
+prediction only. The small-rank range finder follows the subspace
+iteration principle of [Halko, Martinsson and Tropp](https://arxiv.org/abs/0909.4061).
+
+### Checked rank sequences
+
+Pass two or more strictly increasing positive integers as a static
+`drpa_rank` tuple. The last entry cannot exceed $t$. Including $t$
+authorizes an exact final spectrum, so allow memory for that stage even
+if an earlier check can exit. With a smaller ceiling no dense transition
+operator is constructed. Every stage uses the same occupied, virtual and
+Green windows. A single integer retains the single-prediction behavior.
+
+G₀W₀ scans all requested rows at the first two ranks. The two leading
+crossings (one winner per rank) must be valid. Both grid weights must
+exceed 0.5, their difference must be at most 0.05, and each lead over
+its runner-up must exceed both 5% of its own weight and four times the
+weight change. A single retained slot with multiple crossings cannot
+establish a lead. Both isolation radii must be at least $2\eta$ and
+the energy change must be at most $\eta$ and a quarter of either radius.
+These empirical checks can reject a good satellite or accept two
+correlated errors. The higher-rank winner proceeds to the full CD solve.
+A failed correction cannot silently switch to an unchecked runner-up.
+
+Subsequent shared ranks rebuild one charge spectrum for the unresolved
+rows of either spin. Only those rows repeat the grid scan. If a checked
+winner fails CD and the sequence ends in $t$, rescan the failed rows
+with the complete charge spectrum before restarting CD from slot zero.
+This can require another factorization if other rows needed the full
+spectrum earlier. With a reduced ceiling the affected rows fail their convergence
+masks. Never use a raw energy from such a row. For coupled evGW the
+[whole spectrum is checked together](OUTER_RESPONSE.md#adaptive-evgw-prediction-and-correction).
+The rank decisions are outside AD. `drpa_used` records the last rank tried
+per target, including failures, with −1 for unrequested rows.
+
+### Target-specific graphical refinement
+
+A sequence of three or more ranks can insert local projections between
+the first two shared scans and the remaining stages. Eligibility depends
+on dimensions, the number of unresolved targets and whether a transition
+cluster would be split. The normal two-rank and single-rank paths are
+unchanged. The extra check is useful for a few unresolved rows in large
+RI spaces. Its cubic work estimate does not guarantee a speedup.
+
+For one external orbital $p$, let $B_p$ contain all ordered Green vertices
+and $C_p=T^\mathsf{T}B_p$. Retain a set of explicit transition coordinates
+and form a thin QR on the complementary rows of
+
+$$
+[A^{-1}C_p,\ (A+\sigma I)^{-1}C_p,\ C_p].
+$$
+
+The shifted actions use $D+\sigma I$ and the shared Cholesky factor of
+$I+T(D+\sigma I)^{-1}T^\mathsf{T}$. Each block has $g$ columns, one per
+Green pole. Both endpoint moments and the transfer and first derivative
+at $\sigma$ are preserved along the selected directions in exact arithmetic.
+The construction uses [tangential interpolation](https://docs.pymor.org/v2025-2-x/tutorial_interpolation.html).
+The scheduling and acceptance rules below are experimental GradSCF choices.
+
+The first local dimension is $r_1+3g$ for low-gap rows. Its shift is the
+first omitted squared gap. If required, the next pass retains up to $g$
+more explicit coordinates and uses four times the new squared gap.
+Both stages fit under the second shared rank including any extra real-axis
+directions. The planner requires $q>3g+6\min(g,12)$ and $q\le r_2$.
+It compares each pass's sum of cubed dimensions with $r_3^3$.
+A failed local check leaves the previous shared grid intact.
+
+* For transfers below the retained edge, compare the top two candidates
+  across grids. Require a winner drift at most $\eta/4$ and one eighth
+  of either isolation radius. Limit weight drift to 0.01 and 8% of the
+  smaller weight, and check that both leads exceed four times the drift
+  and 10% of the smaller winner. The runner-up must also stay within
+  $\eta$ and 10% in weight. Only the winner can proceed.
+* For interior resonances, select explicit transitions near the transfers
+  of the first two candidates. For each of the first three peaks append
+  real and imaginary directions from the strongest 12 eligible Green
+  vertices at most. Each probe solves
+  $(A-(\omega-\epsilon_m+i\eta)^2 I)y=T^\mathsf{T}b_{pm}$
+  in its positive-transfer convention. The graphical broadening is
+  distinct from the asymmetric CD prescription. The auxiliary residual
+  is checked after COCG. A failed probe invalidates this local attempt.
+  Require agreement of all three ordered peaks on two local grids to
+  within $0.1\eta$, one eighth of either radius and 5% in weight,
+  with distinct weights and a margin against the fourth candidate.
+  A projected-only run may retry these three checked slots in order.
+
+No local check proves global spectral completeness. The full CD equation
+continues to determine acceptance, slopes and implicit derivatives.
+The local bases and candidate rankings have no tangent.
 
 ### Shared frequency solves
 
@@ -101,11 +276,50 @@ frame. Check each column against the original operator, with absolute
 tolerance 1e−14 and relative tolerance 1e−12. After at most ten corrections
 only failing columns receive a checked direct solve. A failed repair
 produces a nonfinite result. The transpose uses the same checks.
-Retarded panels share this matrix across changing frequencies. Explicit
-matrix-free settings, unsupported shapes and insufficient extra memory
-keep their existing screening path. The reuse gate currently limits the
-transition dimension to 1,024 and four times the auxiliary dimension
-for RI. A simultaneous panel has at most 256 shifted right-hand sides.
+Retarded panels share this matrix across changing frequencies. The planner
+compares transition and auxiliary product counts and checks the workspace
+for setup, search, panels and a direct repair. Cache both projected vertices
+only if they fit the budget and their combined size is at most 128 MiB.
+Otherwise project active columns on demand. A panel has at most 256 RHS.
+
+For large real molecular RI problems the CD correction can instead act on
+the auxiliary space. Write $B$ for the concatenated real charge vertices,
+$\Delta$ for their gaps and $s$ for the per-transition spin multiplicity.
+For each transfer $\omega_j$ solve
+
+$$
+D_j = s\left[(\omega_j-\Delta+2i\eta)^{-1}
+                -(\omega_j+\Delta)^{-1}\right],\quad
+X_j-B\,\mathrm{diag}(D_j)B^\mathsf{T}X_j=b_j .
+$$
+
+Return $X_j-b_j$. Pack real and imaginary columns together for the two
+real matrix products. The conjugate orthogonal conjugate gradient (COCG)
+iterations use independent complex symmetric bilinear recurrences at each
+frequency and share the inverse static imaginary-axis dielectric as a
+preconditioner. This is independent of the finite-width retarded
+zero-frequency action. Check the original equation using
+$\|r_j\|_2\le 10^{-14}+10^{-12}\|b_j\|_2$ after at most 192 steps.
+A failing frequency receives a checked direct solve with all its ordered
+columns. Failure of that solve returns nonfinite values. JVP and transpose
+rules differentiate the physical operator, including the frequency, width
+and both spin channels. The numerical preconditioner is detached.
+
+For evGW₀, keep the reference screening frame fixed while G changes.
+Rebuild it when W changes in evGW or qsGW. For unrestricted graphical
+search, both spins can share one charge eigensystem but retain their own
+Green function, root selection and derivatives. The auxiliary correction
+avoids a complex transition-square matrix and global projected vertices.
+A projected graphical predictor can further reduce the real charge spectrum.
+
+**Implementation references.** [CP2K's RI frequency loop](https://github.com/cp2k/cp2k/blob/ff5ed1c2570c257e02178e97d5e263b3f91f4675/src/rpa_gw.F#L809-L855)
+shares a Cholesky-based screened matrix across spin contractions.
+[CP2K's evGW₀ loop](https://github.com/cp2k/cp2k/blob/ff5ed1c2570c257e02178e97d5e263b3f91f4675/src/bandstructure/gw_ri_rs_non_periodic.F#L94-L177)
+reuses the time-domain W. [MOLGW's spectral contraction](https://github.com/molgw/molgw/blob/7d5174ec37eeac8f23811ecd16472c6efde175d1/src/m_gw_selfenergy_analytic.f90#L74-L136)
+projects panels at fixed internal G state.
+[MOLGW's CD grid](https://github.com/molgw/molgw/blob/7d5174ec37eeac8f23811ecd16472c6efde175d1/src/m_gw_selfenergy_grid.f90#L406-L528)
+also supports low-rank interpolation. GradSCF adopts the reuse and blocking
+ideas and evaluates the original CD transfers without interpolating W.
 
 At 64 or more transitions an exact zero-coupling test can split the real
 dRPA matrix into two sectors, each padded to at most $\lceil2t/3\rceil$
@@ -367,13 +581,23 @@ outer-response group passed 35 tests in 413.23 s, including R/U DIIS response,
 selected/frozen orbitals, numerical-seed tangents and previous outer-method
 regressions. The archived UGW tests cover energies and screening outputs.
 
-## Frequency clusters in the periodic matrix equation
+## Frequency clusters in the projected Dyson equation
 
-The periodic matrix selector solves `f_b(w)=w-lambda_b(H(w))=0`, with
+The periodic GW and molecular pole paths share `_subspace.solve_subspace_qp`.
+For molecular inputs, `gw.subspace_qp` builds the full correlation matrix
+in one selected block using signed real couplings C. With m running over
+the full Green spectrum, mode index l and occupation sign s, each entry
+is the sum of
+
+```math
+\frac{C_{lmp}C_{lmq}}{2\Omega_l(\omega-\varepsilon_m-s_m\Omega_l+i s_m\eta)}.
+```
+
+The selector solves `f_b(w)=w-lambda_b(H(w))=0`, with
 `H(w)=H_static+(Sigma_c(w)+Sigma_c(w)^dagger)/2`. Its local inverse slope is
 `Z_b=1/(1-lambda_b'(w))`. A root stopping tolerance in Ha controls this
-scalar solve; it does not define whether two eigenvalues of the computed
-Hermitian matrix are numerically distinguishable.
+scalar solve. Numerical resolution of the Hermitian spectrum also depends
+on the eigensolve residual and the local frequency derivative.
 
 At a candidate frequency, the selector measures
 

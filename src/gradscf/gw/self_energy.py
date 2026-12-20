@@ -361,6 +361,23 @@ def sigma_residue_part(
     return sigma_r if wmn_static is not None else fm * sigma_r
 
 
+def _spectral_terms(delta, sign, values, freqs, wts, eta):
+    """Joint subtraction for the time-ordered denominator x - s Ω + i s η.
+
+    For z = x + i s η, subtract Wc(z) inside the imaginary-axis integral.
+    Each pole's divided difference cancels the Green denominator exactly.
+    Wc is even, so the same upper-half-plane solve at s*x + i η works for
+    both occupations, including the derivative at x = 0.
+    """
+    def row(inputs):
+        x, w = inputs
+        z = x + 1j*sign*eta
+        k = (wts[:, None]/jnp.pi)*z/(freqs[:, None]**2 + z*z)
+        return -jnp.sum(k*w), .5*sign + jnp.sum(k, axis=0)
+
+    return jax.lax.map(jax.checkpoint(row), (delta, values))
+
+
 def _batched_molecular_cd(omega, shared, stacked, active):
     """Evaluate selected molecular CD self-energies in bounded pole panels."""
     from ._retarded import contract_poles
@@ -373,37 +390,56 @@ def _batched_molecular_cd(omega, shared, stacked, active):
         omega = jnp.where(active, omega, 0.)
     if not energy.size:
         return jnp.zeros_like(omega, dtype=jnp.complex128)
-    static = stacked["wmn_static"]
-    imag = jax.vmap(lambda w, values, zero: _imag_axis_integral(
-        w, values, energy, shared["ef"], shared["freqs"], shared["wts"],
-        shared["eta"], zero, sign))(omega, stacked["wmn_p"], static)
-    weights = _static_residue_weights(omega[:, None], energy, shared["ef"], sign)
+    plan = shared["execution_plan"]
+    eta = shared["eta"]
+    if plan.spectral_width:
+        delta = omega[:, None]-energy
+        result, weights = _spectral_terms(delta, sign, stacked["wmn_p"],
+                                          shared["freqs"], shared["wts"], eta)
+        frequencies = sign*delta + 1j*eta
+        eta = 0.
+    else:
+        static = stacked["wmn_static"]
+        imag = jax.vmap(lambda w, values, zero: _imag_axis_integral(
+            w, values, energy, shared["ef"], shared["freqs"], shared["wts"],
+            eta, zero, sign))(omega, stacked["wmn_p"], static)
+        weights = _static_residue_weights(omega[:, None], energy, shared["ef"], sign)
+        result = imag - jnp.sum(weights * static, axis=1)
+        frequencies = jnp.abs(energy[None, :] - omega[:, None])
     if active is not None:
         weights = jnp.where(active[:, None], weights, 0.)
-    result = imag - jnp.sum(weights * static, axis=1)
     if "own_projection" in stacked:
         own = shared["g_indices"][None, :] == stacked["p_index"][:, None]
         result += jnp.sum(jnp.where(own, weights, 0.), axis=1) * stacked["own_projection"]
         weights = jnp.where(own, 0., weights)
 
-    plan = shared["execution_plan"]
     action = None
     width = plan.retarded_batch_size
-    if "shifted" in shared:
-        from ._shifted_cd import shifted_action
-        left, vertices = stacked["shift_left"], stacked["shift_right"]
-        # The shifted operator consumes a single RHS panel and shares one
-        # frame. Its dense repair solves at most one column at a time.
-        width = min(256, weights.size)
+    if "ri_panel" in shared:
+        from ._ri_panel import ri_action
+        left, vertices = stacked["b_pm"], stacked["b_mp"]
+        width = plan.ri_panel_size
 
         def action(freq, rhs):
-            return shifted_action(shared["shifted"], freq, rhs, shared["eta"])
+            return ri_action(shared["ri_panel"], freq, rhs)
+    elif "shifted" in shared:
+        from ._shifted_cd import projected_action
+        if "shift_left" in stacked:
+            left, vertices = stacked["shift_left"], stacked["shift_right"]
+        elif "transition" in shared:
+            left, vertices = stacked["c_left"], stacked["c_right"]
+        else:
+            left, vertices = stacked["b_pm"], stacked["b_mp"]
+        width = plan.shift_panel_size
+
+        def action(freq, rhs):
+            return projected_action(shared["shifted"], freq, rhs, eta)
     elif "transition" in shared:
         from .conventional import retarded_action
         left, vertices = stacked["c_left"], stacked["c_right"]
 
         def action(freq, rhs):
-            return retarded_action(freq, rhs, shared["transition"], shared["eta"],
+            return retarded_action(freq, rhs, shared["transition"], eta,
                                    plan.screening_config)
     else:
         left, vertices = stacked["b_pm"], stacked["b_mp"]
@@ -414,8 +450,7 @@ def _batched_molecular_cd(omega, shared, stacked, active):
     def contract(p, m, y):
         return jnp.dot(left[p, :, m], y[:, 0], precision=Precision.HIGHEST)
 
-    result += contract_poles(jnp.abs(energy[None, :] - omega[:, None]), weights,
-                             shared["channels"], shared["eta"], width,
+    result += contract_poles(frequencies, weights, shared["channels"], eta, width,
                              right, contract, action=action)
     return result if active is None else jnp.where(active, result, 0.)
 

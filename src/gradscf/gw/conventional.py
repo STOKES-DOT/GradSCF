@@ -255,7 +255,7 @@ def g0w0_conventional(*, mo_energy, mo_coeff, nocc, eri, eri_pair_matrix, direct
         reserved_bytes=reserved_bytes, config=screening_config, v_mf=v_mf_matrix,
         retarded_config=retarded_config)
     gap = (screen[jnp.asarray(va, dtype=jnp.int32)][None, :]-screen[jnp.asarray(oi, dtype=jnp.int32)][:, None]).reshape(-1)
-    frequencies, wts = scaled_legendre_grid(nw)
+    frequencies, wts = data["grid"] if "grid" in data else scaled_legendre_grid(nw)
     w = data.get("projected")
     if w is None:
         w = screened(data, gap, jnp.concatenate((jnp.zeros(1), frequencies)))

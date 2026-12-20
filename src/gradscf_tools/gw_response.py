@@ -1,5 +1,6 @@
 """Small molecular GW/BSE geometry maps using GradSCF's existing methods."""
 from dataclasses import replace
+from functools import cached_property
 from numbers import Integral
 
 import jax
@@ -73,7 +74,8 @@ class MolecularGW:
                  jk_backend=None, max_memory=None, forward="minimize",
                  qp_policy="nearest_on_shell", qp_scan=None, retarded_config=None,
                  response_preconditioner=False, continuation_steps=0,
-                 continuation_method="coupling", continuation_eta=None, ev_solver="standard"):
+                 continuation_method="coupling", continuation_eta=None, ev_solver="standard",
+                 broadening="cd"):
         ndim = jnp.ndim(mf.mo_coeff)
         if ndim not in (2, 3) or jnp.iscomplexobj(mf.mo_coeff):
             raise NotImplementedError("Use a real restricted or collinear unrestricted reference.")
@@ -88,8 +90,8 @@ class MolecularGW:
                 raise NotImplementedError("UGW geometry supports g0w0, evgw0 and evgw")
             if any(x is not None for x in (g_orbitals, screening_occupied, screening_virtual)):
                 raise NotImplementedError("UGW geometry requires full internal spin windows")
-            if ev_solver != "standard" or continuation_steps or response_preconditioner:
-                raise NotImplementedError("Use the coupled standard solver for unrestricted evGW")
+            if continuation_steps:
+                raise NotImplementedError("Unrestricted evGW geometry does not support continuation")
         if not np.isfinite(conv_tol) or conv_tol <= 0:
             raise ValueError("conv_tol must be finite and positive.")
         if method == "g0w0" and conv_tol != 1e-10:
@@ -104,6 +106,12 @@ class MolecularGW:
             raise ValueError("continuation_steps is incompatible with qp_initial")
         if ev_solver != "standard" and method not in {"evgw", "evgw0"}:
             raise ValueError("ev_solver requires evGW or evGW0")
+        if broadening != "cd":
+            if method not in {"evgw", "evgw0"}:
+                raise ValueError("Spectral broadening requires evGW or evGW0")
+            from gradscf.gw.evgw import _width_layout
+            retarded_config = _width_layout(broadening, self.eta, retarded_config, continuation_eta)
+        self.broadening = broadening
         self.ev_solver = ev_solver
         self.continuation_steps = continuation_steps
         self.continuation_method = continuation_method
@@ -233,7 +241,37 @@ class MolecularGW:
                 common["_preparation"] = data
         return common, reference_valid, factors
 
-    def _solve(self, coordinates):
+    def _ev_settings(self):
+        return dict(update_w=self.method == "evgw", ev_solver=self.ev_solver,
+                    broadening=self.broadening, response_preconditioner=self.response_preconditioner,
+                    max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
+                    diis_space=self.diis_space, differentiation=self.outer_response)
+
+    @cached_property
+    def _cross_overlap(self):
+        from .molecular_ep import _cross_overlap_fn
+        ref = self.reference
+        return _cross_overlap_fn(ref.plan.topology, ref.parameters, ref.owners)
+
+    def track(self, start, target, *, initial_guess=None, **controls):
+        """Track evGW along a straight segment in Bohr, matching moving AO frames."""
+        if self.method not in {"evgw", "evgw0"} or self.continuation_steps:
+            raise ValueError("Geometry tracking requires evGW or evGW0 without coupling continuation")
+
+        def prepare(point):
+            data, valid, _ = self._prepare(point)
+            if not bool(valid):
+                raise ArithmeticError("Invalid stationary reference or unresolved canonical orbitals")
+            data.pop("nocc")
+            return data
+
+        return gw.track_evgw(prepare, start, target, nocc=self.nocc, cross_overlap=self._cross_overlap,
+            initial_guess=self.qp_initial if initial_guess is None else initial_guess,
+            **self._ev_settings(), **controls)
+
+    def _solve(self, coordinates, *, initial_guess=None):
+        if initial_guess is not None and self.method not in {"evgw", "evgw0"}:
+            raise ValueError("initial_guess requires evGW or evGW0")
         common, reference_valid, factors = self._prepare(coordinates)
         if self.continuation_steps:
             common.update(continuation_steps=self.continuation_steps,
@@ -245,12 +283,8 @@ class MolecularGW:
                             qp_solver=self.qp_solver, qp_initial=self.qp_initial, qp_tol=self.qp_tol)
         elif self.method in {"evgw0", "evgw"}:
             driver = gw.evgw_cd_unrestricted if self.unrestricted else gw.evgw_cd_restricted
-            if not self.unrestricted:
-                common.update(ev_solver=self.ev_solver, response_preconditioner=self.response_preconditioner)
-            result = driver(**common, update_w=self.method == "evgw",
-                max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
-                diis_space=self.diis_space, initial_guess=self.qp_initial,
-                differentiation=self.outer_response)
+            seed = self.qp_initial if initial_guess is None else initial_guess
+            result = driver(**common, **self._ev_settings(), initial_guess=seed)
         elif self.method == "qsgw":
             result = gw.qsgw_cd_restricted(**common, eta=self.eta,
                 max_iter=self.max_cycle, tol=self.conv_tol, tol_density=self.conv_tol, damping=self.damp,
@@ -333,11 +367,11 @@ class MolecularGW:
             return gw.dominant_pole_seeds(*args, max_memory=self.max_memory)
         return pole_seeds(*args, max_dense=max_dense)
 
-    def __call__(self, coordinates):
-        """Return GWResult, or SCGWResult for finite-T matrix scGW."""
-        return self._solve(coordinates)[0]
+    def __call__(self, coordinates, *, initial_guess=None):
+        """Evaluate the live endpoint. An evGW seed overrides the constructor default."""
+        return self._solve(coordinates, initial_guess=initial_guess)[0]
 
-    def optical(self, coordinates, *, config=None, occupied=None, virtual=None):
+    def optical(self, coordinates, *, config=None, occupied=None, virtual=None, initial_guess=None):
         """Return (GW result, BSE result, moving MO position, excitation space).
 
         This is a complete dOmega/dR or optical-property geometry map, not a
@@ -346,7 +380,8 @@ class MolecularGW:
         """
         if self.method == "scgw":
             raise NotImplementedError("Matsubara scGW has no QP poles for a static optical/BSE reference.")
-        result, (inputs, packed) = self._solve(coordinates)
+        result, (inputs, packed) = (self._solve(coordinates) if initial_guess is None else
+                                    self._solve(coordinates, initial_guess=initial_guess))
         full = tuple(range(self.nmo))
         complete = self.windows["orbs"] == self.windows.get("g_orbitals", full) == full
         data = inputs.get("_preparation")
@@ -397,7 +432,7 @@ class MolecularGW:
         return result, response, dipole, space
 
     def transition_dipole_response(self, coordinates, *, config=None, state=0,
-                                   cotangents=None, batch_size=None):
+                                   cotangents=None, batch_size=None, initial_guess=None):
         """Return (GW, BSE, dipole, d_dipole/dR) from a single optical solve.
 
         The differentiated outputs are Cartesian components of one isolated
@@ -418,7 +453,7 @@ class MolecularGW:
             raise ValueError("Transition dipole derivatives require BSE amplitude response")
 
         def moments(r):
-            qp, excited, dipole, space = self.optical(r, config=config)
+            qp, excited, dipole, space = self.optical(r, config=config, initial_guess=initial_guess)
             mu = bse.transition_dipoles(excited, dipole, space)[state]
             return mu, (qp, excited)
 

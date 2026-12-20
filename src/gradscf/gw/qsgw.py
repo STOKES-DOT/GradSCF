@@ -58,7 +58,7 @@ from ._pole_response import make_pole_inverse, pole_workspace_bytes
 from ._retarded import RetardedBatch, contract_poles
 from . import _qs_conventional as four_center
 from .polarizability import rho_response_iw
-from .screened import screened_action
+from .screened import _shared_correlation, screened_action
 from .self_energy import _response_solve_one, _static_residue_weights
 from .types import GWResult
 
@@ -80,8 +80,9 @@ def _static_self_energy(
 ) -> Array:
     """Exact mode-A endpoint products without frequency or endpoint W cubes.
 
-    Imaginary screening is factored once per frequency and consumed in RHS
-    blocks. Static subtraction is collected algebraically in one zero-frequency
+    Imaginary screening is factored once per frequency. Large RHS sets
+    reuse one checked auxiliary correlation matrix for the current frequency.
+    Static subtraction is collected algebraically in one zero-frequency
     sweep; retarded residues retain their finite-eta and half-pole convention.
     The two ordered raw-factor vertices are never identified or symmetrized.
     """
@@ -111,7 +112,13 @@ def _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta, *, no
     residue_weights = jax.vmap(lambda omega: _static_residue_weights(omega, mo_energy, ef, sign))(mo_energy)
     differences = mo_energy[:, None]-mo_energy[None, :]
 
+    # One dense auxiliary matrix solve fits the existing direct sweep
+    # budget. Keep iterative and conventional screening on their own plans.
+    iw_bytes = (8*naux*naux + 4*b_ov.size)*dtype.itemsize
+    share_iw = (plan.imaginary_working_bytes or 0) >= iw_bytes
+
     def sweep(matrix, frequency, weights):
+        cholesky = wc = None
         if conventional:
             gap = transition["gap"]
             dielectric = transition["matrix"] + jnp.diag((gap**2+frequency**2)/(4*gap))
@@ -121,6 +128,8 @@ def _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta, *, no
             pi = rho_response_iw(frequency, mo_energy, b_ov)
             dielectric = jnp.eye(naux, dtype=pi.dtype)-pi
             cholesky = jnp.linalg.cholesky(dielectric)
+            if share_iw:
+                wc = _shared_correlation(pi, dielectric, cholesky, direct, nmo*nmo)
         def at_pole(q, matrix):
             left = b_mn[:, :, q]
             def block(matrix, start, count):
@@ -128,6 +137,8 @@ def _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta, *, no
                 if conventional:
                     solved = solve_linear(dielectric, -right, config=plan.screening_config,
                                           cholesky=cholesky).solution
+                elif wc is not None:
+                    solved = jnp.dot(wc, right, precision='highest')
                 elif plan.screening_config is None:
                     solved = solve_linear(dielectric, jnp.dot(pi, right, precision='highest'),
                                           config=direct, cholesky=cholesky).solution
@@ -142,24 +153,27 @@ def _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta, *, no
             count, tail = divmod(nmo, width)
             matrix = jax.lax.fori_loop(0, count, jax.checkpoint(step), matrix)
             return block(matrix, count*width, tail) if tail else matrix
-        return jax.lax.fori_loop(0, nmo, jax.checkpoint(at_pole), matrix)
+        return jax.lax.fori_loop(0, nmo, jax.checkpoint(at_pole), matrix), cholesky
 
     def integrate(carry, quadrature):
         matrix, summed_weights = carry
         frequency, weight = quadrature
         kernel = weight*differences/(differences**2+frequency**2)
-        return (sweep(matrix, frequency, -kernel/jnp.pi), summed_weights+kernel), None
+        matrix, _ = sweep(matrix, frequency, -kernel/jnp.pi)
+        return (matrix, summed_weights+kernel), None
     zeros = jnp.zeros((nmo, nmo), dtype=dtype)
     (matrix, summed_weights), _ = jax.lax.scan(jax.checkpoint(integrate), (zeros, zeros), (freqs, wts))
     static_weights = summed_weights/jnp.pi+.5*sign[None, :]-residue_weights
-    matrix = sweep(matrix, jnp.asarray(0., dtype=dtype), static_weights)
+    matrix, static_cholesky = sweep(matrix, jnp.asarray(0., dtype=dtype), static_weights)
+
     def real_action(frequency, rhs):
         if conventional:
             return four_center.real_action(frequency, rhs, transition, eta, plan)
         return _response_solve_one(frequency, channels, eta, naux, jnp.complex128,
                                    False, right=rhs, config=plan.real_axis_config)
 
-    # Every own pole uses this same finite-eta retarded dielectric.
+    # All own poles use one finite-eta retarded solve. Its dielectric
+    # differs from the real zero-frequency matrix used for subtraction.
     own = jax.checkpoint(real_action)(jnp.asarray(0., dtype=dtype),
                                       jnp.diagonal(b_mn, axis1=1, axis2=2)).real
 
@@ -187,16 +201,28 @@ def _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta, *, no
         return jax.lax.fori_loop(0, nmo, jax.checkpoint(at_pole), own_row(p))
 
     indices = jnp.arange(nmo)
-    if plan.retarded_batch_size:
+    ri_width = (plan.ri_panel_size if not conventional and plan.screening_config is None
+                and plan.real_axis_config is None else 0)
+    if plan.retarded_batch_size or ri_width:
         # Exclude the already shared diagonal. Cap the number of length-nmo
         # output rows so a generous budget still cannot build a pole cube.
-        panel = min(nmo, plan.retarded_batch_size)
+        panel = min(nmo, ri_width or plan.retarded_batch_size)
         weights = residue_weights.at[indices, indices].set(0.)
-        matrix += jax.lax.map(own_row, indices, batch_size=panel)
+        # Re-gather the two cheap MO slices in reverse, keeping the
+        # shared finite-width own-pole solve outside the checkpoint.
+        matrix += jax.lax.map(jax.checkpoint(own_row), indices, batch_size=panel)
         action = None
         if conventional:
             def action(w, b):
                 return four_center.retarded_action(w, b, transition, eta, plan.screening_config)
+        elif ri_width:
+            from ._ri_panel import prepare_ri_panel, ri_action
+            # Reuse the static factor once per moving orbital frame. Only
+            # the preconditioner is frozen. Both ordered RHS stay live.
+            state = prepare_ri_panel(channels, eta, cholesky=static_cholesky)
+
+            def action(w, b):
+                return ri_action(state, w, b)
         matrix += contract_poles(jnp.abs(differences.T), weights, channels, eta, panel, right,
                                  contract, action=action)
     else:
@@ -298,8 +324,10 @@ def qsgw_cd_restricted(
         Shared decimal-MB working budget, caller-owned resident bytes, and
         optional shared GMRES screening configuration. For real-axis
         endpoint terms, retarded_config can select matrix-free GMRES or
-        bounded dense panels via RetardedBatch(size=...). The diagonal
-        half-poles always share one zero-frequency solve.
+        bounded dense panels via RetardedBatch(size=...). Eligible large
+        RI calculations share the static Cholesky preconditioner across
+        non-own transfers. The diagonal half-poles always share one
+        separate zero-frequency retarded solve.
 
     Returns
     -------

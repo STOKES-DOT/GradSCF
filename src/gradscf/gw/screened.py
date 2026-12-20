@@ -317,6 +317,13 @@ def screened_w_imag_axis(
     return jax.vmap(at_frequency)(freqs)
 
 
+def _shared_correlation(pi, dielectric, cholesky, config, nrhs):
+    """Amortize a checked auxiliary-space solve over many orbital pairs."""
+    if nrhs < 2*pi.shape[0] or jnp.iscomplexobj(pi) or config.method != "direct":
+        return None
+    return solve_linear(dielectric, pi, config=config, cholesky=cholesky).solution
+
+
 def screened_w_selected(factors, response_fn, frequencies, plan, *, channels=None):
     """Imaginary W for selected (G,external) vertices, without all MO pairs.
 
@@ -341,10 +348,13 @@ def screened_w_selected(factors, response_fn, frequencies, plan, *, channels=Non
             pi = response_fn(frequency)
             dielectric = jnp.eye(q, dtype=pi.dtype)-pi
             cholesky = jnp.linalg.cholesky(dielectric)
+            wc = _shared_correlation(pi, dielectric, cholesky, config, rhs.shape[1])
         def product(block):
             if iterative:
                 solved = screened_action(frequency, channels, block,
                                           config=plan.screening_config)
+            elif wc is not None:
+                solved = wc @ block
             else:
                 solved = solve_linear(dielectric, pi@block, config=config,
                                        cholesky=cholesky).solution

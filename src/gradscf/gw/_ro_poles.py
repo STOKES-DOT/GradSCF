@@ -16,6 +16,8 @@ from .._memory import array_device, array_storage_bytes, resolve_memory_mb, work
 from ..solvers.diagnostics import require_converged_derivative
 from ..solvers.nonlinear import attach_root
 from ..solvers.eigen.spectral import inverse_sqrt
+from ._subspace import cluster_labels
+from .branches import _group_sum, _leading_groups, _pole_bath
 from .g0w0 import _mo_factors
 from .outer_response import require_occupation_gap, require_real
 from .types import GWResult
@@ -47,16 +49,6 @@ class PoleBranches(NamedTuple):
         return self.weights[..., 1] / self.weights[..., 0]
 
 
-def _leading_groups(values, weights, groups, totals, nbranches):
-    ranked, indices = jax.lax.top_k(totals, nbranches)
-    moments = jnp.zeros_like(values).at[groups].add(values * weights)
-    sizes = jnp.zeros_like(groups).at[groups].add(1)
-    present = ranked > 0
-    energies = moments[indices] / jnp.where(present, ranked, 1.)
-    return (jnp.where(present, energies, jnp.nan), ranked,
-            jnp.where(present, sizes[indices], 0), ranked[0] - ranked[1])
-
-
 def _rpa(energies, factors, nocc):
     """Return R = sqrt(D² + 2 T.T T) and T R^(-1/2), T = B_ov sqrt(D)."""
     gaps = jnp.concatenate([(e[no:] - e[:no, None]).ravel()
@@ -78,7 +70,7 @@ def _channel(energy, no, static, factors, root, vertices, omega, nbranches):
     blocks = energy[:, None, None] * eye + sign[:, None, None] * root
     # Each bath block is unitarily equivalent to diag(e_m +/- Omega).
     bath = jax.scipy.linalg.block_diag(*blocks)
-    poles = energy[:, None] + sign[:, None] * omega
+    poles = _pole_bath(energy, omega, sign)
 
     def dominant(args):
         baseline, g = args
@@ -87,18 +79,15 @@ def _channel(energy, no, static, factors, root, vertices, omega, nbranches):
         values, vectors = jnp.linalg.eigh(jax.lax.stop_gradient(a))
         weights = vectors[0]**2
         k = jnp.argmax(weights)
-        # Rank degenerate competitors by their full central projector weight,
-        # as in gw.branches.pole_seeds. Only an isolated winner is admissible.
-        groups = jnp.cumsum(jnp.r_[0, jnp.diff(values) > 1e-10])
-        totals = jnp.zeros_like(weights).at[groups].add(weights)
-        valid = weights[k] - jnp.max(totals.at[groups[k]].set(0.)) > 1e-8
-        valid &= jnp.count_nonzero(groups == groups[k]) == 1
+        # A singleton leading projector also contains the largest individual
+        # weight. Keep that individual eigenvalue as the seed on invalid rows.
+        groups = cluster_labels(values, 1e-10)
+        totals = _group_sum(weights, groups)
+        ranked = _leading_groups(values, weights, groups, totals, nbranches or 2)
+        valid = (ranked[2][0] == 1) & (ranked[3] > 1e-8)
         distance = jnp.min(abs(poles - values[k]))
         valid &= distance > 1e-10
-        leading = None
-        if nbranches:
-            ranked = _leading_groups(values, weights, groups, totals, nbranches)
-            leading = (*ranked, jax.lax.stop_gradient(distance))
+        leading = (*ranked, jax.lax.stop_gradient(distance)) if nbranches else None
         return values[k], weights[k], valid, leading
 
     # Keep branch selection entirely outside the derivative. Attach the

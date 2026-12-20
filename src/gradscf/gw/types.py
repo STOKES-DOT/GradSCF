@@ -13,7 +13,8 @@ from ._arclength import ContinuationTrace
 from ._adaptive import EVIterations
 
 
-@pytree_dataclass(static_fields=("nw", "g_orbitals", "screening_occupied", "screening_virtual", "method"))
+@pytree_dataclass(static_fields=("nw", "g_orbitals", "screening_occupied", "screening_virtual",
+                                 "method", "drpa_rank"))
 @dataclass(frozen=True)
 class GWResult:
     """Quasiparticle energies from a (G0W0/evGW/qsGW/scGW) calculation.
@@ -69,6 +70,10 @@ class GWResult:
         Stopped finite-width grid candidates in original MO order. The
         selected slot is zero-based, or -1 for a failed or unrequested root.
         Read mo_energy and qp_weight for the corrected CD values.
+    drpa_rank, drpa_used:
+        Numerical rank or checked sequence, and last attempted rank per MO
+        for checked runs. Unrequested MOs have rank −1. A rank alone never
+        certifies convergence. The CD equation retains all requested terms.
     g_orbitals, screening_occupied, screening_virtual:
         Recorded original-MO correlation windows. For restricted periodic CD,
         these band-index windows apply at every screening/internal k point;
@@ -121,6 +126,10 @@ class GWResult:
     continuation_trace: ContinuationTrace | None = None
     ev_iterations: EVIterations | None = None
     qp_graphical: GraphicalRoots | None = None
+    # Only a reduced numerical seed has a rank. CD uses all requested transitions.
+    drpa_rank: int | tuple[int, ...] | None = None
+    # Last rank tested per target for a checked sequence (-1 outside the window).
+    drpa_used: jnp.ndarray | None = None
 
 
 __all__ = ["GWResult"]

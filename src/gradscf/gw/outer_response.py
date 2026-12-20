@@ -33,6 +33,16 @@ def require_valid(valid, residual, method):
     jax.lax.cond(valid, lambda: None, lambda: jax.debug.callback(fail, residual))
 
 
+def occupation_gap(energy, nocc):
+    """Minimum spin-preserving gap, including flattened trial spectra."""
+    counts = jnp.asarray(nocc).reshape(-1, 1)
+    levels = energy.reshape(counts.size, -1) if isinstance(nocc, tuple) else energy
+    occ = jnp.arange(levels.shape[-1]) < counts
+    homo = jnp.max(jnp.where(occ, levels, -jnp.inf), axis=-1)
+    lumo = jnp.min(jnp.where(occ, jnp.inf, levels), axis=-1)
+    return jnp.where(jnp.all(jnp.isfinite(levels)), jnp.min(lumo-homo), jnp.nan)
+
+
 def require_occupation_gap(energy, nocc, method):
     """Validate fixed occupied/virtual labels without ordering each sector.
 
@@ -44,12 +54,8 @@ def require_occupation_gap(energy, nocc, method):
     if isinstance(nocc, tuple):
         if energy.ndim != 2 or len(nocc) != energy.shape[0]:
             raise ValueError('Spin occupations must match the stacked spectra.')
-        for spin, occupied in enumerate(nocc):
-            require_occupation_gap(energy[spin], occupied, method)
-        return
-    if not 0 <= nocc <= energy.shape[-1]:
+    counts = nocc if isinstance(nocc, tuple) else (nocc,)
+    if any(not 0 <= n <= energy.shape[-1] for n in counts):
         raise ValueError('Occupation count must lie between zero and nmo.')
-    gap = (jnp.min(energy[..., nocc:], axis=-1)
-           - jnp.max(energy[..., :nocc], axis=-1)) if 0 < nocc < energy.shape[-1] else jnp.inf
-    valid = jnp.all(jnp.isfinite(energy)) & jnp.all(gap > 0)
-    require_valid(valid, jnp.min(gap), f'{method} occupation gap')
+    gap = occupation_gap(energy, nocc)
+    require_valid(gap > 0, gap, f'{method} occupation gap')

@@ -58,7 +58,7 @@ from jaxtyping import Array
 
 from .._memory import DEFAULT_MAX_MEMORY_MB
 from ._qp_anchor import QPAnchor, secular_anchor
-from ._graphical import GraphicalRoots, grid_options
+from ._graphical import GraphicalRoots, grid_options, upward_crossings
 from .self_energy import _batched_molecular_cd, sigma_cd
 from ..solvers.nonlinear import ScalarRootConfig, solve_scalar_roots
 
@@ -202,6 +202,7 @@ class QPRootResult(NamedTuple):
     tested seeds and scan brackets. ``branch_valid`` certifies an unambiguous
     selection among those candidates, not a global main spectral peak.
     The finite-eta frequency derivative supplies a formal local Z.
+    ``drpa_retried`` marks projected winners that needed a full-grid CD retry.
     """
     roots: Array
     residual: Array
@@ -214,6 +215,7 @@ class QPRootResult(NamedTuple):
     candidates: QPCandidates | None = None
     anchor: QPAnchor | GraphicalRoots | None = None
     cd_point: tuple[Array, Array] | None = None
+    drpa_retried: Array | None = None
 
 
 def _distinct(roots, valid, tolerance):
@@ -237,10 +239,8 @@ def _scan_brackets(function, masked_function, center, enabled, options):
     values = jax.lax.cond(jnp.any(enabled), lambda: jax.lax.map(evaluate, grid),
                           lambda: jnp.zeros_like(grid))
     lo, hi = values[:-1], values[1:]
-    crossing = enabled & jnp.isfinite(lo) & jnp.isfinite(hi) & (lo <= 0) & (hi > 0)
-    # Assign an exact interior hit to its right interval. Include the last endpoint.
-    crossing = crossing.at[-1].set(crossing[-1] | (
-        enabled & jnp.isfinite(lo[-1]) & (lo[-1] < 0) & (hi[-1] == 0)))
+    last = jnp.arange(lo.shape[0])[:, None] == lo.shape[0]-1
+    crossing = enabled & upward_crossings(lo, hi, last)
     # The grid is uniform. Smaller positive grid slopes suggest larger weights.
     score, index = jax.lax.top_k(jnp.where(crossing, lo-hi, -jnp.inf).T,
                                  options.max_brackets)
@@ -432,7 +432,7 @@ def sigma_cd_batch(omega: Array, shared: dict, stacked: dict, *, active=None) ->
     """Independent QP lanes with representation-specific, live PyTree vertices."""
     stacked = {"p_index": jnp.arange(omega.size), **stacked}
     plan = shared.get("execution_plan")
-    if "shifted" in shared or (plan is not None and plan.retarded_batch_size
+    if "ri_panel" in shared or "shifted" in shared or (plan is not None and plan.retarded_batch_size
                                and "wmn_static" in stacked and _projected_molecular_residue(shared)):
         return _batched_molecular_cd(omega, shared, stacked, active)
     def evaluate(w, local):
@@ -567,7 +567,7 @@ def _eta_seed(anchor, e_mf, delta_v, shared, stacked, steps, cfg):
     return jax.lax.fori_loop(1, int(steps), advance, anchor)
 
 
-def _retry_anchors(anchor, e_mf, delta_v, shared, stacked, path, cfg, *, scan=False):
+def _retry_anchors(anchor, e_mf, delta_v, shared, stacked, path, cfg, *, scan=False, root_scan=None):
     """Retry failed external rows. G/W energies, poles and channels stay whole."""
     if scan:
         # The retry loop selects numerical seeds only. Replay the accepted
@@ -579,6 +579,21 @@ def _retry_anchors(anchor, e_mf, delta_v, shared, stacked, path, cfg, *, scan=Fa
         shared["conjugate"] = False
     direct = _correct_cd(anchor, e_mf, delta_v, shared, stacked, cfg)
     retried = anchor.valid & ~direct.converged
+    failed = None
+    if "checked_peak" in shared:
+        retried &= ~shared["checked_peak"]
+    elif "rescue_peak" in shared:
+        # Rank agreement tests only the seed. If the CD trajectory
+        # leaves its interval, replace this row with the full grid before
+        # trying other crossings. Never try an unchecked reduced satellite.
+        failed = retried & shared["rescue_peak"]
+
+        def rescan(previous):
+            return secular_anchor(e_mf+delta_v, shared, stacked, centers=e_mf,
+                                  graph=grid_options(root_scan), rescan=(previous, failed))
+
+        anchor = jax.lax.cond(jnp.any(failed), rescan, lambda old: old, anchor)
+        direct = direct._replace(anchor=anchor)
     indices = jnp.nonzero(retried, size=e_mf.size)[0]
 
     def retry(k, result):
@@ -591,11 +606,12 @@ def _retry_anchors(anchor, e_mf, delta_v, shared, stacked, path, cfg, *, scan=Fa
             # Retry only this failed orbital in descending weight order.
             def next_root(rank, current):
                 trial = a._replace(selected_index=jnp.full_like(a.selected_index, rank))
-                enabled = (~current.converged[0]) & (trial.radius[0] > 0.)
+                enabled = (~current.converged[0]) & trial.valid[0] & (trial.radius[0] > 0.)
                 return jax.lax.cond(enabled, lambda: _correct_cd(trial, e, dv, shared, rows, cfg),
                                     lambda: current)
             first = jax.tree.map(lambda x: jax.lax.dynamic_slice_in_dim(x, index, 1), direct)
-            corrected = jax.lax.fori_loop(1, a.weights.shape[-1], next_root, first)
+            start = jnp.where(failed[index], 0, 1) if failed is not None else 1
+            corrected = jax.lax.fori_loop(start, a.weights.shape[-1], next_root, first)
             update = corrected.anchor if scan else corrected
         else:
             seed = _eta_seed(a, e, dv, shared, rows, path.steps, cfg)
@@ -638,13 +654,13 @@ def _qp_solve_implicit(
     x0: Array | QPAnchor | GraphicalRoots, e_mf: Array, delta_v: Array, shared: dict, stacked: dict,
     conjugate: bool, tol: float, maxiter: int, method: str, continuation: bool,
     policy: str, root_scan: QPScan | None,
-) -> tuple[Array, Array, QPCandidates, tuple[Array, Array] | None]:
+) -> tuple[Array, Array, tuple[QPCandidates, GraphicalRoots | None], tuple[Array, Array] | None]:
     context = {**shared, "conjugate": conjugate}
     if method == "secular":
         out = _correct_cd(x0, e_mf, delta_v, context, stacked, _qp_config(tol, maxiter))
     elif method == "graphical" or isinstance(method, SecularPath):
         out, retried = _retry_anchors(x0, e_mf, delta_v, context, stacked, method,
-                                     _qp_config(tol, maxiter))
+                                     _qp_config(tol, maxiter), root_scan=root_scan)
     else:
         f = lambda w: qp_residual_batch(w, e_mf, delta_v, context, stacked)
         out = _qp_forward(f, x0, tol=tol, maxiter=maxiter, method=method,
@@ -654,12 +670,16 @@ def _qp_solve_implicit(
     # Encode auxiliary status as a real output inside the custom rule. Boolean
     # custom outputs can acquire active float0 tangents on some JAX versions.
     fields = (out.converged, out.candidate_count, out.branch_valid)
+    refreshed = None
     if method == "graphical":
         fields += (jnp.where(out.converged, out.anchor.selected_index, -1),)
+        if "rescue_peak" in shared:
+            fields += (retried & shared["rescue_peak"],)
+            refreshed = out.anchor
     elif isinstance(method, SecularPath):
         fields += (retried,)
     status = jnp.stack(fields).astype(out.roots.dtype)
-    candidates = jax.tree.map(lambda a: a.astype(out.roots.dtype), out.candidates)
+    candidates = jax.tree.map(lambda a: a.astype(out.roots.dtype), (out.candidates, refreshed))
     return out.roots, status, candidates, out.cd_point
 
 
@@ -794,12 +814,17 @@ def solve_qp_batch(
     occupied = jnp.asarray(occupied, dtype=bool)
     method = resolve_qp_method(method, initial_guess)
     anchor = None
+    drpa_retried = None
     if method == "graphical":
         if initial_guess is not None:
             raise ValueError("graphical selects its own anchor and cannot use qp_initial")
-        anchor = x0 = secular_anchor(e_mf+delta_v, shared, stacked, max_memory=max_memory,
+        anchor = shared.get("checked_grid")
+        if anchor is None:
+            anchor = secular_anchor(e_mf+delta_v, shared, stacked, max_memory=max_memory,
                                      graph=grid_options(root_scan), centers=e_mf)
-        root_scan = None
+        x0 = anchor
+        if "rescue_peak" not in shared:
+            root_scan = None
     elif method == "secular" or isinstance(method, SecularPath):
         if initial_guess is not None or root_scan is not None:
             raise ValueError("secular selects its own anchor and cannot use qp_initial or qp_scan")
@@ -821,7 +846,7 @@ def solve_qp_batch(
         # Keep configuration out of the differentiable pytree. Always use
         # the same custom rule, including when only context leaves vary.
         dynamic_shared = {key: value for key, value in shared.items() if key != "conjugate"}
-        root, status, aux, point = _qp_solve_implicit(
+        root, status, (aux, refreshed), point = _qp_solve_implicit(
             x0, e_mf, delta_v, dynamic_shared, stacked,
             shared.get("conjugate", False), float(tol), int(maxiter), method, initial_guess is not None,
             policy, root_scan,
@@ -832,6 +857,9 @@ def solve_qp_batch(
         done = status[0] > 0.5
         count, branch = status[1].astype(jnp.int32), status[2] > .5
         if method == "graphical":
+            if refreshed is not None:
+                anchor = jax.tree.map(lambda x, y: x.astype(y.dtype), refreshed, anchor)
+                drpa_retried = status[4] > .5
             anchor = anchor._replace(selected_index=status[3].astype(jnp.int32))
         elif isinstance(method, SecularPath):
             anchor = anchor._replace(retried=status[3] > .5)
@@ -841,9 +869,11 @@ def solve_qp_batch(
                                _qp_config(tol, maxiter), scan=True)
         elif method == "graphical" or isinstance(method, SecularPath):
             info, retried = _retry_anchors(anchor, e_mf, delta_v, shared, stacked, method,
-                                          _qp_config(tol, maxiter), scan=True)
+                                          _qp_config(tol, maxiter), scan=True, root_scan=root_scan)
             if method == "graphical":
-                anchor = anchor._replace(selected_index=jnp.where(
+                if "rescue_peak" in shared:
+                    drpa_retried = retried & shared["rescue_peak"]
+                anchor = info.anchor._replace(selected_index=jnp.where(
                     info.converged, info.anchor.selected_index, -1))
             else:
                 anchor = anchor._replace(retried=retried)
@@ -873,7 +903,7 @@ def solve_qp_batch(
         e_mf-f0, jnp.where(jnp.abs(slope0) >= _DFDW_MIN,
                           e_mf-f0/jnp.where(slope0 != 0, slope0, 1.), jnp.nan),
         jax.lax.stop_gradient(count), jax.lax.stop_gradient(branch), candidates,
-        anchor, point)
+        anchor, point, drpa_retried)
     return root, done, diagnostics
 
 
