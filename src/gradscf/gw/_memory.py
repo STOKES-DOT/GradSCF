@@ -13,7 +13,8 @@ from ._retarded import RetardedBatch
 @pytree_dataclass(static_fields=("max_memory", "resident_bytes", "working_bytes",
                                  "frequency_batch", "rhs_batch", "projected_residue",
                                  "screening_config", "retarded_config", "imaginary_working_bytes",
-                                 "shared_own_poles"))
+                                 "shared_own_poles", "ri_panel_size", "shift_panel_size",
+                                 "spectral_width", "spectral_frame"))
 @dataclass(frozen=True)
 class GWExecutionPlan:
     max_memory: float
@@ -26,6 +27,10 @@ class GWExecutionPlan:
     retarded_config: object = None
     imaginary_working_bytes: int | None = None
     shared_own_poles: bool = False
+    ri_panel_size: int = 0
+    shift_panel_size: int = 0
+    spectral_width: bool = False
+    spectral_frame: bool = False
 
     @property
     def retarded_batch_size(self):
@@ -36,6 +41,38 @@ class GWExecutionPlan:
         if self.retarded_batch_size:
             return None
         return self.screening_config if self.retarded_config is None else self.retarded_config
+
+
+def _ri_layout(q, transitions, pairs, available, *, nrhs=1, nmo=0, spins=1):
+    """Compare the work for a shared RI panel and separate dense solves.
+
+    Count multiply-adds in the two transition contractions and in one
+    auxiliary preconditioner action. Estimate 40 steps per column with
+    a 64-step floor per transfer to allow for reductions and panel setup.
+    This conservative crossover keeps small direct solves on LU. It does
+    not change the physical residual test or the iteration limit.
+    """
+    t = transitions
+    if not q or not t or not pairs:
+        return 0, 0
+    dense = q*q*(t + q/3)
+    iterative = max(64, 40*nrhs)*q*(2*t + q)
+    if dense <= iterative + dense/max(1, pairs//4):
+        return 0, 0
+    from ._ri_panel import ri_workspace
+
+    # During off-diagonal contractions either ordered vertex can be a full
+    # q x nmo panel. The own-pole solve retains a separate zero-frequency RHS.
+    width = min(256//nrhs, pairs//spins, nmo or pairs)
+    while width >= 2:
+        cost = spins*(ri_workspace(q, t, width, nrhs) + 32*width*q*nmo)
+        cost += 96*pairs
+        # One ordered qsGW panel can otherwise retain most of the MO
+        # tensor in the transpose of each implicit Fock matvec.
+        if cost <= available and 8*width*q*nmo <= 128 << 20:
+            return width, cost
+        width //= 2
+    return 0, 0
 
 
 def _plan_retarded_batch(config, available, pairs, per_solve, *, extra=0):
@@ -74,7 +111,7 @@ def factor_promotion_bytes(factors, dtype):
 
 def plan_gw(factors, coefficients, *, nocc, n_targets, n_g, screening_shape, nw,
             max_memory=DEFAULT_MAX_MEMORY_MB, reserved_bytes=0, screening_config=None,
-            naux=None, retarded_config=None):
+            naux=None, retarded_config=None, spin_channels=1):
     """Reserve selected vertices, screening data and complex dense solve work.
 
     Caller-owned F/h/D/energies belong in reserved_bytes. Factor preparation
@@ -138,11 +175,17 @@ def plan_gw(factors, coefficients, *, nocc, n_targets, n_g, screening_shape, nw,
             retarded_config, q, transitions, dtype, maximum, resident, device, nrhs=int(bool(pairs)))
     elif screening_config is not None:
         real_working = iw_minimum+iw_per_rhs
-    # Only dense screening needs a full array of residue matrices for
-    # simultaneous probes. CPU and matrix-free queries use RHS projections.
+    # Preserve the small all-at-once GPU path when it already fits.
     dense_residue = pairs*dense_elements*complex_item
     projected = (retarded_config is not None or screening_config is not None
                  or getattr(device, "platform", "cpu") == "cpu" or dense_residue > available)
+    ri_width = 0
+    if (projected and screening_config is None and dtype == np.float64
+            and (retarded_config is None or isinstance(retarded_config, RetardedBatch))):
+        ri_width, ri_bytes = _ri_layout(q, transitions, pairs, available, spins=spin_channels)
+        # A graphical anchor may need the remaining space, so also budget
+        # for the original real-axis batch when the panel cannot coexist.
+        real_working = max(real_working, ri_bytes)
     working = max(imaginary_working, real_working if projected else dense_residue)
     # At an on-shell update the diagonal probes share W^R(0). Budget
     # the extra RHS panel and (for matrix-free action) transition products.
@@ -152,7 +195,7 @@ def plan_gw(factors, coefficients, *, nocc, n_targets, n_g, screening_shape, nw,
     if share:
         working = max(working, real_working + panel)
     return GWExecutionPlan(maximum, resident, working, frequencies, rhs, projected,
-                           screening_config, retarded_config, imaginary_working, share)
+                           screening_config, retarded_config, imaginary_working, share, ri_width)
 
 
 def plan_qsgw(factors, occupied_virtual, *, nw, max_memory=DEFAULT_MAX_MEMORY_MB,
@@ -210,8 +253,16 @@ def plan_qsgw(factors, occupied_virtual, *, nw, max_memory=DEFAULT_MAX_MEMORY_MB
         real_working = dense_elements*complex_item+extra
     else:
         real_working = imaginary_working
+    ri_width = 0
+    if (screening_config is None and dtype == np.float64
+            and (retarded_config is None or isinstance(retarded_config, RetardedBatch))):
+        ri_width, ri_bytes = _ri_layout(q, transitions, n*n, available-extra-8*q*q,
+                                        nrhs=2, nmo=n)
+        if ri_width:
+            real_working = extra+8*q*q+ri_bytes
     return GWExecutionPlan(maximum, resident, max(imaginary_working, real_working), 1, rhs,
-                           True, screening_config, retarded_config, imaginary_working)
+                           True, screening_config, retarded_config, imaginary_working,
+                           ri_panel_size=ri_width)
 
 
 def full_gw_working_bytes(naux, nmo, nw, *, transitions=None, screening_size=0, itemsize=8):

@@ -9,6 +9,7 @@ References
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import partial
 import weakref
 
 from gradscf.io._hooks import recorded
@@ -19,8 +20,11 @@ import numpy as np
 from gradscf.integrals.molecular.factorization import eri_pair_matrix_to_df_factors
 from .._memory import array_device, tree_storage_bytes, workspace_bytes
 from ..scf.reference import as_reference, reference_state_signature, _array_signature
-from .g0w0 import g0w0_cd_unrestricted, _mo_factors, _requested_orbitals, _validate_qp_controls
-from ._iterations import progress_options, run_driver
+from .evgw import _compiled_uev, _adaptive_driver, evgw_cd_unrestricted
+from .g0w0 import (
+    g0w0_cd_unrestricted, _mo_factors, _requested_orbitals, _validate_drpa_rank, _validate_qp_controls,
+)
+from ._iterations import evgw_options, progress_options, run_driver
 from .qp import SecularPath, resolve_qp_method
 
 
@@ -35,6 +39,12 @@ class UGW:
         orbital energies/coefficients, densities and ``h1e``.
     nw, eta:
         Imaginary-grid size and broadening.
+    broadening:
+        Molecular evGW and evGW0 accept "cd" (default) or "spectral" for a
+        single finite width on the self-energy poles.
+    ev_solver:
+        "standard" uses the ordinary iteration. "adaptive" predicts both
+        spin spectra together and corrects the full evGW or evGW0 CD residual.
     qp_policy, qp_scan:
         G0W0 branch selection and optional targeted ``QPScan``, as in
         :func:`g0w0_cd_unrestricted`. The iterative method remains ``qp_solver``.
@@ -46,11 +56,15 @@ class UGW:
 
     def __init__(self, mf, *, nw: int = 100, eta: float = 1e-3, qp_solver=None,
                  qp_policy="nearest_on_shell", qp_scan=None,
-                 method="g0w0", max_cycle=20, conv_tol=1e-6, damp=0.,
-                 max_memory=None, screening_config=None, retarded_config=None):
+                 method="g0w0", max_cycle=20, conv_tol=1e-6, damp=0., ev_solver="standard", broadening="cd",
+                 max_memory=None, screening_config=None, retarded_config=None,
+                 drpa_rank: int | tuple[int, ...] | None = None):
         if getattr(mf, "mo_energy", None) is None:
             raise RuntimeError("UGW requires a converged mean-field object; call mf.kernel() first.")
         self.qp_policy, self.qp_scan = qp_policy, qp_scan
+        self.drpa_rank = drpa_rank
+        self.ev_solver = ev_solver
+        self.broadening = broadening
         self.method, self.max_cycle, self.conv_tol, self.damp = method, max_cycle, conv_tol, damp
         self.qp_solver = resolve_qp_method(qp_solver) if self.method == "g0w0" else qp_solver
         self._scf = mf
@@ -87,8 +101,8 @@ class UGW:
         for name in ("rdm1", "h1e", "fock_matrix", "df_factors", "df_factors_lr", "df_omega", "rep_tensor", "dipole_integrals"):
             value = getattr(reference, name, None)
             arrays.append(None if value is None else _array_signature(value))
-        return (self.nw, self.eta, self.qp_solver, self.qp_policy, self.qp_scan,
-                self.method, self.max_cycle,
+        return (self.nw, self.eta, self.qp_solver, self.qp_policy, self.qp_scan, self.drpa_rank,
+                self.method, self.max_cycle, self.ev_solver, self.broadening,
                 self.max_memory, self.screening_config, self.retarded_config, self.auxbasis, self._conventional,
                 self.conv_tol, self.damp,
                 reference_state_signature(mf, allow_range_separated=True), tuple(arrays))
@@ -180,6 +194,8 @@ class UGW:
         factors = getattr(reference, "df_factors", None)
         if factors is not None:
             return factors
+        if self.drpa_rank is not None:
+            raise ValueError("drpa_rank requires RI factors from SCF or density_fit()")
         inputs = getattr(self._scf, "_scf_inputs", None)
         pair = getattr(inputs, "eri_pair_matrix", None) if inputs is not None else None
         if pair is not None:
@@ -217,7 +233,7 @@ class UGW:
         return self
 
     @recorded("gw")
-    def kernel(self, orbs: Sequence[int] | None = None, *, resume=None, progress_file=None,
+    def kernel(self, orbs: Sequence[int] | None = None, *, initial_guess=None, resume=None, progress_file=None,
                checkpoint_interval=None):
         self.iteration_history = {}
         self.result, self._source_key, self.converged = None, None, False
@@ -225,10 +241,12 @@ class UGW:
         progress = progress_options(self, resume, progress_file, checkpoint_interval)
         if self.method not in {"g0w0", "evgw", "evgw0"}:
             raise ValueError("GW method must be g0w0, evgw or evgw0")
+        outer = evgw_options(self, initial_guess)
         if self.screening_config is not None and self.method != "g0w0":
             raise NotImplementedError("Explicit dynamic screening configuration currently requires G0W0")
         qp_solver = _validate_qp_controls(self.qp_solver, self.qp_policy, self.qp_scan,
                                           method=self.method, eta=self.eta)
+        _validate_drpa_rank(self.drpa_rank, selected=not self._conventional, solver=qp_solver)
         mf = self._scf
         signature = self._source_signature()
         reference = as_reference(mf, allow_range_separated=True)
@@ -258,7 +276,6 @@ class UGW:
         hfx = float(getattr(reference, "exact_exchange_fraction", 0.0) or 0.0)
         if fock is None and abs(hfx - 1.0) > 1e-12:
             raise ValueError("A DFT GW starting point requires actual spin Fock matrices.")
-        from .evgw import evgw_cd_unrestricted
         driver = g0w0_cd_unrestricted if self.method == "g0w0" else evgw_cd_unrestricted
         potential = None
         if self.auxbasis is not None or self._conventional:
@@ -272,17 +289,22 @@ class UGW:
         controls = dict(max_memory=self.max_memory, reserved_bytes=extra,
                         retarded_config=self.retarded_config, v_mf_matrix=potential)
         if self.method != "g0w0":
-            controls.update(max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
-                            update_w=self.method == "evgw")
+            controls.update(outer)
+            if self.ev_solver == "adaptive":
+                orbs = _requested_orbitals(orbs, mo_energy.shape[1])
+                driver = partial(_adaptive_driver, _compiled_uev)
         else:
             controls.update(qp_solver=qp_solver, qp_policy=self.qp_policy, qp_scan=self.qp_scan,
                             screening_config=self.screening_config)
+            if self.drpa_rank is not None:
+                controls["drpa_rank"] = self.drpa_rank
             from ._memory import cpu_resolvent_inputs
 
             nmo = mo_energy.shape[1]
             orbs = _requested_orbitals(orbs, nmo)
             controls["resolvent_expansion"] = (
-                not self._conventional and self.screening_config is None and self.retarded_config is None
+                self.drpa_rank is None and not self._conventional
+                and self.screening_config is None and self.retarded_config is None
                 and self.eta > 0 and nmo >= 8
                 and not isinstance(qp_solver, SecularPath)
                 and orbs == tuple(range(nmo)) and df_factors.shape[0] >= 16
@@ -312,10 +334,10 @@ class UGW:
         self._source_key = signature
         return self.mo_energy
 
-    def run(self, orbs: Sequence[int] | None = None, *, resume=None, progress_file=None,
+    def run(self, orbs: Sequence[int] | None = None, *, initial_guess=None, resume=None, progress_file=None,
             checkpoint_interval=None) -> "UGW":
-        """Resume or checkpoint the eager outer iteration with an absolute max_cycle budget."""
-        self.kernel(orbs, resume=resume, progress_file=progress_file,
+        """Optionally seed evGW with a full spectrum in matching orbital order."""
+        self.kernel(orbs, initial_guess=initial_guess, resume=resume, progress_file=progress_file,
                     checkpoint_interval=checkpoint_interval)
         return self
 

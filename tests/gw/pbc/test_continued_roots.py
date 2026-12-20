@@ -30,15 +30,16 @@ def test_continued_query_reuses_executable_and_matches_complete_old_matrix_selec
     helper = module._continued_query
     helper.clear_cache()
     config = ScalarRootConfig(method='newton', ftol=1e-9, xtol=1e-9, maxiter=80)
-    compiled = None
-    for reference, fock, residues, poles, mu, broadening, nocc in _queries(eta):
+    for step, args in enumerate(_queries(eta)):
+        reference, fock, residues, poles, mu, broadening, nocc = args
         def correlation(omega):
             return jnp.einsum('l,lij->ij', 1/(omega-mu+1j*broadening-poles), residues)
         diagonal = jnp.diag(reference)
         expected = _solve_subspace_qp(reference, fock-diagonal, jnp.zeros_like(diagonal),
             correlation, config=config, occupied=jnp.arange(len(reference)) < nocc)
-        actual = helper(reference, fock, residues, poles, mu, broadening, nocc,
-                        root_config=config)
+        # Changing numerical inputs must work with tracing disabled.
+        with jax.no_tracing(step > 0):
+            actual = helper(*args, root_config=config)
         jax.block_until_ready(actual)
         assert np.asarray(actual['converged']).all()
         for name in expected:
@@ -51,8 +52,3 @@ def test_continued_query_reuses_executable_and_matches_complete_old_matrix_selec
                                            atol=3e-10, rtol=3e-10)
             else:
                 np.testing.assert_allclose(actual[name], expected[name], atol=3e-10, rtol=3e-10)
-        if compiled is None:
-            compiled = helper._cache_size()
-            assert compiled == 1
-        else:
-            assert helper._cache_size() == compiled

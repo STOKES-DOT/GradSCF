@@ -14,6 +14,7 @@ import numpy as np
 
 from ...solvers.poles import interpolate_causal, evaluate_poles, auxiliary_spectrum
 from ...pbc.kpoints import time_reversal_plan
+from .._subspace import solve_subspace_qp
 from .interpolation import periodic_weights, interpolate_operator
 
 
@@ -310,11 +311,10 @@ def interpolate_scgw(mf, model, result, fits, kpoints, frequencies, *, eta=.01,
 @partial(jax.jit, static_argnames=('root_config',))
 def _continued_query(reference, fock, residues, poles, mu, eta, nocc, *, root_config):
     """Reuse the full shared matrix QP selector across numerical query data."""
-    from .query import _solve_subspace_qp
     def correlation(omega):
         return jnp.einsum('l,lij->ij', 1/(omega-mu+1j*eta-poles), residues)
     diagonal = jnp.diag(reference)
-    return _solve_subspace_qp(reference, fock-diagonal, jnp.zeros_like(diagonal),
+    return solve_subspace_qp(reference, fock-diagonal, jnp.zeros_like(diagonal),
         correlation, config=root_config, occupied=jnp.arange(len(reference)) < nocc)
 
 

@@ -39,6 +39,8 @@ from jaxtyping import Array
 
 from .g0w0 import (
     g0w0_cd_restricted,
+    _prediction_rank,
+    _validate_drpa_rank,
     _run_g0w0_numerics,
     _run_g0w0_residual,
     _prepare_unrestricted,
@@ -52,6 +54,63 @@ from ..scf.autodiff import SCFDifferentiationConfig
 from ..solvers.nonlinear import NonlinearConfig, attach_root, solve_nonlinear
 from .outer_response import linear_config, require_occupation_gap, require_valid, require_real
 from ._continuation import check_steps, continuation_seed, path_width, stopped_trajectory
+
+
+# Static algorithm and layout only. Molecular arrays stay dynamic.
+_EV_STATIC = ("nocc", "orbs", "nw", "eta", "max_iter", "tol", "damping", "update_w",
+              "max_memory", "reserved_bytes", "retarded_config", "ev_solver", "broadening",
+              "diis_space", "diff_mode", "response_preconditioner", "differentiation", "_tracking_trial")
+
+
+def _width_layout(broadening, eta, config, continuation_eta=None):
+    if broadening == "cd":
+        return config
+    if broadening != "spectral":
+        raise ValueError("broadening must be 'cd' or 'spectral'")
+    if not 0 < float(eta) < float("inf") or continuation_eta is not None:
+        raise ValueError("Spectral broadening requires a fixed finite positive eta")
+    from ._retarded import RetardedBatch
+    if config is not None and not isinstance(config, RetardedBatch):
+        raise ValueError("Spectral broadening requires direct retarded screening")
+    return config or RetardedBatch()
+
+
+def _spectral_preparation(data, nw, eta, rank=None):
+    """Keep a shared frequency grid away from the removable z = iν singularity."""
+    from .freq import scaled_legendre_grid
+
+    plan = data["plan"]
+    if not plan.retarded_batch_size:
+        raise ValueError("Spectral broadening needs a retarded batch in the prepared layout")
+    nu, weights = data["grid"] if "grid" in data else scaled_legendre_grid(nw)
+    # Changing the common Gauss-Legendre scale preserves the integral on
+    # [0, infinity). Both the fixed W0 and moving W use this exact grid.
+    near = jnp.min(jnp.abs(nu-eta)) < 0.1*eta/nw
+    scale = jnp.where(near, 1.+1./nw, 1.)
+    # Projected predictors must not restore a transition-square workspace.
+    plan = replace(plan, spectral_width=True, spectral_frame=rank is None)
+    return dict(data, plan=plan, grid=(nu*scale, weights*scale))
+
+
+def _adaptive_driver(solve, *, _on_iteration=None, _progress=None, **inputs):
+    if _progress is not None:
+        raise ValueError("Adaptive evGW cannot resume or checkpoint an outer iteration")
+    from .._memory import array_device, compiled_memory_mb, workspace_bytes
+    device = array_device(*jax.tree.leaves(inputs["mo_energy"]))
+    budget = compiled_memory_mb(inputs["max_memory"], device)
+    inputs["max_memory"] = budget
+    if "_preparation" in inputs:
+        data = inputs["_preparation"]
+        plan = data["plan"]
+        budget = min(budget, plan.max_memory)
+        workspace_bytes(budget, device=device, resident_bytes=plan.resident_bytes+plan.working_bytes)
+        inputs["_preparation"] = dict(data, plan=replace(plan, max_memory=budget))
+    result = solve(**inputs)
+    if _on_iteration is not None and result.ev_iterations is not None:
+        _on_iteration(residual_norm=jnp.max(jnp.abs(result.qp_residual)),
+                      predictor_steps=result.ev_iterations.predictor_steps,
+                      cd_steps=result.ev_iterations.cd_steps)
+    return result
 
 
 def _converged_result(result, computed, tol, converged):
@@ -69,6 +128,23 @@ def _converged_result(result, computed, tol, converged):
     return replace(result, converged=converged & jnp.all(mask),
                    converged_mask=mask,
                    qp_computed_mask=computed)
+
+
+def _validate_solver(ev_solver, update_w, eta, diis_space, progress, differentiation,
+                     response_preconditioner, continuation_steps=0):
+    if ev_solver not in ("standard", "adaptive"):
+        raise ValueError("ev_solver must be 'standard' or 'adaptive'")
+    if ev_solver == "adaptive":
+        if continuation_steps or diis_space or progress is not None:
+            raise ValueError("Adaptive evGW uses its own predictor and secant history, without DIIS, continuation or restart")
+        if not (0 < float(eta) < float("inf")):
+            raise ValueError("Adaptive evGW requires finite positive eta")
+    if type(update_w) is not bool:
+        raise TypeError("update_w must be boolean")
+    if type(response_preconditioner) is not bool:
+        raise TypeError("response_preconditioner must be boolean")
+    if response_preconditioner and differentiation is None:
+        raise ValueError("response_preconditioner requires implicit differentiation")
 
 
 def _minimum_slope(z, strength, computed):
@@ -151,9 +227,11 @@ def _evgw_loop(
     continuation_eta=None,
     continuation_inverse=None,
     ev_solver="standard",
+    drpa_rank=None,
     reuse_inverse=False,
     response_preconditioner=None,
     response_bytes=0,
+    _tracking_trial=False,
     _on_iteration=None,
     _progress=None,
     **kwargs,
@@ -231,10 +309,13 @@ def _evgw_loop(
         def residual(energy):
             if occupations is not None:
                 require_occupation_gap(energy, occupations, "evGW")
-            result = driver(mo_energy_poles=energy, evaluate_only=True, **kwargs)
+            if residual_driver is None:
+                error = driver(mo_energy_poles=energy, evaluate_only=True, **kwargs).qp_residual
+            else:
+                error = residual_driver(mo_energy_poles=energy, **kwargs)
             # Unrequested levels follow the original MF spectrum. Their
             # equations must not be zero rows in the outer response Jacobian.
-            return jnp.where(computed, result.qp_residual, energy - mo_energy_mf)
+            return jnp.where(computed, error, energy - mo_energy_mf)
 
         def body(state):
             energy, iteration, _, _ = state
@@ -249,10 +330,11 @@ def _evgw_loop(
             from ._adaptive import adaptive_root
             energy, norm, done, inverse, info = adaptive_root(
                 residual, e_old, mo_energy_mf, kwargs["_preparation"], orbs=kwargs["orbs"],
-                green=kwargs["g_orbitals"], occupied=kwargs["screening_occupied"],
-                virtual=kwargs["screening_virtual"], nocc=occupations,
+                green=kwargs.get("g_orbitals"), occupied=kwargs.get("screening_occupied"),
+                virtual=kwargs.get("screening_virtual"), nocc=occupations,
                 update_w=kwargs["screening_energy"] is None, eta=kwargs["eta"],
-                max_iter=max_iter, tol=tol, damping=damping, warm_start=initial_guess is not None)
+                max_iter=max_iter, tol=tol, damping=damping, warm_start=initial_guess is not None,
+                drpa_rank=drpa_rank, tracking_trial=_tracking_trial)
             if _on_iteration is not None:
                 _on_iteration(residual_norm=norm, predictor_steps=info.predictor_steps,
                               cd_steps=info.cd_steps)
@@ -282,12 +364,12 @@ def _evgw_loop(
                     (seed, jnp.array(0), jnp.array(jnp.inf), jnp.array(False)))
             energy, _, norm, done = stopped_trajectory(numerical_forward, e_old)
         norm, done = jax.tree.map(jax.lax.stop_gradient, (norm, done))
-        require_valid(done, norm, "evGW")
+        require_valid(done, norm, "evGW dRPA rank agreement" if isinstance(drpa_rank, tuple) else "evGW")
         if not diis_space or continuation_steps:
             if adaptive and reuse_inverse and inverse is not None:
                 # Reuse the already available inverse for the full coupled
                 # implicit response, including the transpose solve.
-                apply = lambda v: inverse @ v
+                apply = lambda v: (inverse @ v.ravel()).reshape(v.shape)
             else:
                 apply = None if response_preconditioner is None else response_preconditioner(energy)
             energy = attach_root(residual, energy, config=config, converged=done,
@@ -347,6 +429,8 @@ def evgw_cd_restricted(
     diis_space: int = 0,
     initial_guess: Array | None = None,
     ev_solver: str = "standard",
+    broadening: str = "cd",
+    drpa_rank: int | tuple[int, ...] | None = None,
     continuation_steps: int = 0,
     continuation_method: str = "coupling",
     continuation_eta: float | None = None,
@@ -368,6 +452,7 @@ def evgw_cd_restricted(
     _preparation=None,
     _on_iteration=None,
     _progress=None,
+    _tracking_trial=False,
 ) -> GWResult:
     """Spin-restricted evGW with contour deformation.
 
@@ -391,6 +476,10 @@ def evgw_cd_restricted(
     its shape is the full mean-field spectrum. Unrequested levels stay at MF.
     Its tangent is ignored, while the original MF/G/W inputs retain response.
     Neither an initial guess nor DIIS selects a global largest-weight branch.
+    ``broadening="spectral"`` uses a single Lorentzian width on the
+    self-energy poles. The default "cd" keeps the original CD convention.
+    ``drpa_rank`` optionally projects only the adaptive RI predictor.
+    An approximate initial spectrum can lead to a different converged branch.
     ``ev_solver="adaptive"`` builds a numerical multipole predictor,
     repairs weak or stalled rows, then uses coupled inverse secant updates
     on the complete CD equation. The response always uses that equation.
@@ -421,19 +510,11 @@ def evgw_cd_restricted(
     nocc = int(nocc)
     if not 0 < nocc < mo_energy.size:
         raise ValueError("Restricted GW requires occupied and virtual orbitals")
-    if ev_solver not in ("standard", "adaptive"):
-        raise ValueError("ev_solver must be 'standard' or 'adaptive'")
-    if ev_solver == "adaptive":
-        if continuation_steps or diis_space or _progress is not None:
-            raise ValueError("Adaptive evGW uses its own predictor and secant history, without DIIS, continuation or restart")
-        if not (0 < float(eta) < float("inf")):
-            raise ValueError("Adaptive evGW requires finite positive eta")
-    if type(update_w) is not bool:
-        raise TypeError("update_w must be boolean")
-    if type(response_preconditioner) is not bool:
-        raise TypeError("response_preconditioner must be boolean")
-    if response_preconditioner and differentiation is None:
-        raise ValueError("response_preconditioner requires implicit differentiation")
+    retarded_config = _width_layout(broadening, eta, retarded_config, continuation_eta)
+    _validate_solver(ev_solver, update_w, eta, diis_space, _progress, differentiation,
+                     response_preconditioner, continuation_steps)
+    _validate_drpa_rank(drpa_rank, solver=ev_solver, selected=df_factors is not None
+                        or (_preparation is not None and "vertices" in _preparation))
     if (response_preconditioner or continuation_steps) and all(x is None for x in (
             df_factors, _preparation, eri, eri_pair_matrix, direct_basis)):
         raise ValueError("The pole preconditioner requires RI vertices or four-center integrals")
@@ -449,6 +530,9 @@ def evgw_cd_restricted(
     gi = _window_indices(g_orbitals, range(mo_energy.size), "g_orbitals")
     oi = _window_indices(screening_occupied, range(nocc), "screening_occupied")
     va = _window_indices(screening_virtual, range(nocc, mo_energy.size), "screening_virtual")
+    if drpa_rank is not None and not (gi and oi and va):
+        raise ValueError("drpa_rank requires nonempty G and screening windows")
+    drpa_rank = _prediction_rank(drpa_rank, len(oi)*len(va))
     if _preparation is not None:
         sources = sum(x is not None for x in (eri, eri_pair_matrix, direct_basis))
         if "vertices" in _preparation:
@@ -474,8 +558,10 @@ def evgw_cd_restricted(
             nw=nw, fock=fock_matrix, hcore=hcore_matrix, density=density_matrix,
             v_mf=v_mf_matrix, max_memory=max_memory, reserved_bytes=reserved_bytes,
             screening_config=screening_config, retarded_config=retarded_config)
+    if broadening == "spectral":
+        data = _spectral_preparation(data, nw, eta, drpa_rank)
     if not update_w:
-        frequencies, _ = scaled_legendre_grid(nw)
+        frequencies, _ = data["grid"] if "grid" in data else scaled_legendre_grid(nw)
         frequencies = jnp.concatenate((jnp.zeros(1), frequencies))
         pair = (mo_energy[jnp.asarray(oi, dtype=jnp.int32)],
                 mo_energy[jnp.asarray(va, dtype=jnp.int32)])
@@ -483,6 +569,12 @@ def evgw_cd_restricted(
                      if "vertices" in data
                      else screened(data, (pair[1][None, :]-pair[0][:, None]).reshape(-1), frequencies))
         data = {**data, "projected": projected}
+        if data["plan"].ri_panel_size and "vertices" in data and continuation_eta is None:
+            # G moves but W0 (including its preconditioner) stays in the
+            # reference frame. Preserve its parameter and geometry response.
+            from ._ri_panel import prepare_ri_panel
+            channels = ((pair, data["vertices"]["b_ov"], 2.),)
+            data["fixed_ri"] = prepare_ri_panel(channels, 0. if data["plan"].spectral_width else eta)
     inverse = None
     response_bytes = 0
     if ev_solver == "adaptive" and response_preconditioner:
@@ -522,10 +614,12 @@ def evgw_cd_restricted(
         response_preconditioner=inverse if response_preconditioner else None,
         continuation_steps=continuation_steps, continuation_method=continuation_method,
         continuation_inverse=inverse, continuation_eta=continuation_eta, ev_solver=ev_solver,
+        drpa_rank=drpa_rank,
         response_bytes=response_bytes, reuse_inverse=response_preconditioner,
         residual_driver=_run_g0w0_residual,
         _on_iteration=_on_iteration,
         _progress=_progress,
+        _tracking_trial=_tracking_trial and iw_time_grid is None,
         mo_energy=mo_energy,
         mo_coeff=mo_coeff,
         nocc=int(nocc),
@@ -553,7 +647,11 @@ def evgw_cd_restricted(
         screening_virtual=va,
     )
 
-    return replace(result, method="evgw" if update_w else "evgw0")
+    used = None
+    if isinstance(drpa_rank, tuple):
+        used = jnp.where(result.qp_computed_mask, result.ev_iterations.rank_used, -1)
+    return replace(result, method="evgw" if update_w else "evgw0",
+                   drpa_rank=drpa_rank, drpa_used=used)
 
 
 def evgw_cd_unrestricted(
@@ -577,6 +675,9 @@ def evgw_cd_unrestricted(
     initial_guess=None,
     differentiation: SCFDifferentiationConfig | None = None,
     update_w: bool = True,
+    ev_solver: str = "standard",
+    broadening: str = "cd",
+    response_preconditioner: bool = False,
     max_memory: float = DEFAULT_MAX_MEMORY_MB,
     reserved_bytes: int = 0,
     v_mf_matrix=None,
@@ -584,6 +685,7 @@ def evgw_cd_unrestricted(
     _preparation=None,
     _on_iteration=None,
     _progress=None,
+    _tracking_trial=False,
 ) -> GWResult:
     """Spin-unrestricted evGW; ``update_w=False`` keeps the initial W spectra.
 
@@ -591,20 +693,30 @@ def evgw_cd_unrestricted(
     including the initial-spectrum dependence of W0. The fixed orbital
     vertices and, for evGW0, static and imaginary-axis W0 are shared across
     iterations. Real-axis residues follow the current poles.
+    ``broadening="spectral"`` uses the same single-width pole convention
+    as the restricted driver. The default is "cd".
     ``diis_space>0`` uses the same shared DIIS/implicit contract as the
     restricted driver, packing both spin spectra into one coupled residual.
+    ``ev_solver="adaptive"`` uses one spin-summed spectrum and separate
+    Green levels. It accepts RI or four-center inputs and can reuse the
+    stopped inverse for implicit response with ``response_preconditioner=True``.
     ``initial_guess`` is an optional real (2,nmo) full numerical pole spectrum;
     the original MF base and unrequested levels are unchanged.
     """
     require_real(mo_energy, mo_coeff, df_factors, fock_matrix, hcore_matrix, density_matrix, v_mf_matrix)
-    if type(update_w) is not bool:
-        raise TypeError('update_w must be boolean')
+    retarded_config = _width_layout(broadening, eta, retarded_config)
+    _validate_solver(ev_solver, update_w, eta, diis_space, _progress, differentiation,
+                     response_preconditioner)
+    if response_preconditioner and ev_solver != "adaptive":
+        raise ValueError("Unrestricted response_preconditioner requires adaptive evGW")
     inputs = _prepare_unrestricted(
         mo_energy=mo_energy, mo_coeff=mo_coeff, nocc=nocc, df_factors=df_factors,
         fock_matrix=fock_matrix, hcore_matrix=hcore_matrix, density_matrix=density_matrix,
         nw=int(nw), orbs=orbs, max_memory=max_memory, reserved_bytes=reserved_bytes,
         v_mf_matrix=v_mf_matrix, retarded_config=retarded_config, _preparation=_preparation,
         eri=eri, eri_pair_matrix=eri_pair_matrix, direct_basis=direct_basis)
+    if broadening == "spectral":
+        inputs["_preparation"] = _spectral_preparation(inputs["_preparation"], nw, eta)
     e0 = jnp.stack(inputs["mo_energy"])
     if not update_w:
         require_occupation_gap(e0, inputs["nocc"], "evGW0")
@@ -617,13 +729,22 @@ def evgw_cd_unrestricted(
         else:
             projected = _screen_unrestricted(preparation, inputs["mo_energy"])
         inputs["_preparation"] = dict(preparation, projected=projected)
+        plan = preparation["plan"]
+        if plan is not None and plan.ri_panel_size and "vertices" in preparation:
+            from ._ri_panel import prepare_ri_panel
+            channels = tuple((e, v["b_ov"], 1.) for e, v in zip(
+                inputs["mo_energy"], preparation["vertices"]))
+            inputs["_preparation"]["fixed_ri"] = prepare_ri_panel(channels, 0. if plan.spectral_width else eta)
 
     result = _evgw_loop(
         _run_ugw_numerics,
         e0,
-        residual_driver=_run_ugw_residual,
+        residual_driver=_run_ugw_residual, ev_solver=ev_solver,
+        reuse_inverse=response_preconditioner,
+        response_bytes=e0.size**2*e0.dtype.itemsize if response_preconditioner else 0,
         _on_iteration=_on_iteration,
         _progress=_progress,
+        _tracking_trial=_tracking_trial,
         **inputs,
         eta=float(eta),
         diff_mode=diff_mode,
@@ -637,6 +758,15 @@ def evgw_cd_unrestricted(
     )
 
     return replace(result, method="evgw" if update_w else "evgw0")
+
+
+# Facades and external-parameter tracking share the same executables.
+_compiled_ev = jax.jit(evgw_cd_restricted, static_argnames=(
+    *_EV_STATIC, "g_orbitals", "screening_occupied", "screening_virtual",
+    "screening_config", "drpa_rank", "continuation_steps", "continuation_method",
+    "continuation_eta",
+))
+_compiled_uev = jax.jit(evgw_cd_unrestricted, static_argnames=_EV_STATIC)
 
 
 __all__ = ["evgw_cd_restricted", "evgw_cd_unrestricted"]

@@ -1,4 +1,4 @@
-"""Molecular CD residues with one real dRPA frame for many complex shifts."""
+"""Molecular CD residues with shared transition or auxiliary-space solves."""
 from dataclasses import replace
 from typing import NamedTuple
 
@@ -6,9 +6,11 @@ import jax
 import jax.numpy as jnp
 
 from .._memory import array_device, workspace_bytes
+from ._drpa import ProjectedSpectrum, projected_spectrum, projection_bytes
 from ._graphical import grid_options, grid_workspace
 from ._low_rank import drpa_eigh
-from ._qp_anchor import anchor_workspace
+from ._ri_panel import prepare_ri_panel, ri_resident
+from ._qp_anchor import anchor_workspace, secular_anchor
 
 
 class ShiftedCD(NamedTuple):
@@ -16,6 +18,10 @@ class ShiftedCD(NamedTuple):
     vectors: jax.Array
     matrix: jax.Array
     diagonal: jax.Array
+    # For streamed projections the real auxiliary map and complex scale
+    # replace two full (target, transition, Green) arrays.
+    projector: jax.Array | None = None
+    scale: jax.Array | None = None
 
 
 def _charge_vertices(channels):
@@ -29,13 +35,185 @@ def _charge_vertices(channels):
 
 
 def spin_graphical_frame(channels):
-    """One stopped real anchor basis beside the complex CPU resolvent."""
+    """One stopped charge spectrum for both spin-specific graphical scans."""
     from ..solvers.linear.shifted import ShiftedFactorization
 
     gap, b = _charge_vertices(channels)
     t = b*jnp.sqrt(gap)
     matrix = jax.lax.stop_gradient(jnp.diag(gap**2)+t.T@t)
     return ShiftedFactorization(matrix, *drpa_eigh(matrix))
+
+
+def _shift_layout(n, q, p, g, spins, available, search, *, ri, auxiliary):
+    """Choose a representation and storage schedule using static shapes only.
+
+    The estimate counts projected products per probe. Dense iterations
+    apply the transition matrix and two changes of basis. In the RI route
+    two rectangular products and one static inverse replace these. Values
+    below estimate costs and never set a solver's stopping criterion.
+    """
+    dense = 5*3*n*n
+    if ri and auxiliary and dense > 40*q*(2*n+q):
+        return None
+    if ri and not auxiliary and n >= 8 and dense > q*q*(n+q/3):
+        return None
+    # Lifetimes: frame construction, numerical grid with the live frame,
+    # and active CD panels with a single dense repair are disjoint.
+    frame = 16*(2*n*n + q*n + 4*n)
+    setup = 16*(10*n*n + 3*q*n)
+    repair = 16*6*n*n
+    if setup > available:
+        return None
+    # A symmetric primal does not justify dropping an ordered tangent.
+    # Store both only if bounded. Otherwise project the active RHS on
+    # demand in contract_poles, independently of the total target count.
+    cache = 16*2*p*n*g*spins
+    width = min(256, p*g)
+    while width:
+        panel = 16*width*(12*n+4*q)*spins
+        free = available-frame-max(search*spins, repair*spins+panel)
+        if free >= 0:
+            keep = cache <= min(128 << 20, free)
+            return width, keep, frame+(cache if keep else 0)
+        width //= 2
+    return None
+
+
+def prepare_cd(shared, stacked, scan, *, graphical, fixed=None, drpa_rank=None, targets=None):
+    """Select once per W spectrum. Retries only slice external orbital data."""
+    rows = stacked if isinstance(stacked, tuple) else (stacked,)
+    if drpa_rank is not None and graphical and shared.get("transition") is None:
+        t = sum(ov.shape[1]*ov.shape[2] for _, ov, _ in shared["channels"])
+        if isinstance(drpa_rank, tuple) or drpa_rank < t:
+            return _prepare_reduced(shared, rows, scan, drpa_rank, fixed, targets), stacked
+    if graphical or shared["execution_plan"].spectral_frame:
+        prepared, projected = prepare_shifts(shared, stacked, scan)
+        if "shifted" in prepared:
+            return prepared, projected
+    plan = shared["execution_plan"]
+    if not plan.ri_panel_size or shared.get("transition") is not None:
+        return shared, stacked
+    left = rows[0]["b_pm"]
+    p, q, g = left.shape
+    t = sum(ov.shape[1]*ov.shape[2] for _, ov, _ in shared["channels"])
+    if not (t and p and g):
+        return shared, stacked
+    available = workspace_bytes(plan.max_memory, resident_bytes=plan.resident_bytes,
+                                device=array_device(left))
+    per_spin = (available-ri_resident(q, t))//len(rows)
+    if graphical:
+        _, points, keep = grid_options(scan)
+        if per_spin < anchor_workspace(t, q, g) + grid_workspace(points, t*g, p, keep):
+            return shared, stacked
+        if len(rows) > 1:
+            # Each spin's preflight includes a full eigensolve reservation.
+            # The charge spectrum depends on W alone. Both scans can use it.
+            shared = dict(shared, anchor_frame=spin_graphical_frame(shared["channels"]))
+    width = 0. if plan.spectral_width else shared["eta"]
+    panel = fixed if fixed is not None else prepare_ri_panel(shared["channels"], width)
+    charged = replace(plan, resident_bytes=plan.resident_bytes+available-per_spin)
+    return dict(shared, ri_panel=panel, execution_plan=charged), stacked
+
+
+def _same_peak(old, new, eta):
+    """Conservative empirical agreement of two isolated dominant grid peaks."""
+    za, zb = old.weights[:, 0], new.weights[:, 0]
+    dz = jnp.abs(za-zb)
+    radius = jnp.minimum(old.radius, new.radius)
+
+    def isolated(grid, weight):
+        runner_up = (grid.weights[:, 1] if grid.weights.shape[1] > 1
+                     else jnp.where(grid.count <= 1, 0., weight))
+        return ((weight > .5) & (weight-weight*0.05 > runner_up)
+                & (weight-runner_up > 4*dz))
+
+    return (old.valid & new.valid & (radius >= 2*eta)
+            & (jnp.abs(old.energy-new.energy) <= jnp.minimum(eta, .25*radius))
+            & (dz <= .05) & isolated(old, za) & isolated(new, zb))
+
+
+def _checked_grids(shared, rows, targets, graph, gap, vertex, ranks):
+    """Compare two spectra, then refine only unresolved rows of either spin."""
+    gap, vertex = jax.lax.stop_gradient((gap, vertex))
+
+    def scan(rank, previous=None):
+        if rank == gap.size:
+            values, modes = drpa_eigh(jnp.diag(gap**2) + vertex.T @ vertex)
+            spectrum = ProjectedSpectrum(jnp.sqrt(values), modes.T @ vertex.T)
+        else:
+            spectrum = projected_spectrum(gap, vertex, rank)
+        outputs = []
+        for spin, (energy, sign, center, base) in enumerate(targets):
+            ctx = dict(shared, mo_energy=energy, occupation_sign=sign, ef=0., reduced=spectrum)
+            rescan = None
+            if previous is not None:
+                old, used, pending = previous[spin]
+                if rank != ranks[1]:
+                    rescan = old, pending
+            grid = secular_anchor(base, ctx, rows[spin], graph=graph, centers=center, rescan=rescan)
+            if previous is None:
+                used = jnp.full(base.shape, rank, jnp.int32)
+                pending = jnp.ones_like(base, bool)
+            else:
+                used = jnp.where(pending, rank, used)
+                if rank == gap.size:
+                    pending = jnp.zeros_like(pending)
+                else:
+                    pending = pending & ~_same_peak(old, grid, shared["eta"])
+            outputs.append((grid, used, pending))
+        return tuple(outputs)
+
+    state = scan(ranks[1], scan(ranks[0]))
+    from ._local_drpa import local_checks
+    state, local_retry = local_checks(state, rows, targets, graph, gap, vertex, shared["eta"], ranks)
+    for rank in ranks[2:]:
+        active = jnp.any(jnp.stack([pending.any() for _, _, pending in state]))
+        state = jax.lax.cond(active, lambda s: scan(rank, s), lambda s: s, state)
+    # Unchecked reduced runners-up must not replace a failed checked winner.
+    checked = []
+    for (grid, used, pending), retry in zip(state, local_retry):
+        # For a projected ceiling allow only a verified three-peak prefix.
+        # An explicit full ceiling instead rechecks any failed step there.
+        retry = retry & (ranks[-1] < gap.size)
+        blocked = retry[:, None] & (jnp.arange(grid.radii.shape[1]) >= 3)
+        grid = grid._replace(valid=grid.valid & ~pending,
+                             radii=jnp.where(blocked, 0., grid.radii))
+        checked.append((grid, used, (used < gap.size) & ~retry))
+    return tuple(checked)
+
+
+def _prepare_reduced(shared, rows, scan, rank, fixed, targets=None):
+    """Share one numerical charge spectrum. CD still uses all RI transitions."""
+    plan = shared["execution_plan"]
+    channels = shared["channels"]
+    left = rows[0]["b_pm"]
+    p, q, g = left.shape
+    t = sum(ov.shape[1]*ov.shape[2] for _, ov, _ in channels)
+    available = workspace_bytes(plan.max_memory, resident_bytes=plan.resident_bytes,
+                                device=array_device(left))
+    # Explicit rank requests cannot fall through to a dense eigensolve.
+    extra = ri_resident(q, t) if plan.ri_panel_size else 0
+    graph = grid_options(scan)
+    _, points, keep = graph
+    ceiling = rank[-1] if isinstance(rank, tuple) else rank
+    search = anchor_workspace(ceiling, q, g, cached=True) + grid_workspace(points, ceiling*g, p, keep)
+    if isinstance(rank, tuple):
+        # The previous grid and rank labels live across a refinement.
+        extra += len(rows)*p*8*(3*keep+10)
+    if extra + max(projection_bytes(t, q, ceiling), len(rows)*search) > available:
+        raise ValueError("Projected dRPA and graphical workspace exceed max_memory")
+    gap, b = _charge_vertices(channels)
+    per_spin = (available-extra)//len(rows)
+    charged = replace(plan, resident_bytes=plan.resident_bytes+available-per_spin)
+    result = dict(shared, execution_plan=charged)
+    if isinstance(rank, tuple):
+        result["rank_grids"] = _checked_grids(result, rows, targets, graph, gap,
+                                              b*jnp.sqrt(gap), rank)
+    else:
+        result["reduced"] = projected_spectrum(gap, b*jnp.sqrt(gap), rank)
+    if plan.ri_panel_size:
+        result["ri_panel"] = fixed if fixed is not None else prepare_ri_panel(channels, shared["eta"])
+    return result
 
 
 def prepare_shifts(shared, stacked, scan):
@@ -59,24 +237,26 @@ def prepare_shifts(shared, stacked, scan):
         n = transition["gap"].size
     left = rows[0][left_key]
     p, q, g = left.shape
-    # Limit dense transition storage. A very small auxiliary basis
-    # already makes direct dielectric solves cheaper than this transform.
-    if not (n and p and g) or n > 1024 or n > 4*q:
+    if not (n and p and g):
         return shared, stacked
     if len(rows) == 1 and not plan.retarded_batch_size and n < 8:
         return shared, stacked
-    _, points, keep = grid_options(scan)
+    # The single-width contour has no search workspace. Restrict the
+    # extra eigensolve to small frames with many simultaneous transfers.
+    if plan.spectral_frame and (n > 512 or n > p*g*len(rows)):
+        return shared, stacked
     available = workspace_bytes(plan.max_memory, resident_bytes=plan.resident_bytes,
                                 device=array_device(left))
-    # Include the real frame, the complex operator, projected vertices,
-    # residuals, a single-column LU repair and transient basis transforms.
-    required = 16*(10*n*n + 3*q*n + len(rows)*(2*p*n*g + 12*n*min(256, p*g)))
-    search = anchor_workspace(n, q, g) + grid_workspace(points, n*g, p, keep)
-    # Independent spin roots can overlap. Allocate only a per-spin share
-    # of the remaining grid workspace to each local panel planner.
-    per_spin = (available-required)//len(rows)
-    if max(search, plan.working_bytes) > per_spin:
+    search = 0
+    if not plan.spectral_frame:
+        _, points, keep = grid_options(scan)
+        search = anchor_workspace(n, q, g, cached=True) + grid_workspace(points, n*g, p, keep)
+    layout = _shift_layout(n, q, p, g, len(rows), available, search,
+                           ri=transition is None, auxiliary=plan.ri_panel_size)
+    if layout is None:
         return shared, stacked
+    width, keep_vertices, resident = layout
+    per_spin = (available-resident)//len(rows)
     if transition is None:
         gap, b = _charge_vertices(shared["channels"])
         v = b.T @ b
@@ -85,19 +265,50 @@ def prepare_shifts(shared, stacked, scan):
     def operator(d):
         t = jnp.sqrt(d)
         return jnp.diag(d**2)+t[:, None]*v*t
-    values, vectors = drpa_eigh(jax.lax.stop_gradient(operator(gap)))
-    d = gap-1j*shared["eta"]
-    matrix = operator(d)
-    # Diagonal in the real frame includes the actual finite width.
-    diagonal = jnp.sum(vectors*(jax.lax.stop_gradient(matrix) @ vectors), axis=0)
+    real = operator(gap)
+    values, vectors = drpa_eigh(jax.lax.stop_gradient(real))
+    if plan.spectral_width:
+        # Broadening is entirely in the shift. Keep the live operator for
+        # implicit response, reusing the eigenvalues only in the solver.
+        d = gap.astype(jnp.result_type(real, 1j))
+        matrix = real.astype(d.dtype)
+        diagonal = values.astype(d.dtype)
+    else:
+        d = gap-1j*shared["eta"]
+        matrix = operator(d)
+        diagonal = jnp.sum(vectors*(jax.lax.stop_gradient(matrix) @ vectors), axis=0)
+    charged = replace(plan, resident_bytes=plan.resident_bytes+available-per_spin,
+                      shift_panel_size=width)
     state = ShiftedCD(values, vectors, matrix, diagonal)
-    def vertex(x):
-        return jnp.sqrt(d)[None, :, None] * (b.T @ x if transition is None else 2*x)
-    charged = replace(plan, resident_bytes=plan.resident_bytes+available-per_spin)
-    transformed = tuple(dict(row, shift_left=vertex(row[left_key]),
-                             shift_right=vertex(row[right_key])) for row in rows)
-    return (dict(shared, shifted=state, execution_plan=charged),
-            transformed if isinstance(stacked, tuple) else transformed[0])
+    if keep_vertices:
+        def vertex(x):
+            return jnp.sqrt(d)[None, :, None] * (b.T @ x if transition is None else 2*x)
+
+        def project(row):
+            left = vertex(row[left_key])
+            right = left if row[left_key] is row[right_key] else vertex(row[right_key])
+            return dict(row, shift_left=left, shift_right=right)
+        transformed = tuple(project(row) for row in rows)
+        stacked = transformed if isinstance(stacked, tuple) else transformed[0]
+    else:
+        scale = jnp.sqrt(d) if transition is None else 2*jnp.sqrt(d)
+        state = state._replace(projector=b if transition is None else None, scale=scale)
+    return dict(shared, shifted=state, execution_plan=charged), stacked
+
+
+def projected_action(state, frequencies, rhs, eta):
+    """Project only the active poles, applying both ordered maps for AD."""
+    if state.scale is None:
+        return shifted_action(state, frequencies, rhs, eta)
+    b = state.projector
+    col = rhs[..., 0]
+    if b is not None:
+        col = col @ b
+    y = shifted_action(state, frequencies, (col*state.scale)[..., None], eta)[..., 0]
+    y = y*state.scale
+    if b is not None:
+        y = jax.lax.complex(y.real @ b.T, y.imag @ b.T)
+    return y[..., None]
 
 
 def _refine(operator, rhs, vectors, denominator, *, rtol, atol, steps):

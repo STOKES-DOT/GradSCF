@@ -19,12 +19,14 @@ def uhf(h3):
     return scf.UHF(h3, conv_tol=1.e-12, max_cycle=120).run()
 
 
-@pytest.mark.parametrize("method,auxbasis", [
-    ("g0w0", None), ("g0w0", "weigend"), ("evgw0", "weigend"), ("evgw", "weigend")])
-def test_doublet_spectrum_and_optical_response(uhf, method, auxbasis, monkeypatch):
+@pytest.mark.parametrize("method,auxbasis,options", [
+    ("g0w0", None, {}), ("g0w0", "weigend", {}),
+    ("evgw0", "weigend", {}), ("evgw", "weigend", {}),
+    ("evgw0", "weigend", dict(ev_solver="adaptive", broadening="spectral"))])
+def test_doublet_spectrum_and_optical_response(uhf, method, auxbasis, options, monkeypatch):
     from gradscf_tools import gw_response
     cfg = dict(method=method, eta=.001, nw=24, max_cycle=100,
-               conv_tol=1.e-10, damp=.3, retarded_config=gw.RetardedBatch(4))
+               conv_tol=1.e-10, damp=.3, retarded_config=gw.RetardedBatch(4), **options)
     ref = gw.UGW(uhf, **cfg)
     if auxbasis:
         ref.density_fit(auxbasis)
@@ -47,7 +49,7 @@ def test_doublet_spectrum_and_optical_response(uhf, method, auxbasis, monkeypatc
     assert jnp.isfinite(y).all()
     np.testing.assert_allclose(y[:6].reshape(2,3), ref.mo_energy, atol=2.e-8, rtol=0.)
     assert not np.allclose(y[:3], y[3:6])
-    if method == "g0w0":
+    if method == "g0w0" or options.get("broadening") == "spectral":
         direction = jnp.zeros_like(r).at[2,0].set(1.)
         tangent = jax.jit(lambda x: jax.jvp(values, (x,), (direction,))[1])(r)
         step = 1.e-4

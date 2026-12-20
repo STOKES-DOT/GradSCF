@@ -4,6 +4,23 @@ import numpy as np
 from gradscf.io._hooks import recording
 
 
+def evgw_options(owner, initial_guess):
+    """Keep both spin facades on the same evGW controls and warm-start path."""
+    if owner.method not in {"evgw", "evgw0"}:
+        if initial_guess is not None or owner.ev_solver != "standard" or owner.broadening != "cd":
+            raise ValueError("initial_guess, ev_solver and spectral broadening require evGW or evGW0")
+        return {}
+    options = dict(max_iter=owner.max_cycle, tol=owner.conv_tol, damping=owner.damp,
+                   update_w=owner.method == "evgw")
+    if initial_guess is not None:
+        options["initial_guess"] = initial_guess
+    if owner.broadening != "cd":
+        options["broadening"] = owner.broadening
+    if owner.ev_solver != "standard":
+        options["ev_solver"] = owner.ev_solver
+    return options
+
+
 def progress_options(owner, resume, progress_file, interval):
     if resume is None and progress_file is None and interval is None:
         return None
