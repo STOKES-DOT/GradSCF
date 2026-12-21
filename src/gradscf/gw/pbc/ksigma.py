@@ -52,6 +52,7 @@ from .product_basis import (kpoint_product_factors, kpoint_product_factor_builde
                             kpoint_transition_block, lehmann_weights,
                             _require_paired_lehmann)
 from .q0 import transition_moments_kpoints
+from . import _paired_wac
 
 _MEM_LIMIT = 1 << 31
 
@@ -86,12 +87,12 @@ def _screening_memory_bytes(nk, ngrid, nmo, nocc, ntarget, norbs, nw, backend):
     return retained+orbitals+current_ov+fft_block+real_solve+pairing
 
 
-def _transition_axis(gram, differences, projected, diagonal, freqs, nk, config, q0_data):
+def _transition_axis(gram, differences, projected, diagonal, freqs, nk, config, q0_data, *, eta=None):
     """Screen projected vertices for one momentum block, including Wc(0)."""
     flat = projected.reshape(gram.shape[0], -1)
 
     def at_frequency(omega):
-        weights = _transition_weights(omega, differences, nk)
+        weights = _transition_weights(omega, differences, nk, eta)
         solved = solve_transition_screening(gram, weights, flat, config=config)
         value = (jnp.sum(flat.conj()*solved.solution, axis=0)/nk).reshape(projected.shape[1:])
         if q0_data is None:
@@ -146,6 +147,14 @@ def _screened_transition_kpoints(inputs, c_k, e_k, nocc, table, mesh, freqs,
     return blocks, interactions, head, wings
 
 
+def _transition_head(frequency, gram, differences, diagonal, q0_data, nk, eta, config):
+    qij, q_abs, volume = q0_data
+    weights = _transition_weights(frequency, differences, nk, eta)
+    correction = transition_head_wing(gram, weights, jnp.asarray(qij).reshape(-1),
+        diagonal, q_abs, volume, nkpts=nk, config=config)
+    return correction.head+correction.wings
+
+
 def _transition_residue_block(omega, energies, ef, eta, nk, config, gram, differences,
                               projected, static, occupation_sign, p, q0_data, del_static):
     """One q contribution to a diagonal retarded self-energy, including signed subtraction."""
@@ -174,12 +183,9 @@ def _transition_residue_block(omega, energies, ef, eta, nk, config, gram, differ
     values = jax.lax.map(at_pole, (signed, frequencies, projected.T, static))
     total = jnp.sum(values)/nk
     if q0_data is not None:
-        qij, q_abs, volume = q0_data
         def evaluate_head(_):
-            weights = _transition_weights(frequencies[p], differences, nk, eta)
-            correction = transition_head_wing(gram, weights, jnp.asarray(qij).reshape(-1),
-                projected[:, p], q_abs, volume, nkpts=nk, config=config)
-            value = correction.head+correction.wings
+            value = _transition_head(frequencies[p], gram, differences, projected[:, p],
+                                     q0_data, nk, eta, config)
             return signed[p]*(value if del_static is None else value-del_static)
         total += jax.lax.cond(signed[p] != 0, evaluate_head,
             lambda _: jnp.zeros((), dtype=jnp.complex128), operand=None)
@@ -382,6 +388,8 @@ def g0w0_cd_kpoints(
     screening_backend: str = "transition",
     screening_config: LinearSolverConfig | None = None,
     max_memory_bytes: int = 1 << 31,
+    frequency=None,
+    wac=None,
 ) -> GWResult:
     """k-point restricted G0W0 with contour deformation (eager path).
 
@@ -417,6 +425,9 @@ def g0w0_cd_kpoints(
         retain the finite-eta convention only in real-frequency screening.
     screening_config:
         Shared complex-solve configuration for the transition backend only.
+    frequency, wac:
+        Optional verified CD-WAC seed for paired transition screening.
+        All q blocks, internal bands and any q=0 correction remain active.
     max_memory_bytes:
         Preflight bound for estimated additional primary tensors, including
         retained reduced q blocks. This is not a process-RSS guarantee.
@@ -431,6 +442,9 @@ def g0w0_cd_kpoints(
     checked per q and transition gap. General complex references failing
     this condition require the full signed/two-sided query implementation.
     """
+    wac = _paired_wac.resolve(frequency, wac, eta)
+    if wac is not None and screening_backend != "transition":
+        raise ValueError("Periodic CD-WAC requires screening_backend='transition'")
     if getattr(inputs, "boundary", None) is not None:
         raise NotImplementedError("Periodic GW currently requires three-dimensional inputs")
     leaves = jax.tree_util.tree_leaves(
@@ -474,6 +488,10 @@ def g0w0_cd_kpoints(
     if len(mesh) != 3 or int(np.prod(mesh)) != ngrid:
         raise ValueError("The FFT mesh must match the AO grid")
     estimate = _screening_memory_bytes(nk, ngrid, nmo, nocc, len(targets), len(orbs), nw+1, screening_backend)
+    if wac is not None:
+        from .._wac import fit_bytes
+        lanes = nk*len(targets)*nmo*len(orbs)
+        estimate += fit_bytes(wac, lanes) + 16*lanes*(nw+1)
     if estimate > max_memory_bytes:
         raise ValueError(f"Periodic GW primary-array memory estimate {estimate} bytes exceeds max_memory_bytes")
     if screening_backend == "transition" and config.method == "direct" and 2*nk*nocc*(nmo-nocc) > config.max_dense:
@@ -529,13 +547,22 @@ def g0w0_cd_kpoints(
     else:
         blocks, w_q, del00, delP0 = _screened_transition_kpoints(inputs, c_k, e_k, nocc,
             table, mesh, screening_freqs, orbs, targets, config, max_memory_bytes, fc_q0)
+    zero_q = int(np.flatnonzero(np.all(table == np.arange(nk)[:, None], axis=0))[0])
+    initial = None
+    if wac is not None:
+        # The shared predictor expects the static sample first.
+        body = tuple(jnp.roll(value, 1, axis=0) for value in w_q)
+        q0 = None if not fc else (fc_q0, jnp.roll(del00, 1, axis=0), jnp.roll(delP0, 1, axis=0))
+        initial = _paired_wac.predict(wac, tuple(blocks), body,
+            energy[jnp.asarray(inverse_table[list(targets)])], jnp.full(len(targets), nocc),
+            (energy+jnp.stack(delta_v_k))[jnp.asarray(targets)], jnp.asarray(orbs), freqs, wts,
+            eta, solver=config, zero_q=zero_q, q0=q0)
     w_static = [value[-1] for value in w_q]
     w_q = [value[:-1] for value in w_q]
     del_w_static = None
     if del00 is not None:
         del_w_static = del00[-1]+delP0[-1]
         del00, delP0 = del00[:-1], delP0[:-1]
-    zero_q = int(np.flatnonzero(np.all(table == np.arange(nk)[:, None], axis=0))[0])
 
     def qp_residual(omega, kn, kpos, p, ppos, e_flat, wmn_p_flat, static_flat):
         del_w, del_static = None, None
@@ -576,7 +603,8 @@ def g0w0_cd_kpoints(
             static_flat = jnp.concatenate([w_static[q][kn, :, p] if screening_backend == 'dense'
                 else w_static[q][kpos, :, ppos] for q in range(nk)])
             f = lambda w: jnp.asarray([qp_residual(w[0], kn, kpos, p, ppos, e_flat, wmn_p_flat, static_flat)])
-            x0 = e_k[kn][p] + (-1e-2 if p < nocc else 1e-2)
+            x0 = (e_k[kn][p] + (-1e-2 if p < nocc else 1e-2)
+                  if initial is None else initial[kpos, ppos])
             solved = solve_quasiparticle_roots(f, e_k[kn][p][None],
                 initial_guess=x0[None], config=ScalarRootConfig())
             root, conv = solved.roots, solved.converged
@@ -592,7 +620,7 @@ def g0w0_cd_kpoints(
             branch_valid = branch_valid.at[kn, p].set(solved.branch_valid[0])
 
     return GWResult(
-        mo_energy=qp_energy,
+        wac=wac, mo_energy=qp_energy,
         mo_coeff=c_k,
         converged=converged,
         sigma_qp=None,

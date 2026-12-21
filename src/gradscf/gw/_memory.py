@@ -14,7 +14,7 @@ from ._retarded import RetardedBatch
                                  "frequency_batch", "rhs_batch", "projected_residue",
                                  "screening_config", "retarded_config", "imaginary_working_bytes",
                                  "shared_own_poles", "ri_panel_size", "shift_panel_size",
-                                 "spectral_width", "spectral_frame"))
+                                 "spectral_width", "spectral_frame", "allow_spectral_ri"))
 @dataclass(frozen=True)
 class GWExecutionPlan:
     max_memory: float
@@ -31,6 +31,7 @@ class GWExecutionPlan:
     shift_panel_size: int = 0
     spectral_width: bool = False
     spectral_frame: bool = False
+    allow_spectral_ri: bool = True
 
     @property
     def retarded_batch_size(self):
@@ -122,9 +123,10 @@ def plan_gw(factors, coefficients, *, nocc, n_targets, n_g, screening_shape, nw,
     """
     maximum = validate_memory_mb(max_memory)
     reserved = validate_reserved_bytes(reserved_bytes)
+    vertices_only = nw is None
     nocc, n_targets, n_g, nw = (
         validate_reserved_bytes(x, name=name) for x, name in
-        ((nocc, "nocc"), (n_targets, "n_targets"), (n_g, "n_g"), (nw, "nw")))
+        ((nocc, "nocc"), (n_targets, "n_targets"), (n_g, "n_g"), (0 if vertices_only else nw, "nw")))
     no, nv = (validate_reserved_bytes(x, name="screening dimension") for x in screening_shape)
     if factors is None:
         q = validate_reserved_bytes(naux, name="streamed auxiliary rank")
@@ -139,7 +141,13 @@ def plan_gw(factors, coefficients, *, nocc, n_targets, n_g, screening_shape, nw,
     # Two independent Qpm vertices, OV factors, target exchange blocks, and
     # fixed-frequency projected W (including its zero-frequency subtraction).
     selected = q*(2*pairs+no*nv+2*n_targets*nocc)
-    resident = reserved+array_storage_bytes(factors, coefficients)+promoted+item*(selected+2*(nw+1)*pairs)
+    resident = reserved+array_storage_bytes(factors, coefficients)+promoted+item*selected
+    if vertices_only:
+        # Analytic evGW checks the eigensystem and projection budget in
+        # _adaptive._inputs. CD would otherwise reserve all remaining memory.
+        workspace_bytes(maximum, resident_bytes=resident, device=array_device(factors, coefficients))
+        return GWExecutionPlan(maximum, resident, 0, 1, 1)
+    resident += item*2*(nw+1)*pairs
     device = array_device(factors, coefficients)
     available = workspace_bytes(maximum, resident_bytes=resident, device=device)
     transitions = no*nv

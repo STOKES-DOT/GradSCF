@@ -11,10 +11,11 @@ from .qp import QPCandidates, QPAnchor
 from ._graphical import GraphicalRoots
 from ._arclength import ContinuationTrace
 from ._adaptive import EVIterations
+from ._wac import WAC
 
 
 @pytree_dataclass(static_fields=("nw", "g_orbitals", "screening_occupied", "screening_virtual",
-                                 "method", "drpa_rank"))
+                                 "method", "drpa_rank", "wac", "frequency"))
 @dataclass(frozen=True)
 class GWResult:
     """Quasiparticle energies from a (G0W0/evGW/qsGW/scGW) calculation.
@@ -79,6 +80,9 @@ class GWResult:
         these band-index windows apply at every screening/internal k point;
         qp_computed_mask separately records selected output k/band pairs.
         None denotes unrecorded metadata; explicit empty tuples mean no sums.
+    wac:
+        Optional CD-WAC settings. With verify=False the residual, weights
+        and convergence flag refer to the fitted molecular equation.
     method:
         CD method/backend label, or None for drivers without recorded metadata.
     screening_energy:
@@ -130,6 +134,10 @@ class GWResult:
     drpa_rank: int | tuple[int, ...] | None = None
     # Last rank tested per target for a checked sequence (-1 outside the window).
     drpa_used: jnp.ndarray | None = None
+    wac: WAC | None = None
+    # Explicit analytic evGW backend. The count excludes endpoint certification.
+    frequency: str | None = None
+    pole_iterations: jnp.ndarray | None = None
 
 
 __all__ = ["GWResult"]

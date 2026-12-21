@@ -11,6 +11,8 @@ from gradscf import bse, gw, scf
 from gradscf._memory import array_device, resolve_memory_mb, tree_storage_bytes, workspace_bytes
 from ._gw_geometry import geometry_auxiliary, geometry_factors, geometry_source
 from gradscf.gw._continuation import check_steps
+from gradscf.gw._iterations import diis_history
+from gradscf.gw._wac import resolve as resolve_wac
 from gradscf.gw import conventional
 from gradscf.gw.integrals import prepare_restricted
 from gradscf.gw.g0w0 import (
@@ -57,6 +59,9 @@ class MolecularGW:
     the converged outer root (default 1e-10). It is separate from G0W0's inner
     ``qp_tol`` and the unchanged 1e-10 implicit linear-response tolerance.
     A QP residue is a local frequency derivative, not an EOM Dyson weight.
+    Use frequency="poles" to evaluate analytic on-shell evGW or evGW0
+    with a single self-energy width eta. The standard pole iteration defaults
+    to a DIIS history of eight.
 
     qsGW and finite-T Matsubara scGW use the KS frame to initialize their full
     implicit self-consistency. scGW returns an SCGWResult with no QP poles;
@@ -70,12 +75,12 @@ class MolecularGW:
     def __init__(self, mf, *, method="g0w0", nw=100, eta=None, qp_solver=None, qp_tol=1e-11,
                  auxbasis=None, factor_tolerance=1e-12, orbs=None, g_orbitals=None,
                  screening_occupied=None, screening_virtual=None, qp_initial=None,
-                 max_cycle=100, conv_tol=1e-10, damp=.3, diis_space=0, beta=20., mixing=.5,
+                 max_cycle=100, conv_tol=1e-10, damp=.3, diis_space=None, beta=20., mixing=.5,
                  jk_backend=None, max_memory=None, forward="minimize",
                  qp_policy="nearest_on_shell", qp_scan=None, retarded_config=None,
                  response_preconditioner=False, continuation_steps=0,
                  continuation_method="coupling", continuation_eta=None, ev_solver="standard",
-                 broadening="cd"):
+                 broadening="cd", frequency=None, wac=None):
         ndim = jnp.ndim(mf.mo_coeff)
         if ndim not in (2, 3) or jnp.iscomplexobj(mf.mo_coeff):
             raise NotImplementedError("Use a real restricted or collinear unrestricted reference.")
@@ -83,6 +88,8 @@ class MolecularGW:
         if not self.unrestricted and np.any(np.asarray(mf.mo_occ) == 1):
             raise ValueError("Use MolecularROGW for a common-orbital ROHF/ROKS reference.")
         method = str(method).lower()
+        self.frequency = frequency
+        self.wac = resolve_wac(frequency, wac, method)
         if method not in {"g0w0", "evgw0", "evgw", "qsgw", "scgw"}:
             raise ValueError("Choose g0w0, evgw0, evgw, qsgw or scgw.")
         if self.unrestricted:
@@ -153,7 +160,7 @@ class MolecularGW:
         self.qp_tol = qp_tol
         self.max_cycle, self.damp = max_cycle, damp
         self.conv_tol = float(conv_tol)
-        self.diis_space = diis_space
+        self.diis_space = diis_history(frequency, ev_solver, diis_space)
         self.nmo = mf.mo_coeff.shape[-1]
         self.nocc = (tuple(int(x.sum()) for x in self.reference.occupations)
                      if self.unrestricted else int(np.count_nonzero(np.asarray(mf.mo_occ))))
@@ -221,13 +228,14 @@ class MolecularGW:
             extra = tree_storage_bytes(*owners, exclude=(common,))
             common.update(max_memory=self.max_memory, retarded_config=self.retarded_config,
                           reserved_bytes=extra)
+            grid_size = None if self.frequency == "poles" else self.nw
             if self.unrestricted:
                 common["df_factors"] = factors
                 common["_preparation"] = _prepare_unrestricted(
-                    **{k: v for k, v in common.items() if k != "eta"})["_preparation"]
+                    **{k: v for k, v in common.items() if k not in ("eta", "nw")}, nw=grid_size)["_preparation"]
             elif diagonal:
                 # One live AO-to-MO preparation per geometry, shared with BSE.
-                prep = dict(nocc=self.nocc, nw=self.nw, fock=fock, hcore=inputs["hcore"],
+                prep = dict(nocc=self.nocc, nw=grid_size, fock=fock, hcore=inputs["hcore"],
                             density=density, max_memory=self.max_memory, reserved_bytes=extra,
                             retarded_config=self.retarded_config)
                 if factors is None:
@@ -239,13 +247,18 @@ class MolecularGW:
                     data = prepare_restricted(factors, coefficients, levels,
                         v_mf=common["v_mf_matrix"], **self.windows, **prep)
                 common["_preparation"] = data
+        if self.wac is not None:
+            common["wac"] = self.wac
         return common, reference_valid, factors
 
     def _ev_settings(self):
-        return dict(update_w=self.method == "evgw", ev_solver=self.ev_solver,
-                    broadening=self.broadening, response_preconditioner=self.response_preconditioner,
-                    max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
-                    diis_space=self.diis_space, differentiation=self.outer_response)
+        settings = dict(update_w=self.method == "evgw", ev_solver=self.ev_solver,
+                        broadening=self.broadening, response_preconditioner=self.response_preconditioner,
+                        max_iter=self.max_cycle, tol=self.conv_tol, damping=self.damp,
+                        diis_space=self.diis_space, differentiation=self.outer_response)
+        if self.frequency == "poles":
+            settings["frequency"] = self.frequency
+        return settings
 
     @cached_property
     def _cross_overlap(self):
@@ -255,6 +268,8 @@ class MolecularGW:
 
     def track(self, start, target, *, initial_guess=None, **controls):
         """Track evGW along a straight segment in Bohr, matching moving AO frames."""
+        if self.frequency == "poles":
+            raise ValueError("Geometry tracking requires a CD frequency backend")
         if self.method not in {"evgw", "evgw0"} or self.continuation_steps:
             raise ValueError("Geometry tracking requires evGW or evGW0 without coupling continuation")
 

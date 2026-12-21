@@ -42,7 +42,8 @@ import jax.numpy as jnp
 from jaxtyping import Array
 
 from ..scf.autodiff import SCFDifferentiationConfig
-from .._memory import DEFAULT_MAX_MEMORY_MB, array_storage_bytes, validate_memory_mb, validate_reserved_bytes
+from .._memory import (DEFAULT_MAX_MEMORY_MB, array_device, array_storage_bytes,
+                       validate_memory_mb, validate_reserved_bytes)
 from ..ao2mo import transform_df_factors
 from ..solvers import LinearSolverConfig, solve_linear
 from ..solvers.memory import plan_nonlinear
@@ -77,8 +78,9 @@ def _static_self_energy(
     reserved_bytes: int = 0,
     screening_config: LinearSolverConfig | None = None,
     retarded_config: LinearSolverConfig | RetardedBatch | None = None,
+    wac=None,
 ) -> Array:
-    """Exact mode-A endpoint products without frequency or endpoint W cubes.
+    """Mode-A endpoint products without frequency or endpoint W cubes.
 
     Imaginary screening is factored once per frequency. Large RHS sets
     reuse one checked auxiliary correlation matrix for the current frequency.
@@ -91,13 +93,16 @@ def _static_self_energy(
     plan = plan_qsgw(b_mn, b_ov, nw=len(freqs), max_memory=max_memory,
                     reserved_bytes=reserved_bytes, screening_config=screening_config,
                     retarded_config=retarded_config, dtype=dtype)
+    if wac is not None:
+        from ._qs_wac import reserve
+        plan = reserve(plan, wac, b_mn.shape[0], mo_energy.size, array_device(b_mn))
     return _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta,
-                                      nocc=int(nocc), plan=plan)
+                                      nocc=int(nocc), plan=plan, wac=wac)
 
 
-@partial(jax.jit, static_argnames=("nocc", "plan", "conventional"))
+@partial(jax.jit, static_argnames=("nocc", "plan", "conventional", "wac"))
 def _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta, *, nocc, plan,
-                               conventional=False):
+                               conventional=False, wac=None):
     """One reusable compiled contraction; every physical input remains dynamic."""
     nmo = mo_energy.shape[0]
     dtype = jnp.result_type(b_mn, mo_energy, freqs, wts, jnp.float64)
@@ -189,21 +194,27 @@ def _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta, *, no
     def own_row(p):
         return residue_weights[p, p] * contract(p, p, jnp.stack((own[:, p], own[:, p]), axis=1))
 
+    def exact(p, q):
+        solved = real_action(jnp.abs(mo_energy[q]-mo_energy[p]), right(p, q))
+        return contract(p, q, solved)
+
     def endpoint(p):
         def at_pole(q, row):
             weight = residue_weights[p, q]
-            def evaluate(_):
-                solved = real_action(jnp.abs(mo_energy[q]-mo_energy[p]), right(p, q))
-                return weight * contract(p, q, solved)
-            contribution = jax.lax.cond((weight != 0) & (q != p), evaluate,
-                                        lambda _: jnp.zeros(nmo, dtype=dtype), None)
+            contribution = jax.lax.cond((weight != 0) & (q != p), lambda: weight * exact(p, q),
+                                        lambda: jnp.zeros(nmo, dtype=dtype))
             return row+contribution
         return jax.lax.fori_loop(0, nmo, jax.checkpoint(at_pole), own_row(p))
 
     indices = jnp.arange(nmo)
     ri_width = (plan.ri_panel_size if not conventional and plan.screening_config is None
                 and plan.real_axis_config is None else 0)
-    if plan.retarded_batch_size or ri_width:
+    if wac is not None and nmo > 2:
+        from ._qs_wac import residue
+        matrix += jax.lax.map(jax.checkpoint(own_row), indices)
+        matrix += residue(b_mn, jnp.abs(differences), residue_weights, eta, plan,
+                          wac, real_action, exact)
+    elif plan.retarded_batch_size or ri_width:
         # Exclude the already shared diagonal. Cap the number of length-nmo
         # output rows so a generous budget still cannot build a pole cube.
         panel = min(nmo, ri_width or plan.retarded_batch_size)
@@ -216,10 +227,11 @@ def _static_self_energy_kernel(b_mn, b_ov, mo_energy, ef, freqs, wts, eta, *, no
             def action(w, b):
                 return four_center.retarded_action(w, b, transition, eta, plan.screening_config)
         elif ri_width:
-            from ._ri_panel import prepare_ri_panel, ri_action
+            from ._ri_panel import choose_panel, prepare_ri_panel, ri_action
             # Reuse the static factor once per moving orbital frame. Only
             # the preconditioner is frozen. Both ordered RHS stay live.
             state = prepare_ri_panel(channels, eta, cholesky=static_cholesky)
+            state = choose_panel(state, plan, nmo*nmo)
 
             def action(w, b):
                 return ri_action(state, w, b)
@@ -276,6 +288,7 @@ def qsgw_cd_restricted(
     reserved_bytes: int = 0,
     screening_config: LinearSolverConfig | None = None,
     retarded_config: LinearSolverConfig | RetardedBatch | None = None,
+    wac=None,
     _on_iteration=None,
     _progress=None,
 ) -> GWResult:
@@ -328,6 +341,17 @@ def qsgw_cd_restricted(
         RI calculations share the static Cholesky preconditioner across
         non-own transfers. The diagonal half-poles always share one
         separate zero-frequency retarded solve.
+
+    wac:
+        Optional CD-WAC configuration for non-own mode-A residues. Every
+        change of orbital frame rebuilds the screened samples. With
+        ``verify=True``, at most ``steps`` preliminary iterations use the
+        fit before the original CD map verifies and corrects the endpoint
+        with fresh DIIS history. The first preliminary map must agree with
+        CD to the Fock tolerance or the entire solve stays on CD. These
+        steps count against ``max_iter``. Coupling continuation instead
+        supplies a fitted seed, then the endpoint is checked on CD.
+        With ``verify=False`` the fitted map defines the root and response.
 
     Returns
     -------
@@ -394,7 +418,13 @@ def qsgw_cd_restricted(
     if not 0.0 <= damping < 1.0:
         raise ValueError("damping must be in [0, 1).")
 
-    if source is not None or differentiation is not None or diis_space or continuation_steps:
+    if wac is not None:
+        from ._wac import check
+        check(wac, eta)
+        if wac.verify and _progress is not None:
+            raise ValueError("Verified qsGW CD-WAC cannot resume or checkpoint its preliminary steps")
+
+    if source is not None or differentiation is not None or diis_space or continuation_steps or wac is not None:
         return _fixed_frame_qsgw(mo_energy=mo_energy, coeff=coeff, nocc=nocc, source=source,
             df_factors=df_factors, hcore=hcore, nw=int(nw), eta=float(eta),
             max_iter=int(max_iter), tol=float(tol), tol_density=float(tol_density),
@@ -404,7 +434,7 @@ def qsgw_cd_restricted(
             response_preconditioner=response_preconditioner,
             damping=float(damping), config=differentiation, max_memory=max_memory,
             reserved_bytes=reserved_bytes, screening_config=screening_config,
-            retarded_config=retarded_config)
+            retarded_config=retarded_config, wac=wac)
 
     freqs, wts = scaled_legendre_grid(nw)
     initial_coeff = coeff
@@ -507,7 +537,7 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
                       diis_space, on_iteration, progress, response_preconditioner,
                       continuation_steps, continuation_method, continuation_eta,
                       max_iter, tol, tol_density, damping, config, max_memory,
-                      reserved_bytes, screening_config, retarded_config):
+                      reserved_bytes, screening_config, retarded_config, wac=None):
     """Gauge-free symmetric Fock root in the starting orthonormal MO frame.
 
     The input C0 defines the fixed metric/subspace (C0.T S C0 = I). All
@@ -559,6 +589,16 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
             return four_center.vertices(source, coeff @ rotation, nocc, max_memory=max_memory,
                 resident=resident, response=config is not None or continuation_method == "arclength")
 
+    if wac is not None:
+        from ._qs_wac import reserve
+        q = b_frame.shape[0] if source is None else nocc*(nmo-nocc)
+        plan = reserve(plan, wac, q, nmo, array_device(mo_energy))
+    verified = wac is not None and wac.verify
+    endpoint = None if verified else wac
+    # Coupling continuation already provides an independent numerical seed.
+    # A two-level closed shell has only the exactly evaluated own poles.
+    trials = min(wac.steps, max_iter//2) if verified and nmo > 2 and not continuation_steps else 0
+
     def unpack(state):
         matrix = jnp.zeros((nmo, nmo), dtype=state.dtype).at[rows, cols].set(state, unique_indices=True)
         return matrix.at[cols, rows].set(state, unique_indices=True)
@@ -583,7 +623,7 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
         return _fock_preconditioner(energy, rotation, b_frame, inverse, nocc, rows, cols, unpack,
                                     hf_action=static_response)
 
-    def mapping(state, strength=None, *, anchor=False, width=None):
+    def mapping(state, strength=None, *, anchor=False, width=None, fit=wac):
         fock = unpack(state)
         energy, rotation = jnp.linalg.eigh(fock)
         if strength is None:
@@ -598,13 +638,13 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
                 panel = transform(rotation)
                 return _static_self_energy_kernel(panel, panel[:, :nocc, nocc:], energy,
                     .5*(energy[nocc-1]+energy[nocc]), freqs, wts, eta if width is None else width,
-                    nocc=nocc, plan=plan, conventional=True)
+                    nocc=nocc, plan=plan, conventional=True, wac=fit)
             return _static_self_energy(
                 b_mn=b_mn, b_ov=b_mn[:, :nocc, nocc:], mo_energy=energy, nocc=nocc,
                 ef=.5 * (energy[nocc - 1] + energy[nocc]), freqs=freqs, wts=wts,
                 eta=eta if width is None else width,
                 max_memory=max_memory, reserved_bytes=resident, screening_config=screening_config,
-                retarded_config=retarded_config)
+                retarded_config=retarded_config, wac=fit)
 
         if strength is None:
             static = correlation()
@@ -623,11 +663,22 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
         return .5 * (new_fock + new_fock.T), energy, rotation, density
 
     def residual(state):
-        return state - mapping(state)[0][rows, cols]
+        return state - mapping(state, fit=endpoint)[0][rows, cols]
 
-    def body(loop, strength=None):
+    def first_map(state):
+        # High-energy fits can miss poles despite exact interpolation of
+        # the nodes. Reuse the checked CD map on rejection, including its
+        # original iteration count and DIIS history.
+        fit, energy, rotation, density = mapping(state, fit=wac)
+        checked = mapping(state, fit=None)[0]
+        trust = jnp.linalg.norm(fit-checked) <= tol
+        return (jnp.where(trust, fit, checked), energy, rotation, density), trust
+
+    def body(loop, strength=None, *, fit=endpoint, first=None):
         state, iteration, _, _, history = loop
-        new_fock, energy, rotation, density = mapping(state, strength, anchor=True)
+        if first is None:
+            first = mapping(state, strength, anchor=True, fit=fit)
+        new_fock, energy, rotation, density = first
         new_energy, new_rotation = jnp.linalg.eigh(new_fock)
         new_density = 2 * new_rotation[:, :nocc] @ new_rotation[:, :nocc].T
         fock_error = jnp.max(jnp.abs(rotation.T @ new_fock @ rotation - jnp.diag(energy)))
@@ -639,6 +690,10 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
         else:
             mixed = new_rotation @ jnp.diag((1 - damping) * new_energy + damping * energy) @ new_rotation.T
             mixed = mixed[rows, cols]
+        if verified and fit is not None and strength is None:
+            # A failed provisional update must not poison the CD restart.
+            trial = jnp.linalg.eigvalsh(unpack(mixed))
+            done |= ~jnp.all(jnp.isfinite(trial)) | (trial[nocc] <= trial[nocc-1])
         residuals = (fock_error, energy_error, density_error)
         return jnp.where(done, state, mixed), iteration + 1, residuals, done, history
 
@@ -653,7 +708,7 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
         def correct(seed, strength):
             state, _, errors, done, _ = jax.lax.while_loop(
                 lambda loop: (loop[1] < max_iter) & ~loop[3] & jnp.isfinite(loop[2][0]),
-                lambda loop: body(loop, strength),
+                lambda loop: body(loop, strength, fit=wac),
                 (seed, 0, (jnp.array(0.),) * 3, False, history))
             return state, done, errors[0]
 
@@ -687,7 +742,7 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
                 memory=dict(max_memory=max_memory, reserved_bytes=plan.resident_bytes,
                             operator_min_bytes=plan.working_bytes))
         else:
-            initial = continuation_seed(initial, correct, lambda x: -residual(x),
+            initial = continuation_seed(initial, correct, lambda x: mapping(x)[0][rows, cols]-x,
                                         steps=continuation_steps, tol=tol, method="qsGW",
                                         solve_anchor=True)
     if config is None:
@@ -698,17 +753,28 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
                 history = (progress.take("diis_trial", ring.shape, ring.dtype),
                            progress.take("diis_error", ring.shape, ring.dtype),
                            jnp.int32(start % diis_space), jnp.int32(min(start, diis_space)))
+        empty_history = history
         state = (initial, start, None, False, history)
-        for _ in range(start, max_iter):
-            state = body(state)
+        for step in range(start, max_iter):
+            first = None
+            if trials and step == 0:
+                first, trusted = first_map(initial)
+                if not trusted:
+                    trials = 0
+            state = body(state, fit=wac if step < trials else endpoint, first=first)
             seed, _, errors, done, history = state
             if on_iteration is not None:
                 on_iteration(residual_norm=errors[0], energy_change=errors[1],
                              density_change=errors[2])
+            if step < trials:
+                if done or step + 1 == trials:
+                    trials = step + 1
+                    state = (seed, trials, errors, False, empty_history)
+                continue
             if done:
                 energy, rotation = jnp.linalg.eigh(unpack(seed))
                 return GWResult(mo_energy=energy, mo_coeff=coeff @ rotation, converged=True,
-                                nw=nw, screening_energy=energy, method="qsgw",
+                                nw=nw, screening_energy=energy, method="qsgw", wac=wac,
                                 continuation_trace=trace)
             if progress is not None:
                 require_occupation_gap(jnp.linalg.eigvalsh(unpack(seed)), nocc, "qsGW")
@@ -718,9 +784,22 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
                             tol, tol_density)
 
     def numerical_forward(seed):
+        count = jnp.array(0)
+        startup = ((jnp.array(jnp.inf),) * 3, jnp.array(False), history)
+        state = (seed, count, *startup)
+        if trials:
+            first, trusted = first_map(seed)
+            state = body(state, first=first)
+
+            def predict(state):
+                guess, step, *_ = jax.lax.while_loop(
+                    lambda loop: (loop[1] < trials) & ~loop[3],
+                    lambda loop: body(loop, fit=wac), state)
+                return guess, step, *startup
+
+            state = jax.lax.cond(trusted, predict, lambda s: s, state)
         return jax.lax.while_loop(
-            lambda loop: (loop[1] < max_iter) & ~loop[3], body,
-            (seed, jnp.array(0), (jnp.array(jnp.inf),) * 3, jnp.array(False), history))[:4]
+            lambda loop: (loop[1] < max_iter) & ~loop[3], body, state)[:4]
     seed, iterations, residuals, done = stopped_trajectory(numerical_forward, initial)
     energies, rotation = jnp.linalg.eigh(unpack(seed))
     min_gap = jnp.min(jnp.diff(energies))
@@ -742,7 +821,7 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
         operator_min_bytes=plan.working_bytes+plan.resident_bytes-resident)
     energy, rotation = jnp.linalg.eigh(unpack(state))
     return GWResult(mo_energy=energy, mo_coeff=coeff @ rotation, converged=done,
-                    sigma_qp=None, nw=nw, screening_energy=energy, method="qsgw",
+                    sigma_qp=None, nw=nw, screening_energy=energy, method="qsgw", wac=wac,
                     continuation_trace=trace)
 
 

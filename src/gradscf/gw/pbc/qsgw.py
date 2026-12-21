@@ -10,8 +10,9 @@ import numpy as np
 
 from ...solvers.nonlinear import NonlinearConfig, iterate_eager
 from ..types import GWResult
+from . import _paired_wac
 from .source import (build_correlation, correlation_at, hartree_exchange,
-                     require_eager, validate_model)
+                     require_eager, signed_predict, validate_model)
 
 
 def effective_fock(model, energy, rotation, *, nw=32, eta=1e-3, linear_config=None):
@@ -40,7 +41,8 @@ def effective_fock(model, energy, rotation, *, nw=32, eta=1e-3, linear_config=No
 
 def qsgw_cd_kpoints(model, *, nw=32, eta=1e-3, max_iter=40, tol=1e-6,
                      tol_density=1e-6, damping=.2, linear_config=None,
-                     diis_space=6, diis_start=2, callback=None, differentiation=None):
+                     diis_space=6, diis_start=2, callback=None, differentiation=None,
+                     frequency=None, wac=None):
     """Iterate the full Hermitian quasiparticle effective Hamiltonian.
 
     ``tol`` bounds the unmixed energy update AND current-frame F-diag(E)
@@ -50,6 +52,7 @@ def qsgw_cd_kpoints(model, *, nw=32, eta=1e-3, max_iter=40, tol=1e-6,
     including complex matrix elements; diis_space=0 selects a plain map.
     callback(iteration,reference_frame_fock,residual_norm) is observational.
     Returned energies/orbitals are the state actually evaluated and checked.
+    Signed CD-WAC optionally predicts a cold Fock before exact CD iteration.
     Degenerate levels retain their full matrix self-energy; no inverse-gap
     orbital derivatives are supplied. There is no periodic outer AD/JIT.
     """
@@ -96,7 +99,16 @@ def qsgw_cd_kpoints(model, *, nw=32, eta=1e-3, max_iter=40, tol=1e-6,
         return d_fock < tol and d_energy < tol and d_density < tol_density
     observer = (None if callback is None else
                 lambda iteration, state, norm: callback(iteration, unpack(state), norm))
-    solved = iterate_eager(physical, pack(jnp.asarray(model.reference_fock)),
+    initial = pack(jnp.asarray(model.reference_fock))
+    config = _paired_wac.resolve(frequency, wac, eta)
+    if config is not None:
+        cache = build_correlation(model, model.energy, nw=nw, eta=eta, linear_config=linear_config)
+        hartree, exchange = hartree_exchange(model, model.reference_density)
+        _, trial = signed_predict(cache, config, model.hcore+hartree+exchange)
+        if np.max(abs(trial-model.reference_fock)) < .05 and valid(pack(trial)):
+            initial = pack(trial)
+        del cache
+    solved = iterate_eager(physical, initial,
         valid_state=valid, check=check, callback=observer,
         config=NonlinearConfig(maxiter=max_iter, residual_tol=tol, energy_tol=tol,
             damping=damping, diis_space=max(1, diis_space), diis_start=diis_start))
@@ -107,7 +119,7 @@ def qsgw_cd_kpoints(model, *, nw=32, eta=1e-3, max_iter=40, tol=1e-6,
             'no fallback result is returned')
     energy, rotation = last['energy'], last['rotation']
     computed = jnp.ones_like(energy, dtype=bool)
-    return GWResult(mo_energy=energy, mo_coeff=model.coeff@rotation,
+    return GWResult(wac=config, mo_energy=energy, mo_coeff=model.coeff@rotation,
         converged=True, converged_mask=computed, qp_computed_mask=computed,
         nw=int(nw), qp_residual=jnp.max(jnp.abs(last['fock']-last['diagonal']), axis=-1),
         screening_energy=energy, g_orbitals=tuple(range(nmo)),

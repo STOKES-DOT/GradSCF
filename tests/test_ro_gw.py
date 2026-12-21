@@ -102,8 +102,10 @@ def test_inherited_ri_and_direct_with_independent_auxiliary():
 
 
 @pytest.mark.parametrize("method", ["evgw0", "evgw"])
-def test_ev_spectra_and_static_base(rohf, method):
-    result = gw.rogw(rohf, method=method, nw=24)
+@pytest.mark.parametrize("frequency", ["cd", "poles"])
+def test_ev_spectra_and_static_base(rohf, method, frequency):
+    result = gw.rogw(rohf, method=method, nw=24, frequency=frequency)
+    assert result.frequency == frequency
     _check_neutral_doublet(result)
     expected = result.e0 if method == "evgw0" else result.qp_energy
     np.testing.assert_allclose(result.gw.screening_energy, expected, atol=1e-10, rtol=0.)
@@ -140,8 +142,8 @@ def test_ro_gw_rejects_bad_inputs_and_missing_qp_lanes(monkeypatch):
         gw.ro_gw_from_integrals(f, h, b, ncore=1, nopen=1, max_aux=1)
     with pytest.raises(ValueError, match="memory"):
         gw.ro_gw_from_integrals(f, h, b, ncore=1, nopen=1, max_memory=1e-4)
-    with pytest.raises(ValueError, match="frequency"):
-        gw.ro_gw_from_integrals(f, h, b, ncore=1, nopen=1, method="evgw", frequency="poles")
+    with pytest.raises(ValueError, match="nbranches"):
+        gw.ro_gw_from_integrals(f, h, b, ncore=1, nopen=1, method="evgw", frequency="poles", nbranches=2)
     with pytest.raises(TypeError, match="orbs"):
         gw.ro_gw_from_integrals(f, h, b, ncore=1, nopen=1, orbs=[0])
 

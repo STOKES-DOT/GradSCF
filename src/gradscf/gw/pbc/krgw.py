@@ -46,6 +46,7 @@ from ..polarizability import rho_response_iw
 from ..screened import screened_w_imag_axis
 from ..types import GWResult
 from .product_basis import gamma_product_factors, _require_paired_lehmann
+from . import _paired_wac
 from .q0 import screened_w_imag_axis_head_wing, transition_moments_gamma
 
 
@@ -130,6 +131,8 @@ def g0w0_cd_gamma(
     mo_energy_poles: Array | None = None,
     linearized: bool = False,
     evaluate_only: bool = False,
+    frequency=None,
+    wac=None,
 ) -> GWResult:
     """Gamma-point periodic G0W0-CD (spin-restricted).
 
@@ -148,6 +151,9 @@ def g0w0_cd_gamma(
         Converged spin densities, shape ``(2, nao, nao)``.
     mesh:
         FFT grid shape the inputs were built with (``cell.mesh``).
+    frequency, wac:
+        Verified CD-WAC initialization for the nonlinear transition-space
+        solve only. Static subtraction and the q=0 correction are exact.
     nw, eta, orbs, diff_mode, linearized, evaluate_only:
         As in :func:`gradscf.gw.g0w0_cd_restricted`.
 
@@ -161,6 +167,9 @@ def g0w0_cd_gamma(
     This is checked explicitly. Parameter derivatives are supported along
     paths preserving that condition; generic complex orbital AD is not.
     """
+    wac = _paired_wac.resolve(frequency, wac, eta)
+    if wac is not None and (linearized or evaluate_only):
+        raise ValueError("Periodic CD-WAC needs a nonlinear QP solve")
     mo_energy = jnp.asarray(mo_energy, dtype=jnp.float64)
     poles = (
         mo_energy
@@ -215,7 +224,11 @@ def g0w0_cd_gamma(
     else:
         del00 = delP0 = del_w_static = None
 
+    initial, = _paired_wac.gamma(wac, transition, (vertices,), (w,), (poles,),
+        (nocc,), (mo_energy+delta_v,), orbs, freqs, wts, eta,
+        q0=((qij, q_abs, volume), head, wings) if fc else None)
     qp_energy, sigma_qp, converged_mask, converged, residual, weight, diagnostics = _qp_loop(
+        prediction=initial,
         mo_energy=poles,
         b_mn=vertices,
         channels=channels if transition is None else (),
@@ -241,7 +254,7 @@ def g0w0_cd_gamma(
         return_diagnostics=True,
     )
     return GWResult(
-        mo_energy=qp_energy,
+        wac=wac, mo_energy=qp_energy,
         mo_coeff=mo_coeff,
         converged=converged,
         sigma_qp=sigma_qp,
@@ -271,13 +284,15 @@ class KRGW:
         matching PySCF ``KRGW(fc=True)``).
     """
 
-    def __init__(self, mf, *, nw: int = 100, eta: float = 1e-3, fc: bool = True):
+    def __init__(self, mf, *, nw: int = 100, eta: float = 1e-3, fc: bool = True,
+                 frequency=None, wac=None):
         if getattr(mf, "result", None) is None:
             raise RuntimeError("KRGW requires a converged periodic mean-field object; call mf.kernel() first.")
         self._scf = mf
         self.nw = int(nw)
         self.eta = float(eta)
         self.fc = bool(fc)
+        self.wac = _paired_wac.resolve(frequency, wac, self.eta)
         self.mo_energy = None
         self.mo_coeff = None
         self.converged = None
@@ -306,7 +321,7 @@ class KRGW:
                 nw=self.nw,
                 eta=self.eta,
                 orbs=orbs,
-                fc=self.fc,
+                fc=self.fc, wac=self.wac,
             )
         else:
             from .ksigma import g0w0_cd_kpoints
@@ -327,7 +342,7 @@ class KRGW:
                 nw=self.nw,
                 eta=self.eta,
                 orbs=orbs,
-                fc=self.fc,
+                fc=self.fc, wac=self.wac,
             )
         self.result = res
         self.converged = res.converged
@@ -361,15 +376,19 @@ def evgw_cd_gamma(
     max_iter: int = 20,
     tol: float = 1e-6,
     damping: float = 0.0,
+    frequency=None,
+    wac=None,
 ) -> GWResult:
     """Gamma-point periodic evGW (QP energies iterated to self-consistency).
+
+    A requested WAC seed comes from a verified single-shot solution.
+    Each outer step uses the original CD equation at its current G and W.
 
     References: M. Shishkin and G. Kresse, Phys. Rev. B 75, 235102 (2007).
     DOI:10.1103/PhysRevB.75.235102
     """
-    result = _evgw_loop(
-        g0w0_cd_gamma,
-        mo_energy,
+    config = _paired_wac.resolve(frequency, wac, eta)
+    options = dict(
         mo_energy=mo_energy,
         inputs=inputs,
         mo_coeff=mo_coeff,
@@ -383,8 +402,15 @@ def evgw_cd_gamma(
         orbs=orbs,
         diff_mode=diff_mode,
         fc=bool(fc),
+    )
+    initial = None
+    if config is not None:
+        seed = g0w0_cd_gamma(**options, wac=config)
+        initial = jnp.where(seed.converged, seed.mo_energy, mo_energy)
+    result = _evgw_loop(
+        g0w0_cd_gamma, mo_energy, **options, initial_guess=initial,
         max_iter=int(max_iter),
         tol=float(tol),
         damping=float(damping),
     )
-    return replace(result, method='periodic_gamma_evgw')
+    return replace(result, method='periodic_gamma_evgw', wac=config)

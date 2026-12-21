@@ -30,6 +30,7 @@ from ..outer_response import require_occupation_gap
 from ..types import GWResult
 from .product_basis import gamma_product_factors, _require_paired_lehmann
 from .krgw import _gamma_screening, _validate_gw_reference
+from . import _paired_wac
 
 
 def g0w0_cd_gamma_unrestricted(
@@ -46,6 +47,8 @@ def g0w0_cd_gamma_unrestricted(
     eta: float = 1e-3,
     orbs: Sequence[int] | None = None,
     diff_mode: str = "implicit",
+    frequency=None,
+    wac=None,
 ) -> GWResult:
     """Gamma-point periodic unrestricted G0W0-CD.
 
@@ -57,6 +60,7 @@ def g0w0_cd_gamma_unrestricted(
     Fermi level outside that sector's spectrum. AD requires a parameter path
     preserving the checked covariance pairing.
     """
+    wac = _paired_wac.resolve(frequency, wac, eta)
     e_a, e_b = (jnp.asarray(e, dtype=jnp.float64) for e in mo_energy)
     c_a, c_b = (jnp.asarray(c, dtype=jnp.complex128) for c in mo_coeff)
     nocc_a, nocc_b = int(nocc[0]), int(nocc[1])
@@ -109,20 +113,25 @@ def g0w0_cd_gamma_unrestricted(
     if transition is not None:
         channels = ()
 
+    seed_a, seed_b = _paired_wac.gamma(wac, transition, (b_a, b_b), (wa, wb),
+        (e_a, e_b), (nocc_a, nocc_b), (e_a+delta_v_a, e_b+delta_v_b),
+        orbs, freqs, wts, eta)
     qp_a, sig_a, mask_a, conv_a, residual_a, weight_a, diagnostics_a = _qp_loop(
+        prediction=seed_a,
         mo_energy=e_a, b_mn=b_a, channels=channels, wmn=wa[1:], freqs=freqs, wts=wts,
         ef=ef_a, eta=float(eta), delta_v=delta_v_a, nocc=nocc_a, orbs=orbs,
         diff_mode=diff_mode, qp_solver="newton", conjugate=True,
         wmn_static=wa[0], transition=transition, return_diagnostics=True,
     )
     qp_b, sig_b, mask_b, conv_b, residual_b, weight_b, diagnostics_b = _qp_loop(
+        prediction=seed_b,
         mo_energy=e_b, b_mn=b_b, channels=channels, wmn=wb[1:], freqs=freqs, wts=wts,
         ef=ef_b, eta=float(eta), delta_v=delta_v_b, nocc=nocc_b, orbs=orbs,
         diff_mode=diff_mode, qp_solver="newton", conjugate=True,
         wmn_static=wb[0], transition=transition, return_diagnostics=True,
     )
     return GWResult(
-        mo_energy=jnp.stack([qp_a, qp_b]),
+        wac=wac, mo_energy=jnp.stack([qp_a, qp_b]),
         mo_coeff=jnp.stack([c_a, c_b]),
         converged=conv_a & conv_b,
         sigma_qp=jnp.stack([sig_a, sig_b]),
@@ -145,7 +154,7 @@ class KUGW:
     semantics) and are labeled accordingly.
     """
 
-    def __init__(self, mf, *, nw: int = 100, eta: float = 1e-3):
+    def __init__(self, mf, *, nw: int = 100, eta: float = 1e-3, frequency=None, wac=None):
         if getattr(mf, "result", None) is None:
             raise RuntimeError("KUGW requires a converged periodic mean-field object; call mf.kernel() first.")
         kpts = jnp.asarray(mf.kpts)
@@ -157,6 +166,7 @@ class KUGW:
         self._scf = mf
         self.nw = int(nw)
         self.eta = float(eta)
+        self.wac = _paired_wac.resolve(frequency, wac, self.eta)
         self.mo_energy = None
         self.mo_coeff = None
         self.converged = None
@@ -184,7 +194,7 @@ class KUGW:
             mesh=tuple(int(m) for m in mf.cell.mesh),
             nw=self.nw,
             eta=self.eta,
-            orbs=orbs,
+            orbs=orbs, wac=self.wac,
         )
         self.result = res
         self.converged = res.converged
