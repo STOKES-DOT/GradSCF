@@ -24,10 +24,7 @@
   <a href="#citation">Citation</a>
 </p>
 
-GradSCF is a Python package for molecular and periodic electronic structure.
-With JAX, you can follow how a change in geometry, basis functions or model
-parameters affects an observable. For example, you can calculate the force
-along a bond or fit a density functional to measured excitation energies.
+GradSCF is a differentiable Python package for molecular and periodic electronic structure calculations.
 
 ## Highlights
 
