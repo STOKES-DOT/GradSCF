@@ -80,7 +80,8 @@ def test_empty_or_full_spin_channel_preserves_charge_screening(charge):
         np.testing.assert_allclose(exact.sectors[1].e, levels-levels[0], atol=1.e-9, rtol=0.)
 
 
-def test_direct_rofock_to_xbse_without_pair_decomposition(monkeypatch):
+@pytest.mark.parametrize("method,frequency", [("g0w0", "cd"), ("evgw", "poles"), ("evgw0", "poles")])
+def test_direct_rofock_to_xbse_without_pair_decomposition(monkeypatch, method, frequency):
     from gradscf.gw import ro
     from gradscf_tools import _gw_geometry
 
@@ -90,7 +91,7 @@ def test_direct_rofock_to_xbse_without_pair_decomposition(monkeypatch):
     for module in (ro, _gw_geometry):
         monkeypatch.setattr(module, "eri_pair_matrix_to_df_factors_traceable", forbidden)
     monkeypatch.setattr(type(mf._scf_inputs.direct_basis), "response_eri_pair_matrix", forbidden)
-    options = dict(conventional=True, nw=16, max_aux=1)
+    options = dict(conventional=True, nw=16, max_aux=1, method=method, frequency=frequency)
     ref = bse.xbse(gw.rogw(mf, **options))
     model = MolecularROGW(mf, **options)
     direction = jnp.zeros_like(model.coordinates).at[1, 2].set(1.)

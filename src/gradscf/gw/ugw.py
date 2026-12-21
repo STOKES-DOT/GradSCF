@@ -24,7 +24,8 @@ from .evgw import _compiled_uev, _adaptive_driver, evgw_cd_unrestricted
 from .g0w0 import (
     g0w0_cd_unrestricted, _mo_factors, _requested_orbitals, _validate_drpa_rank, _validate_qp_controls,
 )
-from ._iterations import evgw_options, progress_options, run_driver
+from ._iterations import diis_history, evgw_options, progress_options, run_driver
+from ._wac import resolve as resolve_wac
 from .qp import SecularPath, resolve_qp_method
 
 
@@ -37,6 +38,13 @@ class UGW:
         A converged :class:`gradscf.dft.UKS` facade object.  The
         unrestricted reference (``mf.reference``) supplies spin-resolved
         orbital energies/coefficients, densities and ``h1e``.
+    frequency, wac:
+        Use frequency="cd-wac" for a screened-interaction fit or supply
+        a WAC configuration. Use frequency="poles" for analytic on-shell
+        evGW or evGW0 with a single pole width eta. Ordinary CD is the default.
+    diis_space:
+        Standard analytic pole iterations default to a DIIS history of eight.
+        Zero disables DIIS. Adaptive iterations manage their own history.
     nw, eta:
         Imaginary-grid size and broadening.
     broadening:
@@ -58,7 +66,8 @@ class UGW:
                  qp_policy="nearest_on_shell", qp_scan=None,
                  method="g0w0", max_cycle=20, conv_tol=1e-6, damp=0., ev_solver="standard", broadening="cd",
                  max_memory=None, screening_config=None, retarded_config=None,
-                 drpa_rank: int | tuple[int, ...] | None = None):
+                 drpa_rank: int | tuple[int, ...] | None = None,
+                 frequency=None, wac=None, diis_space=None):
         if getattr(mf, "mo_energy", None) is None:
             raise RuntimeError("UGW requires a converged mean-field object; call mf.kernel() first.")
         self.qp_policy, self.qp_scan = qp_policy, qp_scan
@@ -66,6 +75,9 @@ class UGW:
         self.ev_solver = ev_solver
         self.broadening = broadening
         self.method, self.max_cycle, self.conv_tol, self.damp = method, max_cycle, conv_tol, damp
+        self.frequency = frequency
+        self.diis_space = diis_history(frequency, ev_solver, diis_space)
+        self.wac = resolve_wac(frequency, wac, self.method)
         self.qp_solver = resolve_qp_method(qp_solver) if self.method == "g0w0" else qp_solver
         self._scf = mf
         from .._memory import resolve_memory_mb
@@ -102,9 +114,9 @@ class UGW:
             value = getattr(reference, name, None)
             arrays.append(None if value is None else _array_signature(value))
         return (self.nw, self.eta, self.qp_solver, self.qp_policy, self.qp_scan, self.drpa_rank,
-                self.method, self.max_cycle, self.ev_solver, self.broadening,
+                self.method, self.max_cycle, self.ev_solver, self.broadening, self.frequency, self.wac,
                 self.max_memory, self.screening_config, self.retarded_config, self.auxbasis, self._conventional,
-                self.conv_tol, self.damp,
+                self.conv_tol, self.damp, self.diis_space,
                 reference_state_signature(mf, allow_range_separated=True), tuple(arrays))
 
     def state_signature(self):
@@ -234,14 +246,15 @@ class UGW:
 
     @recorded("gw")
     def kernel(self, orbs: Sequence[int] | None = None, *, initial_guess=None, resume=None, progress_file=None,
-               checkpoint_interval=None):
+               checkpoint_interval=None, on_cd_step=None):
         self.iteration_history = {}
         self.result, self._source_key, self.converged = None, None, False
         self._bse_factors = None
         progress = progress_options(self, resume, progress_file, checkpoint_interval)
         if self.method not in {"g0w0", "evgw", "evgw0"}:
             raise ValueError("GW method must be g0w0, evgw or evgw0")
-        outer = evgw_options(self, initial_guess)
+        wac = resolve_wac(self.frequency, self.wac, self.method)
+        outer = evgw_options(self, initial_guess, on_cd_step)
         if self.screening_config is not None and self.method != "g0w0":
             raise NotImplementedError("Explicit dynamic screening configuration currently requires G0W0")
         qp_solver = _validate_qp_controls(self.qp_solver, self.qp_policy, self.qp_scan,
@@ -288,9 +301,11 @@ class UGW:
             exclude=(source, potential))
         controls = dict(max_memory=self.max_memory, reserved_bytes=extra,
                         retarded_config=self.retarded_config, v_mf_matrix=potential)
+        if wac is not None:
+            controls["wac"] = wac
         if self.method != "g0w0":
             controls.update(outer)
-            if self.ev_solver == "adaptive":
+            if self.ev_solver == "adaptive" or self.frequency == "poles":
                 orbs = _requested_orbitals(orbs, mo_energy.shape[1])
                 driver = partial(_adaptive_driver, _compiled_uev)
         else:
@@ -303,7 +318,7 @@ class UGW:
             nmo = mo_energy.shape[1]
             orbs = _requested_orbitals(orbs, nmo)
             controls["resolvent_expansion"] = (
-                self.drpa_rank is None and not self._conventional
+                wac is None and self.drpa_rank is None and not self._conventional
                 and self.screening_config is None and self.retarded_config is None
                 and self.eta > 0 and nmo >= 8
                 and not isinstance(qp_solver, SecularPath)
@@ -335,10 +350,10 @@ class UGW:
         return self.mo_energy
 
     def run(self, orbs: Sequence[int] | None = None, *, initial_guess=None, resume=None, progress_file=None,
-            checkpoint_interval=None) -> "UGW":
-        """Optionally seed evGW with a full spectrum in matching orbital order."""
+            checkpoint_interval=None, on_cd_step=None) -> "UGW":
+        """Optionally seed evGW or observe adaptive CD steps via a static callback."""
         self.kernel(orbs, initial_guess=initial_guess, resume=resume, progress_file=progress_file,
-                    checkpoint_interval=checkpoint_interval)
+                    checkpoint_interval=checkpoint_interval, on_cd_step=on_cd_step)
         return self
 
 

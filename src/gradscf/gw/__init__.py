@@ -38,6 +38,7 @@ References
 from __future__ import annotations
 
 from .branches import DominantPoleSeedResult, dominant_pole_seeds, subspace_qp
+from ._wac import WAC
 from .evgw import evgw_cd_restricted, evgw_cd_unrestricted
 from .evgw_seed import evgw_branch_seed
 from .freq import scaled_legendre_grid
@@ -68,6 +69,7 @@ from .ro import ROGWResult, ro_gw_from_integrals, rogw
 
 __all__ = [
     'GW',
+    'WAC',
     'UGW',
     'ROGWResult',
     'ro_gw_from_integrals',

@@ -50,7 +50,7 @@ def prepare(inputs, source, *, fock, hcore, density, v_mf, max_memory,
     c = coeffs[0]
     reserve = reserved_bytes+tree_storage_bytes(inputs, density, fock, hcore, v_mf)
     resident = (reserve+tree_storage_bytes(source)
-                + 8*(4*t*t+12*p*t*n+4*(nw+1)*p*n+8*c.shape[0]**2+8*n))
+                + 8*(4*t*t+12*p*t*n+4*(0 if nw is None else nw+1)*p*n+8*c.shape[0]**2+8*n))
     plan = _transition_plan(c, t, 2*p*n, nw, max_memory, resident, config, retarded_config)
     matrices = []
     vertices = []
@@ -112,4 +112,4 @@ def prepare(inputs, source, *, fock, hcore, density, v_mf, max_memory,
         corrections.append(jnp.zeros_like(energies[s]).at[jnp.asarray(orbs)].set(shift))
     # True chemists' Coulomb integrals are symmetric under pair interchange.
     return dict(plan=plan, matrix=matrix, right=right, left_i=right, left_r=right,
-                delta_v=tuple(corrections), grid=scaled_legendre_grid(nw))
+                delta_v=tuple(corrections), grid=None if nw is None else scaled_legendre_grid(nw))

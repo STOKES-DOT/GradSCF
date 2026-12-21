@@ -47,7 +47,7 @@ def complete_subspaces(energy, selected, tolerance):
 
 
 def solve_subspace_qp(energy, exchange, vxc, correlation, *, config, occupied,
-                      initial_guess=None):
+                      initial_guess=None, prediction=None):
     """Solve the projected Dyson equation for each ordered Hermitian branch.
 
     ``correlation(omega)`` returns the full complex self-energy block.
@@ -81,6 +81,8 @@ def solve_subspace_qp(energy, exchange, vxc, correlation, *, config, occupied,
             return omega-values[branch]
         start = (energy[branch]+shift[branch] if initial_guess is None
                  else initial_guess[branch])
+        if initial_guess is None and prediction is not None:
+            start = jax.lax.stop_gradient(prediction[branch])
         solved = solve_quasiparticle_roots(equation, energy[branch:branch+1],
             initial_guess=start[None],
             target=None if initial_guess is None else initial_guess[branch:branch+1],

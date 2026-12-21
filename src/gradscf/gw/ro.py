@@ -20,7 +20,9 @@ from ..ao2mo.active import read_ao_representation
 from ..integrals.molecular.factorization import eri_pair_matrix_to_df_factors_traceable
 from ..scf._pytree import pytree_dataclass
 from ..scf.autodiff import SCFDifferentiationConfig
+from ._iterations import diis_history
 from ._ro_poles import PoleBranches, g0w0_poles
+from ._wac import resolve as resolve_wac
 from ._ro_conventional import checked_eri, common_eri, static_interaction
 from .evgw import evgw_cd_unrestricted
 from .g0w0 import _mo_factors, g0w0_cd_unrestricted
@@ -151,19 +153,30 @@ def _static_metric(result, factors, nocc, max_aux, *, scalar_window=False):
     return solved.solution, solved.converged
 
 
+def _ro_frequency(frequency, wac, method):
+    if frequency == "poles":
+        if method not in {"g0w0", "evgw", "evgw0"} or wac is not None:
+            raise ValueError("frequency='poles' requires G0W0, evGW or evGW0 without CD-WAC")
+        return "poles", None
+    config = resolve_wac(frequency, wac, method)
+    if config is not None and method == "hf":
+        raise ValueError("The HF limit has no CD-WAC self-energy")
+    return ("cd-wac" if config is not None else "cd"), config
+
+
 def _response_window(nvir, nmo, noccupied, starting_point, method, frequency):
     if nvir is None:
         return nmo
     if (isinstance(nvir, bool) or not isinstance(nvir, Integral)
             or not 1 <= nvir <= nmo - noccupied):
         raise ValueError("nvir must be a positive count within the common virtual space")
-    if (starting_point, method, frequency) != ("scalar", "g0w0", "cd"):
+    if (starting_point, method) != ("scalar", "g0w0") or frequency not in ("cd", "cd-wac"):
         raise ValueError("nvir requires scalar G0W0-CD with a common virtual pole frame")
     return noccupied + int(nvir)
 
 
 def ro_gw_from_integrals(spin_fock, hcore, factors=None, *, eri=None, ncore, nopen,
-                         starting_point="scalar", method="g0w0", frequency="cd",
+                         starting_point="scalar", method="g0w0", frequency=None, wac=None,
                          nw=100, eta=1e-3, nvir=None, nbranches=0,
                          max_memory=DEFAULT_MAX_MEMORY_MB, max_aux=1024, **controls):
     """RO-GW in a common MO frame with true high-spin occupations.
@@ -171,12 +184,14 @@ def ro_gw_from_integrals(spin_fock, hcore, factors=None, *, eri=None, ncore, nop
     Supply both RO spin Focks, the bare core and either symmetric whitened
     factors (Q,p,q) or a real four-center `eri[p,q,r,s]` in chemists' order.
     Use `method="hf"` to switch off correlation and screening.
-    G0W0 supports `frequency="cd"` with UGW root and screening controls
-    or the small-system full-frequency `frequency="poles"` reference. For evGW
-    and evGW0 use `max_iter`, `tol`, `damping`, `initial_guess` or `diis_space`.
+    The default `frequency="cd"` and optional `frequency="cd-wac"` use
+    the spin-resolved CD drivers. G0W0 also supports the small-system
+    `frequency="poles"` reference. For evGW and evGW0 the same setting
+    selects analytic on-shell pole sums. Configure with `max_iter`,
+    `tol`, `damping`, `initial_guess`, `ev_solver` or `diis_space`.
     Both CD drivers accept `retarded_config`. Derivatives assume isolated
     block eigenvalues, fixed occupations and a smooth converged QP branch.
-    Only `frequency="poles"` supports `nbranches >= 2` for ranked spin
+    Only G0W0 with `frequency="poles"` supports `nbranches >= 2` for ranked spin
     diagnostics. A rejected QP branch still raises in this high-level driver.
 
     By default all QP levels enter the response. For scalar G0W0-CD,
@@ -190,7 +205,9 @@ def ro_gw_from_integrals(spin_fock, hcore, factors=None, *, eri=None, ncore, nop
         raise ValueError("Expected two spin Focks and a square common core matrix")
     if (eri is None) == (factors is None):
         raise ValueError("Supply exactly one of factors or eri")
-    if eri is not None and frequency == "poles":
+    frequency, wac = _ro_frequency(frequency, wac, method)
+    pole_reference = frequency == "poles" and method == "g0w0"
+    if eri is not None and pole_reference:
         raise ValueError("The poles reference requires factors. Use frequency='cd' for conventional RO-GW.")
     nmo = hcore.shape[0]
     if (any(not isinstance(n, Integral) or isinstance(n, bool) for n in (ncore, nopen))
@@ -198,10 +215,8 @@ def ro_gw_from_integrals(spin_fock, hcore, factors=None, *, eri=None, ncore, nop
         raise ValueError("Invalid RO core/open occupation counts")
     nocc = (int(ncore + nopen), int(ncore))
     stop = _response_window(nvir, nmo, nocc[0], starting_point, method, frequency)
-    if frequency not in ("cd", "poles") or (frequency == "poles" and method != "g0w0"):
-        raise ValueError("Expected frequency='cd' or frequency='poles' for G0W0")
-    if frequency != "poles" and nbranches != 0:
-        raise ValueError("nbranches requires frequency='poles'")
+    if not pole_reference and nbranches != 0:
+        raise ValueError("nbranches requires frequency='poles' and G0W0")
     spin_fock, hcore = map(real_symmetric, (spin_fock, hcore))
     if eri is not None:
         eri = checked_eri(hcore, eri, nocc, max_memory)
@@ -229,7 +244,7 @@ def ro_gw_from_integrals(spin_fock, hcore, factors=None, *, eri=None, ncore, nop
             raise ValueError("nvir splits a virtual cluster. Choose a gap above 1e-8 Ha.")
     density = tuple(jnp.diag((jnp.arange(nmo) < no).astype(e0.dtype)) for no in nocc)
     branches = None
-    if method == "hf" or frequency == "poles":
+    if method == "hf" or pole_reference:
         if controls:
             raise ValueError("The HF limit and pole reference accept no CD solver controls")
         static = _hf_diagonal(hcore, factors, density, rotations, nocc, eri)
@@ -247,6 +262,8 @@ def ro_gw_from_integrals(spin_fock, hcore, factors=None, *, eri=None, ncore, nop
                     fock_matrix=tuple(_rotate(rotations, e0)),
                     hcore_matrix=hcore, density_matrix=density, nw=nw, eta=eta,
                     max_memory=max_memory)
+        if wac is not None:
+            opts["wac"] = wac
         opts["eri" if eri is not None else "df_factors"] = eri if eri is not None else factors
         if method == "g0w0":
             driver = g0w0_cd_unrestricted
@@ -257,8 +274,13 @@ def ro_gw_from_integrals(spin_fock, hcore, factors=None, *, eri=None, ncore, nop
         elif method in ("evgw", "evgw0"):
             driver = evgw_cd_unrestricted
             opts.update(update_w=method == "evgw", differentiation=SCFDifferentiationConfig())
-            allowed = {"max_iter", "tol", "damping", "diis_space", "initial_guess", "retarded_config"}
+            allowed = {"max_iter", "tol", "damping", "diis_space", "initial_guess", "retarded_config",
+                       "ev_solver"}
             controls.setdefault("max_iter", 50)
+            if frequency == "poles":
+                opts["frequency"] = frequency
+                controls["diis_space"] = diis_history(
+                    frequency, controls.get("ev_solver", "standard"), controls.get("diis_space"))
         else:
             raise ValueError("method must be g0w0, evgw0, evgw or hf")
         unexpected = set(controls) - allowed
@@ -336,7 +358,7 @@ def _common_factors(mf, c, auxbasis, max_aux, max_memory):
 
 
 @recorded("rogw")
-def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis=None,
+def rogw(mf, *, starting_point="scalar", method="g0w0", frequency=None, wac=None, auxbasis=None,
          conventional=False, nvir=None, nbranches=0, max_aux=1024, max_memory=None, **controls):
     """Build the shared RO-GW inputs from a converged ROHF/ROKS or RHF/RKS.
 
@@ -348,7 +370,7 @@ def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis
     For example, `rogw(mf, nvir=8)` retains all occupied and eight scalar
     virtual poles for the QP targets and X-BSE only. Screening and internal
     Green's function sums still span all common MOs.
-    For the spectral model only, `rogw(mf, frequency="poles", nbranches=3)`
+    For G0W0 only, `rogw(mf, frequency="poles", nbranches=3)`
     also reports the top three branch groups for each spin and orbital.
     """
     from ..scf.facade import RKS
@@ -364,6 +386,9 @@ def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis
     ncore = int(np.count_nonzero(occ == 2))
     nopen = int(mf.mol.spin)
     c = jnp.asarray(mf.mo_coeff)[:, np.argsort(-occ, kind="stable")]
+    frequency, wac = _ro_frequency(frequency, wac, method)
+    if wac is not None:
+        controls["wac"] = wac
     _response_window(nvir, c.shape[1], ncore + nopen, starting_point, method, frequency)
     require_real(c)
     res = mf.scf_result
@@ -372,8 +397,8 @@ def rogw(mf, *, starting_point="scalar", method="g0w0", frequency="cd", auxbasis
     hcore = c.T @ mf._scf_inputs.hcore @ c
     max_memory = resolve_memory_mb(max_memory, mf)
     if conventional:
-        if auxbasis is not None or frequency == "poles":
-            raise ValueError("Conventional RO-GW excludes auxbasis and frequency='poles'")
+        if auxbasis is not None or (frequency == "poles" and method == "g0w0"):
+            raise ValueError("Conventional RO-GW excludes auxbasis and the G0W0 poles reference")
         source = read_ao_representation(mf._scf_inputs, c, max_memory=max_memory,
                                         owner=mf, allow_legacy=False)
         interaction = dict(eri=common_eri(c, source, max_memory))

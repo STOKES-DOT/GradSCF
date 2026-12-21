@@ -1,6 +1,6 @@
 """Numerical multipole predictor and coupled corrections for molecular evGW.
 
-Only the final CD residual defines a physical root and its response. All
+Only the final physical residual defines a root and its response. All
 spectral basis changes, grid choices and secant updates are stopped under AD.
 """
 from functools import partial
@@ -17,6 +17,9 @@ from ._graphical import crossing_estimates
 from ._subspace import cluster_labels
 from .outer_response import occupation_gap
 from .spectral import projected_weight
+
+
+_PREDICTOR_CAP = 64
 
 
 class EVIterations(NamedTuple):
@@ -41,15 +44,25 @@ class _ProjectedWeights(NamedTuple):
             return self.vertices[p]
         return self.projection @ self.vertices[:, p, :]
 
+    def materialize(self):
+        signed = jax.lax.map(self.coupling, jnp.arange(self.vertices.shape[1]))
+        return _ProjectedWeights(self.omega, None, signed)
+
     def row(self, p):
         return self.coupling(p)**2 / (2*self.omega[:, None])
+
+
+class _CacheablePair(NamedTuple):
+    """Static layout tag for RI rows that fit one signed pole projection."""
+    vertex: jax.Array
+    ordered: jax.Array
 
 
 def _stream_pairs(t, p, g, item):
     return 12*t*g*p*item > 128 << 20
 
 
-def _inputs(data, x, rows, green, occupied, virtual, drpa_rank=None):
+def _inputs(data, x, rows, green, occupied, virtual, drpa_rank=None, *, symmetric_pairs=False):
     """Build the one transition-space model shared by RI and four-center."""
     plan = data["plan"]
     g = len(green)
@@ -77,13 +90,13 @@ def _inputs(data, x, rows, green, occupied, virtual, drpa_rank=None):
     # The signed block uses at most nine streamed columns, below the
     # 32-probe scan budget. Also reserve the small complex Schur solve.
     scratch += 32*item*min(_MAX_BLOCK, len(rows))**2
-    history = 12*n*n + 4*DIIS_SPACE*n + 6*(DIIS_SPACE+1)**2
+    history = 13*n*n + 4*DIIS_SPACE*n + 6*(DIIS_SPACE+1)**2
     # The evGW0 charge preconditioner is already included in the CD plan
     # and can stay live throughout the spectral prediction.
     fixed = array_storage_bytes(*jax.tree.leaves(data.get("fixed_ri")))
     peak = max(plan.working_bytes, scratch + fixed)
-    workspace_bytes(plan.max_memory, device=array_device(x),
-                    resident_bytes=plan.resident_bytes + history*item + peak)
+    spare = workspace_bytes(plan.max_memory, device=array_device(x),
+                            resident_bytes=plan.resident_bytes + history*item + peak)
     if v is not None:
         if spin:
             # Fold multiplicity into OV only, as in _spin_conventional.prepare.
@@ -95,14 +108,24 @@ def _inputs(data, x, rows, green, occupied, virtual, drpa_rank=None):
             left, right = v["b_pm"], v["b_mp"]
         if reduced:
             return None, (ov, right), jnp.allclose(left, right, atol=1.e-12, rtol=1.e-10)
+        # The predictor and CD workspaces do not overlap. Reuse an
+        # existing real W0 spectrum before forming any transition Gram.
+        vertex = .5*(left+right) if symmetric_pairs else right
+        if stream:
+            fits = scratch + fixed + item*t*len(rows)*g <= peak + spare
+            pair = _CacheablePair(ov.T, vertex) if fits else (ov.T, vertex)
+            poles = getattr(data.get("fixed_ri"), "inverse", None)
+            if isinstance(poles, tuple) and len(poles) == 2:
+                valid = jnp.all(jnp.isfinite(poles[0]) & (poles[0] > 0.))
+                return poles, pair, valid & jnp.allclose(left, right, atol=1.e-12, rtol=1.e-10)
+        else:
+            pair = ov.T @ vertex.reshape(q, len(rows)*g)
         matrix = ov.T @ ov
-        # For a large target set associate (U.T @ OV.T) @ B_mp first.
-        # No transition-by-target-by-G projection is then required.
-        pair = (ov.T, right) if stream else ov.T @ right.reshape(q, len(rows)*g)
     else:
         matrix = data["matrix"]
-        pair = data["right"].transpose(1, 0, 2).reshape(t, len(rows)*g)
         left, right = data["left_r"], data["right"]
+        vertex = .5*(left+right) if symmetric_pairs else right
+        pair = vertex.transpose(1, 0, 2).reshape(t, len(rows)*g)
     symmetric = (jnp.allclose(left, right, atol=1.e-12, rtol=1.e-10)
                  & jnp.allclose(matrix, matrix.T, atol=1.e-12, rtol=1.e-10))
     return matrix, pair, symmetric
@@ -116,6 +139,9 @@ def _gaps(x, i, a, ng):
 
 
 def _screen(x, matrix, pair, i, a, ng, drpa_rank=None):
+    if isinstance(matrix, tuple):
+        omega, projection = matrix
+        return omega, _ProjectedWeights(omega, projection, pair[1])
     gaps = _gaps(x, i, a, ng)
     if matrix is None:
         ov, ordered = pair
@@ -143,7 +169,9 @@ def _row_poles(poles, row, count):
 
 
 def _evaluate_rows(x, poles, weights, width2):
-    if isinstance(weights, _ProjectedWeights) and weights.projection is None:
+    if (isinstance(weights, _ProjectedWeights) and weights.projection is None
+            and not _stream_pairs(weights.omega.size, x.size, weights.vertices.shape[-1],
+                                  weights.vertices.dtype.itemsize)):
         weights = weights.vertices**2/(2*weights.omega[None, :, None])
     if isinstance(weights, _ProjectedWeights):
         def apply(p):
@@ -188,11 +216,49 @@ def _predictor_groups(reference, base, rows, nocc, *, tolerance=1.e-6):
     return _TraceGroups(jnp.where(use, first[group], ids), jnp.where(use, size[group], 1))
 
 
-def _repair(x, base, poles, weights, width2, mask, span, *, incumbent=None, rank=False, groups=None):
-    """Probe suspect external levels. Positive incumbent slopes request a competitor."""
-    get = weights.row if isinstance(weights, _ProjectedWeights) else weights.__getitem__
+_SWEEP_GROUPS = 16
 
-    def one(p):
+
+def _crowded(suspect, groups, spins):
+    """Keep the ordinary branch search if one repair panel covers each spin."""
+    leaders = jnp.zeros_like(suspect).at[groups.leader].max(suspect)
+    return jnp.any(leaders.reshape(spins, -1).sum(axis=1) > _SWEEP_GROUPS)
+
+
+def _repair_mask(error, slope, groups):
+    """Prioritize whole multiplets by their share of the squared residual."""
+    power = jnp.zeros_like(error).at[groups.leader].add(error**2)
+    # Limit the ordinary work to 16 groups before ties. Nonpositive
+    # slopes require a search even at an apparent zero of the residual.
+    ranked = jax.lax.top_k(power, min(error.size, _SWEEP_GROUPS))[0]
+    count = jnp.sum(jnp.cumsum(ranked) < .8*jnp.sum(power))
+    cutoff = ranked[jnp.minimum(count, ranked.size-1)]
+    selected = (power > 0.) & (power >= cutoff*(1.-1.e-12))
+    return selected[groups.leader] | (slope <= 1.e-10)
+
+
+class _Sweep(NamedTuple):
+    priority: jax.Array
+    leaders: jax.Array
+    enabled: jax.Array
+
+
+def _sweep_order(x, signs, green, groups, enabled=True):
+    """Order holes downwards and particles upwards within each spin."""
+    direction = jnp.zeros_like(x).at[green].set(signs)
+    priority = jnp.where(enabled, groups.mean(direction*x), jnp.arange(x.size))
+    return _Sweep(priority, groups.leader[green], enabled)
+
+
+def _repair(x, base, poles, weights, width2, mask, span, *, incumbent=None, rank=False,
+            groups=None, sweep=None):
+    """Probe suspect external levels. Positive incumbent slopes request a competitor."""
+    if isinstance(weights, _ProjectedWeights):
+        get = weights.row
+    else:
+        get = weights if callable(weights) else weights.__getitem__
+
+    def one(p, current):
         row = get(p)
         if groups is not None:
             # Average squared vertices, never the amplitudes. Stream the
@@ -201,12 +267,22 @@ def _repair(x, base, poles, weights, width2, mask, span, *, incumbent=None, rank
             row = jax.lax.fori_loop(1, groups.size[p], lambda j, r: r+get(members[j]), row)
             row = row/groups.size[p]
         bath = _row_poles(poles, p, x.size)
+        if sweep is not None:
+            # The poles in W0 stay fixed. Each updated G level shifts all its
+            # satellite poles for the next row, within the same spin only.
+            ids = sweep.leaders.reshape(-1, bath.shape[-1])[p // bath.shape[-1]]
+            shift = current[ids]-x[ids]
+            if incumbent is not None:
+                # Competing roots must be scored against the same spectrum.
+                shift = jnp.where(incumbent[p] > 0., 0., shift)
+            bath = bath + jnp.where(sweep.enabled, shift, 0.)
 
         def equation(w):
             sigma, derivative = _model(w[:, None, None]-bath, row, width2)
             return w-base[p]-sigma, 1-derivative.sum(-1)
 
-        grid = x[p]+span*jnp.linspace(-1., 1., 129)
+        radius = jnp.broadcast_to(span, x.shape)[p]
+        grid = x[p]+radius*jnp.linspace(-1., 1., 129)
         # A short tile bounds grid scratch independently of the number of roots.
         f = jax.lax.map(lambda chunk: equation(chunk)[0],
                         jnp.pad(grid, (0, 31), mode="edge").reshape(-1, 32)).ravel()[:grid.size]
@@ -237,11 +313,12 @@ def _repair(x, base, poles, weights, width2, mask, span, *, incumbent=None, rank
 
     if groups is not None:
         mask = jnp.zeros_like(mask).at[groups.leader].max(mask)
-    indices = jnp.nonzero(mask, size=x.size)[0]
+    indices = (jnp.nonzero(mask, size=x.size)[0] if sweep is None else
+               jnp.argsort(jnp.where(mask, sweep.priority, jnp.inf)))
 
     def replace(k, state):
         p = indices[k]
-        energy, slope = one(p)
+        energy, slope = one(p, state[0])
         return state[0].at[p].set(energy), state[1].at[p].set(slope)
 
     result = jax.lax.fori_loop(0, mask.sum(), replace, (x, jnp.full_like(x, jnp.inf)))
@@ -251,17 +328,12 @@ def _repair(x, base, poles, weights, width2, mask, span, *, incumbent=None, rank
     return result if rank else result[0]
 
 
-def _on_shell_start(initial, base, rows, evaluate, nocc, max_iter, tol):
-    """Use one short damped on-shell history to locate a local branch.
-
-    Step in the real pole model at the requested width before correcting
-    for the CD convention. Keep the best tested iterate if mixing stalls.
-    A warm start has max_iter=1 and skips this entire search.
-    """
-    history = jnp.zeros((DIIS_SPACE, rows.size), initial.dtype)
+def on_shell_diis(initial, base, rows, evaluate, nocc, limit, tol, *,
+                  damping=.3, diis_space=DIIS_SPACE):
+    """Damped on-shell DIIS for a pole solution or a short CD prediction."""
+    history = jnp.zeros((diis_space, rows.size), initial.dtype)
     zero = jnp.int32(0)
     empty = (history, history, zero, zero)
-    limit = jnp.minimum(DIIS_SPACE, max_iter-1)
 
     def advance(state):
         x, best, norm, k, ring = state
@@ -271,8 +343,8 @@ def _on_shell_start(initial, base, rows, evaluate, nocc, max_iter, tol):
         improved = size < norm
         best = jnp.where(improved, x, best)
         norm = jnp.where(improved, size, norm)
-        damped = x[rows]+.7*error
-        mixed, *updated = diis_extrapolate(damped, error, *ring)
+        damped = x[rows]+(1.-damping)*error
+        mixed, *updated = diis_extrapolate(damped, error, *ring) if diis_space else (damped, *ring)
         # Discard a runaway extrapolation along with its residual history.
         local = jnp.max(jnp.abs(mixed-x[rows])) < jnp.maximum(.15, 5*size)
         ring = jax.tree.map(lambda a, b: jnp.where(local, a, b), tuple(updated), empty)
@@ -280,10 +352,15 @@ def _on_shell_start(initial, base, rows, evaluate, nocc, max_iter, tol):
         valid = occupation_gap(trial, nocc) > 0
         return jnp.where(valid, trial, best), best, norm, k+1, ring
 
-    _, best, _, k, _ = jax.lax.while_loop(
+    _, best, norm, k, _ = jax.lax.while_loop(
         lambda s: (s[3] < limit) & (s[2] >= tol),
         advance, (initial, initial, jnp.array(jnp.inf, initial.dtype), 0, empty))
-    return best, k
+    return best, k, norm
+
+
+def _on_shell_start(initial, base, rows, evaluate, nocc, max_iter, tol):
+    """Short DIIS prefix. Reserve at least one step for the branch solver."""
+    return on_shell_diis(initial, base, rows, evaluate, nocc, min(DIIS_SPACE, max_iter-1), tol)[:2]
 
 
 _GAIN_RATIO = 1.05
@@ -337,6 +414,11 @@ def _predict(initial, base, reference, matrix, pair, rows, green, i, a,
     def screen(x):
         return _screen(x, matrix, pair, nocc if a is None else i, a, green.shape[-1], drpa_rank)
     fixed = None if update_w else screen(reference)
+    if fixed is not None and max_iter > 1 and isinstance(pair, _CacheablePair):
+        # Project once with the same row GEMM and retain signs for _block_mass.
+        # Keep squaring inside each row, avoiding a second full-size tensor.
+        omega, weights = fixed
+        fixed = omega, weights.materialize()
     eye = jnp.eye(initial.size, dtype=initial.dtype)
     empty = jnp.zeros(initial.shape, bool)
     columns = green if green.ndim == 1 else jnp.repeat(green, rows.size//2, axis=0)
@@ -365,6 +447,13 @@ def _predict(initial, base, reference, matrix, pair, rows, green, i, a,
 
     groups = _predictor_groups(reference, base, rows, nocc)
     ids = jnp.arange(rows.size, dtype=jnp.int32)
+    eligible_sweep = (
+        not update_w and rows.size == green.size == initial.size
+        and _stream_pairs(fixed[0].size, rows.size, green.shape[-1], initial.dtype.itemsize)
+    )
+    if eligible_sweep:
+        # G and the output can enumerate the same orbitals in different orders.
+        green_rows = jnp.argsort(rows)[green]
     diagonal = base[rows]
     base = base.at[rows].set(groups.mean(diagonal))
     initial = initial.at[rows].set(groups.mean(initial[rows]))
@@ -376,7 +465,7 @@ def _predict(initial, base, reference, matrix, pair, rows, green, i, a,
     seed, used = _on_shell_start(initial, base, rows, on_shell, nocc, max_iter, tol)
 
     def step(state):
-        x, k, since, scans, repaired, competing, backup, _, _ = state
+        x, k, since, scans, repaired, competing, backup, best, sweep, _, _ = state
         retry = backup.remaining > 0
         isolated = backup.focus >= 0
         poles, weights = spectrum(x)
@@ -390,21 +479,42 @@ def _predict(initial, base, reference, matrix, pair, rows, green, i, a,
             lambda: (x[rows]-base[rows]-groups.mean(sigma), groups.mean(derivative)))
         slope, jac = linearize(derivative)
         error = jnp.max(jnp.abs(f))
-        done = (error < tol) & jnp.all(slope > 1.e-10)
-        stalled = since >= 8
+        positive = jnp.all(slope > 1.e-10)
+        done = (error < tol) & positive
+        # Only a fixed W0 has a common pole frame across the search.
+        # Competing branches have their own acceptance and rollback policy.
+        _, _, best_error, best_positive = best
+        improve = ((positive & ~best_positive) |
+                   ((positive == best_positive) & (error < best_error)))
+        improve &= (not update_w) & ~retry & jnp.isfinite(error) & jnp.all(jnp.isfinite(jac))
+        best = jax.tree.map(lambda a, b: jnp.where(improve, a, b),
+                            (x, jac, error, positive), best)
+        # Decide once at the damped seed. A small number of problematic
+        # levels should not change the branch of an ordinary cold solve.
+        large = jnp.abs(f) > jnp.maximum(1.e-5, .1*error)
+        if eligible_sweep:
+            crowded = _crowded(large | (slope <= 0.), groups, 2 if a is None else 1)
+            sweep = jnp.where(k == used, crowded, sweep)
+        stalled = since >= jnp.where(sweep, 4, 8)
         inspect = (stalled | (error < 1.e-8)) & ~done & (k+1 < max_iter) & ~retry
-        # Search the dominant residuals, keeping every orbital in G/W.
-        mask = (slope <= 0.) | (stalled & (jnp.abs(f) > jnp.maximum(1.e-5, .1*error)))
+        mask = (slope <= 0.) | (stalled & large)
+        order = None
+        span = jnp.minimum(.35, .07*(1+scans))
+        if eligible_sweep:
+            mask = jnp.where(sweep, _repair_mask(f, slope, groups), mask)
+            order = _sweep_order(x[rows], signs, green_rows, groups, sweep)
+            radius = jnp.clip(2*groups.mean(jnp.abs(f)), 8*jnp.sqrt(width2), .07)
+            span = jnp.where(sweep, radius, span)
         # Only a cold, converged predictor can propose a branch change.
         # Re-solve the coupled spectrum once, keeping a complete fallback.
         review = done & (k+1 < max_iter) & ~retry
         rank_slope = groups.mean(slope)
         mask = jnp.where(review, rank_slope >= 2., mask)
         mask &= ~isolated | (groups.leader == backup.focus)
-        span = jnp.where(review, .45, jnp.minimum(.35, .07*(1+scans)))
+        span = jnp.where(review, .45, span)
         new, alt = jax.lax.cond((inspect | review) & jnp.any(mask),
             lambda: _repair(x[rows], base[rows], poles, weights, width2, mask, span,
-                            incumbent=jnp.where(review, rank_slope, 0.), rank=True, groups=groups),
+                            incumbent=jnp.where(review, rank_slope, 0.), rank=True, groups=groups, sweep=order),
             lambda: (x[rows], jnp.full_like(slope, jnp.inf)))
         changed = jnp.abs(new-x[rows]) > 1.e-7
         competing = competing.at[rows].max(review & changed)
@@ -413,9 +523,10 @@ def _predict(initial, base, reference, matrix, pair, rows, green, i, a,
         score = jnp.where(groups.leader == ids, alt, jnp.inf)
         promote = review & changed & _promotions(rank_slope, score)[groups.leader]
         move = (inspect & changed) | promote
+        bound = jnp.where(sweep, jnp.minimum(.05, jnp.sqrt(width2)), .05)
         trial = jax.lax.cond(done | jnp.any(move),
             lambda: x.at[rows].set(jnp.where(move, new, x[rows])),
-            lambda: x-jnp.clip(jnp.linalg.solve(jac, jnp.zeros_like(x).at[rows].set(f)), -.05, .05))
+            lambda: x-jnp.clip(jnp.linalg.solve(jac, jnp.zeros_like(x).at[rows].set(f)), -bound, bound))
         valid = occupation_gap(trial, nocc) > 0
         start = jnp.any(promote) & valid
         # A retry at an already converged negative-slope root cannot
@@ -454,42 +565,53 @@ def _predict(initial, base, reference, matrix, pair, rows, green, i, a,
                                 focus=jnp.where(revisit, groups.leader[focus], backup.focus))
         stop &= ~revisit
         pending = jax.tree.map(lambda a, b: jnp.where(start, a, b), saved, older)
+        exhausted = (not update_w) & ~retry & ~done & (k+1 >= max_iter) & jnp.isfinite(best[2])
+        out = jnp.where(exhausted, best[0], out)
+        jac = jnp.where(exhausted, best[1], jnp.where(revert, backup.jacobian, jac))
         return (out, k+1, jnp.where(inspect, 0, since+1), scans+inspect, repaired,
-                competing, pending, stop, jnp.where(revert, backup.jacobian, jac))
+                competing, pending, best, sweep, stop, jac)
 
     backup = _BranchTrial(seed, eye, jnp.zeros_like(diagonal), jnp.int32(0),
                           jnp.int32(-1), jnp.zeros((), initial.dtype))
-    x, k, _, _, repaired, competing, _, _, jac = jax.lax.while_loop(
-        lambda state: ~state[-2], step, (seed, used, 0, 0, empty, empty, backup, False, eye))
+    best = (seed, eye, jnp.array(jnp.inf, seed.dtype), False)
+    x, k, _, _, repaired, competing, _, _, _, _, jac = jax.lax.while_loop(
+        lambda state: ~state[-2], step, (seed, used, 0, 0, empty, empty, backup, best, False, False, eye))
     return x, k, repaired, inverse(jac), competing
 
 
-def _refresh_inverse(equation, x, error, inverse, rows, *, share=False):
-    """Replace the most inaccurate Jacobian columns via a small Schur solve.
-
-    For coordinate columns E and the current inverse H, use J E from
-    the complete CD residual. H' = H - (H J E - E) (E.T H J E)^-1 E.T H
-    retains the coupling to all other rows. Iterate over directions to
-    avoid batching large dielectric workspaces.
-    """
+def _active_columns(error, rows):
     size = min(4, rows.size)
     values, order = jax.lax.top_k(jnp.abs(error[rows]), size)
     ids = rows[order]
     active = values > .1*values[0]
-    axes = jax.nn.one_hot(ids, x.size, dtype=x.dtype)
+    axes = jax.nn.one_hot(ids, error.size, dtype=error.dtype)
+    return ids, axes, active
 
-    # Only the bounded contour frame budgets a retained linearization.
-    if share:
-        _, action = jax.linearize(equation, x)
+
+def _refresh_inverse(equation, x, error, inverse, rows, *, share=False, columns=None):
+    """Replace the most inaccurate Jacobian columns via a small Schur solve.
+
+    For coordinate columns E and the current inverse H, use J E from
+    the complete CD residual. H' = H - (H J E - E) (E.T H J E)^-1 E.T H
+    retains the coupling to all other rows. A panel action can process
+    directions together without duplicating the dielectric workspace.
+    """
+    ids, axes, active = _active_columns(error, rows)
+    size = ids.size
+    if columns is not None:
+        products = columns(x, axes * active[:, None])
     else:
-        def action(axis):
-            return jax.jvp(equation, (x,), (axis,))[1]
+        if share:
+            _, action = jax.linearize(equation, x)
+        else:
+            def action(axis):
+                return jax.jvp(equation, (x,), (axis,))[1]
 
-    def column(inputs):
-        axis, use = inputs
-        return jax.lax.cond(use, lambda: action(axis), lambda: jnp.zeros_like(x))
+        def column(inputs):
+            axis, use = inputs
+            return jax.lax.cond(use, lambda: action(axis), lambda: jnp.zeros_like(x))
 
-    products = jax.lax.map(column, (axes, active))
+        products = jax.lax.map(column, (axes, active))
     change = (inverse @ products.T-axes.T)*active
     block = jnp.eye(size, dtype=x.dtype)+change[ids]
     correction = jnp.linalg.solve(block, inverse[ids])
@@ -604,11 +726,97 @@ def _contour_equation(matrix, pair, grid, reference, base, rows, green, i, a, si
     return equation
 
 
+def _local_step(jac, error, radius, damping):
+    """Pick a bounded on-shell step using only the small orbital matrix.
+
+    Compare the damped fixed-point direction and regularized Newton steps in
+    the same local linear model. Only the winning trial needs a CD evaluation.
+    """
+    u, s, vh = jnp.linalg.svd(jac, full_matrices=False)
+    shifts = jnp.concatenate((jnp.zeros(1), jnp.logspace(-6., 4., 11)))
+    floor = jnp.finfo(s.dtype).eps * jnp.maximum(1., s[0]**2)
+    gain = s / jnp.maximum(s**2 + shifts[:, None], floor)
+    steps = (gain * (u.T @ error)) @ vh
+    steps = jnp.vstack((steps, error))
+    scale = jnp.where(jnp.max(jnp.abs(steps), axis=1) < radius, 1., 1.-damping)
+    steps = jnp.clip(steps * scale[:, None], -radius, radius)
+    predicted = error - steps @ jac.T
+    score = jnp.sum(predicted**2, axis=1)
+    return steps[jnp.argmin(jnp.where(jnp.isfinite(score), score, jnp.inf))]
+
+
+def _correct_on_shell(evaluate, seed, nocc, eta, damping, tol, max_iter, monitor, columns=None,
+                      recycle=None):
+    """Use fixed W for the step model and rebuild W at each evGW trial."""
+    norm = lambda f: jnp.max(jnp.abs(f))
+    def evaluate_at(x, frame):
+        if recycle is None:
+            return (*evaluate(x), None)
+        panel, frame = recycle(x, frame)
+        return (*evaluate(x, panel=panel), frame)
+
+    error, jac, frame = evaluate_at(seed, None)
+    if monitor is not None:
+        monitor(1, seed, error, True, False)
+
+    def running(state):
+        size = norm(state[1])
+        return (state[3] < max_iter) & jnp.isfinite(size) & (size >= tol)
+
+    def step(state):
+        x, f, matrix, it, radius, rejected, frame = state
+        if columns is not None:
+            # Two rejected trials at the same energy can indicate strong W
+            # feedback. Restore exact coupled columns once at this point.
+            def refresh():
+                ids, axes, active = _active_columns(f, jnp.arange(x.size))
+                kw = {} if recycle is None else dict(panel=recycle(x, frame)[0])
+                coupled = columns(x, axes*active[:, None], **kw).T
+                use = active & jnp.all(jnp.isfinite(coupled), axis=0)
+                return matrix.at[:, ids].set(jnp.where(use, coupled, matrix[:, ids]))
+            matrix = jax.lax.cond(rejected == 2, refresh, lambda: matrix)
+        dx = _local_step(matrix, f, radius, damping)
+        trial = x - dx
+        value, model, new_frame = jax.lax.cond(occupation_gap(trial, nocc) > 0,
+            lambda: evaluate_at(trial, frame), lambda: (jnp.full_like(f, jnp.nan), matrix, frame))
+        # Compare predicted and measured reductions. A singular linearization
+        # cannot make an invalid endpoint acceptable.
+        predicted = f - matrix @ dx
+        reduction = f @ f - value @ value
+        expected = f @ f - predicted @ predicted
+        accept = ((reduction > 0) | (norm(value) < tol)) & jnp.all(jnp.isfinite(model))
+        grow = (expected > 0) & (reduction > .75*expected)
+        shrink = ~accept | (expected <= 0) | (reduction < .25*expected)
+        # Retry inside the actual step, even for a short Newton displacement.
+        bound = jnp.where(~accept & (norm(dx) > 0), jnp.minimum(radius, norm(dx)), radius)
+        radius = jnp.where(shrink, .5*bound, jnp.where(grow, jnp.minimum(.05, 2*radius), radius))
+        x, f, matrix, frame = jax.tree.map(lambda a, b: jnp.where(accept, a, b),
+            (trial, value, model, new_frame), (x, f, matrix, frame))
+        if monitor is not None:
+            monitor(it+1, x, f, True, ~accept)
+        return x, f, matrix, it+1, radius, jnp.where(accept, 0, rejected+1), frame
+
+    x, f, matrix, it, *_ = jax.lax.while_loop(
+        running, step, (seed, error, jac, 1, jnp.minimum(eta, .05), 0, frame))
+    eye = jnp.eye(x.size, dtype=x.dtype)
+    inverse = jnp.linalg.solve(matrix, eye)
+    inverse = jnp.where(jnp.all(jnp.isfinite(inverse)), inverse, eye)
+    return x, norm(f), inverse, it, norm(error)
+
+
 def adaptive_root(residual, initial, reference, data, *, orbs, green, occupied, virtual,
                   nocc, update_w, eta, max_iter, tol, damping, warm_start=False, drpa_rank=None,
-                  tracking_trial=False):
-    """One physical CD residual per candidate, with inverse secant updates."""
+                  tracking_trial=False, on_cd_step=None, nw=100, proposal=None, fitted=False):
+    """Coupled correction with a single physical CD evaluation per trial."""
     shape = initial.shape
+    plan = data["plan"]
+    full = tuple(range(shape[-1]))
+    joint = (not fitted and nw is not None and "vertices" in data and plan.ri_panel_size > 0
+             and not plan.spectral_width and not plan.spectral_frame
+             and plan.screening_config is None and tuple(orbs) == full
+             and (isinstance(nocc, tuple) or
+                  (tuple(green) == full and tuple(occupied) == full[:nocc]
+                   and tuple(virtual) == full[nocc:])))
     if isinstance(nocc, tuple):
         # Pack only the small energy state. W sees both spins and G stays local.
         n = shape[-1]
@@ -634,7 +842,10 @@ def adaptive_root(residual, initial, reference, data, *, orbs, green, occupied, 
     if not has_bath:
         # With no poles the exact equation is affine, including frozen levels.
         x = jax.lax.stop_gradient(jnp.where(computed, base, reference))
-        norm = jax.lax.stop_gradient(jnp.max(jnp.abs(equation(x))))
+        f = jax.lax.stop_gradient(equation(x))
+        if on_cd_step is not None:
+            on_cd_step(1, x, f, False, False)
+        norm = jnp.max(jnp.abs(f))
         empty = jnp.zeros(shape, bool)
         info = EVIterations(jnp.int32(0), jnp.int32(1), empty, norm, competing=empty)
         return x.reshape(shape), norm, norm < tol, None, info
@@ -642,27 +853,59 @@ def adaptive_root(residual, initial, reference, data, *, orbs, green, occupied, 
     checked = isinstance(drpa_rank, tuple)
     if checked and warm_start:
         raise ValueError("A drpa_rank sequence requires independent predictions without initial_guess")
-    sweeps = 1 if warm_start else min(max_iter, 64)
+    sweeps = 1 if warm_start else min(max_iter, _PREDICTOR_CAP)
 
     def correct(prediction, contour=None):
         evaluate = equation if contour is None else contour
         seed, h = prediction.energy, prediction.inverse
+        if proposal is not None:
+            seed = proposal(seed, h)
+        columns = None
+        if joint and contour is None:
+            from ._ev_response import on_shell_model, residual_columns
+            params = dict(data=data, nocc=nocc, nw=nw, update_w=update_w, eta=eta, reference=reference)
+            columns = partial(residual_columns, **params)
+            counts = nocc if isinstance(nocc, tuple) else (nocc,)
+            n = shape[-1]
+            transitions = sum(no*(n-no) for no in counts)
+            if not warm_start and _stream_pairs(transitions, rows.size, n, seed.dtype.itemsize):
+                recycle = None
+                if update_w and drpa_rank is None:
+                    from ._ri_recycle import prepare_recycler
+                    recycle = prepare_recycler(data, nocc, eta)
+                return _correct_on_shell(partial(on_shell_model, **params), seed, nocc, eta,
+                                         damping, tol, max_iter, on_cd_step,
+                                         columns=columns if update_w else None, recycle=recycle)
+
         f0 = evaluate(seed)
+        if on_cd_step is not None:
+            on_cd_step(1, seed, f0, False, False)
         norm = lambda f: jnp.max(jnp.abs(f))
 
+        # Limit unresolved cold seeds to a local pole neighbourhood. A rejected
+        # trial consumes one CD evaluation but never enters the secant history.
+        guarded = ((not warm_start) & (prediction.steps >= sweeps)
+                   & (norm(f0) >= eta) & (not plan.spectral_width))
+        initial_radius = jnp.where(guarded, jnp.minimum(eta, .05), .05)
+
         def step(state):
-            x, error, h, it, previous = state
+            x, error, h, it, previous, radius, fresh = state
             # Keep the inexpensive secant model while it contracts. A warm
             # continuation can start near a pole with a stale inverse.
-            slow = (norm(error) >= .8*previous) | ((it == 1) & warm_start)
+            slow = ~fresh & ((norm(error) >= .8*previous) | ((it == 1) & warm_start))
             h = jax.lax.cond(slow, lambda: _refresh_inverse(
-                evaluate, x, error, h, rows, share=contour is not None), lambda: h)
+                evaluate, x, error, h, rows, share=contour is not None, columns=columns), lambda: h)
             dx = h@error
             fraction = jnp.where((norm(dx) < eta) & (norm(error) < previous), 1., 1.-damping)
-            trial = x-jnp.clip(fraction*dx, -.05, .05)
+            trial = x-jnp.clip(fraction*dx, -radius, radius)
             trial = jnp.where(computed, trial, reference)
             f = jax.lax.cond(occupation_gap(trial, nocc) > 0, lambda: evaluate(trial),
                              lambda: jnp.full_like(error, jnp.nan))
+            worse = (norm(f) > norm(error)) & (f @ f > error @ error)
+            reject = guarded & (worse | ~jnp.all(jnp.isfinite(f)))
+            radius = jnp.where(reject, .5*jnp.minimum(radius, norm(dx)),
+                               jnp.where(norm(f) < .5*norm(error), jnp.minimum(.05, 2*radius), radius))
+            trial, f = jnp.where(reject, x, trial), jnp.where(reject, error, f)
             change = f-error
             denom = change @ change
             update = jnp.outer(trial-x-h@change, change)
@@ -670,13 +913,16 @@ def adaptive_root(residual, initial, reference, data, *, orbs, green, occupied, 
             use = denom > jnp.finfo(f.dtype).eps*scale**2
             candidate = h + update/jnp.where(use, denom, 1.)
             h = jnp.where(use & jnp.all(jnp.isfinite(candidate)), candidate, h)
-            return trial, f, h, it+1, norm(error)
+            if on_cd_step is not None:
+                on_cd_step(it+1, trial, f, slow, reject)
+            return trial, f, h, it+1, norm(error), radius, reject & (slow | fresh)
 
         def running(state):
             n = norm(state[1])
             return (state[3] < max_iter) & jnp.isfinite(n) & (n >= tol)
 
-        x, f, h, it, _ = jax.lax.while_loop(running, step, (seed, f0, h, 1, jnp.inf))
+        state = (seed, f0, h, 1, jnp.inf, initial_radius, False)
+        x, f, h, it, *_ = jax.lax.while_loop(running, step, state)
         return x, norm(f), h, it, norm(f0)
 
     def forward(start):

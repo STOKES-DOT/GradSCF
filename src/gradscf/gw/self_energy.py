@@ -380,8 +380,6 @@ def _spectral_terms(delta, sign, values, freqs, wts, eta):
 
 def _batched_molecular_cd(omega, shared, stacked, active):
     """Evaluate selected molecular CD self-energies in bounded pole panels."""
-    from ._retarded import contract_poles
-
     energy = shared["mo_energy"]
     sign = shared["occupation_sign"]
     # Mask inactive Newton lanes before the quadrature, too. A discarded
@@ -413,8 +411,16 @@ def _batched_molecular_cd(omega, shared, stacked, active):
         result += jnp.sum(jnp.where(own, weights, 0.), axis=1) * stacked["own_projection"]
         weights = jnp.where(own, 0., weights)
 
+    result += _real_poles(frequencies, weights, shared, stacked, eta)
+    return result if active is None else jnp.where(active, result, 0.)
+
+
+def _real_poles(frequencies, weights, shared, stacked, eta):
+    """Schedule only nonzero CD transfers, including selective WAC repairs."""
+    from ._retarded import contract_poles
+    plan = shared["execution_plan"]
     action = None
-    width = plan.retarded_batch_size
+    width = plan.retarded_batch_size or 1
     if "ri_panel" in shared:
         from ._ri_panel import ri_action
         left, vertices = stacked["b_pm"], stacked["b_mp"]
@@ -437,12 +443,27 @@ def _batched_molecular_cd(omega, shared, stacked, active):
     elif "transition" in shared:
         from .conventional import retarded_action
         left, vertices = stacked["c_left"], stacked["c_right"]
+        config = plan.real_axis_config
 
         def action(freq, rhs):
-            return retarded_action(freq, rhs, shared["transition"], eta,
-                                   plan.screening_config)
+            if config is not None and config.method == "gmres":
+                from .conventional import _retarded_weights, _transition_solve
+                from ..solvers.diagnostics import require_converged_derivative
+                block = shared["transition"]
+                def one(args):
+                    w, b = args
+                    chi = _retarded_weights(w, block["gap"], eta)
+                    solved = _transition_solve(block["matrix"], chi, b, config)
+                    return require_converged_derivative(solved.solution, solved.converged)
+                return jax.lax.map(one, (freq, rhs))
+            return retarded_action(freq, rhs, shared["transition"], eta, plan.screening_config)
     else:
         left, vertices = stacked["b_pm"], stacked["b_mp"]
+        if plan.real_axis_config is not None and plan.real_axis_config.method == "gmres":
+            def action(freq, rhs):
+                from .screened import screened_action
+                return jax.lax.map(lambda ab: screened_action(ab[0], shared["channels"], ab[1],
+                    eta=eta, config=plan.real_axis_config), (freq, rhs))
 
     def right(p, m):
         return vertices[p, :, m, None]
@@ -450,9 +471,8 @@ def _batched_molecular_cd(omega, shared, stacked, active):
     def contract(p, m, y):
         return jnp.dot(left[p, :, m], y[:, 0], precision=Precision.HIGHEST)
 
-    result += contract_poles(frequencies, weights, shared["channels"], eta, width,
-                             right, contract, action=action)
-    return result if active is None else jnp.where(active, result, 0.)
+    return contract_poles(frequencies, weights, shared["channels"], eta, width,
+                          right, contract, action=action)
 
 
 def sigma_cd(omega: float | Array, ctx: dict) -> Array:

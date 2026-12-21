@@ -133,6 +133,109 @@ when those allocations exceed the budget.
 The unrestricted geometry path supports external `orbs` and full
 internal G/W windows. See [geometry and HT](README.md#joint-optical-values-and-geometry-derivatives).
 
+## Contour deformation with W analytic continuation
+
+Direct CD is the molecular default. Large real RI panels can automatically
+reuse a [shared spectral preconditioner](OUTER_RESPONSE.md#shared-spectral-preconditioning-for-direct-cd).
+It preserves the finite-width physical residual, including in AD, and
+keeps static preconditioning available under tighter memory limits.
+
+To propose bounded updates from
+a rational approximation to the screened interaction, set
+`frequency="cd-wac"` or pass a `gw.WAC` configuration. The frequency
+backend and the root selection policy are separate settings.
+
+```python
+from gradscf import gw
+
+cfg = gw.WAC(n_imag=12, n_real=16, refine=4, verify=True)
+single = gw.GW(mf, frequency="cd-wac").density_fit().run()
+outer = gw.GW(mf, method="evgw0", ev_solver="adaptive",
+              wac=cfg, max_cycle=80, conv_tol=1e-8).density_fit().run()
+assert outer.converged
+```
+
+Use `gw.UGW(umf, method="evgw", wac=cfg)` for collinear spin spectra or
+`gw.rogw(romf, method="g0w0", wac=cfg)` for a common RO basis. The
+molecular array drivers accept `wac=cfg` directly. Molecular RI and
+four-center calculations retain the ordered pair vertices. Geometry
+workflows in `gradscf_tools.gw_response` accept the same option.
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `n_imag` | 16 | Imaginary reference nodes for the shifted residue fit, independent of the CD quadrature `nw` |
+| `n_real` | 16 | Near-real nodes, more densely placed at low transfer frequencies |
+| `refine` | 0 | Additional shared nodes selected by the variation between the trial fit and sampled values in transfer bins, at most `n_real` |
+| `max_frequency` | `None` | Upper transfer range in Ha. The automatic scale follows the orbital energy span |
+| `batch_size` | 128 | Maximum number of pair interpolants in a fit tile |
+| `steps` | 3 | Budget for numerical proposals before physical correction |
+| `verify` | `True` | Retain the original CD equation for the final result and implicit response |
+| `approximant` | `"thiele"` | Use `"aaa"` for greedy barycentric fits |
+| `supports` | 6 | Maximum AAA support count, at most half the samples per window |
+| `pieces` | 1 | Number of overlapping frequency segments, with at least two real samples per segment when split |
+| `moment` | `False` | Enforce the leading high-frequency coefficient of each molecular diagonal pair |
+| `error_tol` | `None` | Per-target absolute value disagreement budget in Ha |
+| `slope_tol` | `None` | Per-target absolute frequency-slope disagreement budget |
+
+For a molecular diagonal experiment, the following settings enable
+two local AAA fits, tail matching and per-transfer CD repair.
+
+```python
+local = gw.WAC(approximant="aaa", supports=5, pieces=2,
+               n_imag=12, n_real=16, moment=True,
+               error_tol=1e-7, slope_tol=1e-6)
+```
+
+Either tolerance enables an independent lower-order comparison and a
+passivity check for equal real vertices. The budgets are divided among
+active nonzero transfers. They estimate errors and cannot guarantee
+a bound. At strict tolerances most pairs may require direct solves.
+The moment and posterior guard options apply to molecular diagonal
+drivers only. See [the numerical assumptions](OUTER_RESPONSE.md#local-rational-fits-and-transfer-checks).
+
+Inspect `result.wac` to recover the requested configuration. It is
+`None` for ordinary CD. A fitted solve with `result.wac.verify == False`
+reports its own residual and convergence flag.
+
+**Verification matters.** A small interpolation residual on the reference
+nodes does not bound errors near a satellite. The verified molecular
+solver keeps the original graphical or secular selection and corrects
+with the full CD equation. evGW₀ reuses the local fit at fixed screening.
+The verified adaptive evGW predictor can reuse its sampled residue fit
+within a displacement of 0.05η from the predictor seed. Every physical
+CD correction updates the joint charge response.
+The adaptive solver limits displacement from a selected branch. qsGW
+uses both orbital endpoints and checks its first proposed Fock matrix
+against CD before allowing further fitted updates. Invalid proposals can
+be rejected. Accurate predictions can reduce CD evaluations, but building
+the fit can cost more than the saved work. Recheck branch identity and
+spectral weights in difficult cases.
+
+`verify=False` explicitly opts into an experimental **different equation**
+for molecules. Its derivatives include sampled values, moving reference
+nodes and target frequencies at fixed discrete choices. Invalid fits and
+out-of-range queries invoke direct CD repairs at the affected transfers. A successful solve of that
+equation does not establish agreement with direct CD. Use a separate
+CD calculation at the same input for error estimates.
+
+Use the ordinary `broadening="cd"` convention. Separate spectral width,
+fixed resolvent expansion and varying-width secular paths cannot share
+this fit. Molecular evGW excludes restart and continuation when WAC is
+requested. Warm starts retain their selected branch. With verified
+single-shot linearization or evaluation-only calls, CD evaluates the
+given point directly.
+
+Periodic CD routes accept verified numerical seeds only. Paired
+transition-space Γ and k-point drivers retain the explicit head and
+wing corrections. Full source-k drivers use both frequency signs,
+require `refine=0` and `pieces=1`, and preserve their eager-only contract. Do not pass
+a user continuation seed at the same time. Matsubara scGW uses a
+frequency convolution with a full interacting Green function and has no
+CD residue term. It rejects CD-WAC. Static BSE screening is unchanged.
+
+See [the finite-width construction](OUTER_RESPONSE.md#finite-width-cd-wac)
+for the sampling and derivative conventions.
+
 ## Selecting G₀W₀ roots
 
 | Choice | Behavior |
@@ -292,6 +395,55 @@ The vectors at different frequencies may overlap. Retain the original
 orthonormal frame for the downstream calculation. The [matrix solver](QP_SOLVERS.md#frequency-clusters-in-the-projected-dyson-equation)
 checks unresolved crossings and reports a validity mask.
 
+## Analytic on-shell evGW and evGW₀
+
+Use `frequency="poles"` to evaluate the full real molecular dRPA pole sum
+directly. Both occupied and virtual lines have the same positive width
+`eta` in Ha, with opposite signs in the time-ordered denominators. This
+is the model to compare with a converged `broadening="spectral"` contour
+integral. Ordinary CD has a different finite-width convention.
+
+```python
+from gradscf import gw
+
+options = dict(frequency="poles", ev_solver="adaptive", eta=.001,
+               max_cycle=80, conv_tol=1.e-8, damp=.3)
+r = gw.GW(mf, method="evgw", **options).density_fit("def2-universal-jkfit").run()
+u = gw.UGW(umf, method="evgw0", **options).density_fit("def2-universal-jkfit").run()
+print(r.result.pole_iterations, u.result.pole_iterations)
+```
+
+Use a restricted reference for `mf` and a collinear unrestricted reference
+for `umf`. Both spin channels contribute transitions to the same screened
+interaction. The Green function stays spin specific. Both facades also
+accept `.conventional()`. A high-spin ROHF or ROKS reference can use
+`gw.rogw(romf, method="evgw", frequency="poles", ev_solver="adaptive",
+auxbasis="def2-universal-jkfit", max_iter=80)`. For a four-center RO calculation, replace the auxiliary basis
+with `conventional=True`. The separate zero-width RO G₀W₀
+arrowhead reference still requires factors.
+
+The standard pole facade uses eight DIIS history entries. Set
+`diis_space=0` for plain damped updates. Standard iteration evaluates one
+on-shell map per step and checks the returned spectrum separately. For
+multiple competing roots choose `ev_solver="adaptive"` as above. It uses
+the shared spin-cluster search and owns its history. Different solvers can
+converge to different positive-weight roots. Compare orbital energies,
+weights and residuals for the same branch before interpreting timings.
+
+The array drivers `evgw_cd_restricted` and `evgw_cd_unrestricted` also
+accept `frequency="poles"`. Their default `diis_space=0` is unchanged.
+Use `update_w=False` to share the reference poles and, when memory permits,
+their full projection. The pole backend reports `result.nw is None`.
+`result.pole_iterations` counts outer steps, excluding final certification
+and any auxiliary derivative probes. It does not count eigendecompositions.
+For large streamed full windows, adaptive iterations use damped DIIS and
+a local pole correction. Each phase can use up to `max_iter` evaluations
+(`max_cycle` on the facades). An initial guess skips this DIIS phase.
+Full dRPA needs quadratic memory in the transition count. Use the contour
+backend for larger spaces. WAC, rank truncation, CD continuation, CD
+callbacks, tracking and checkpoint restart are unavailable on this path.
+See [the analytic response](OUTER_RESPONSE.md#analytic-pole-response).
+
 ## Self-consistency and branch tracking
 
 ```python
@@ -331,8 +483,8 @@ print(jnp.argwhere(u.result.ev_iterations.competing))  # (spin, MO)
   either the default layout or `gw.RetardedBatch`. See the
   [finite-width identity](OUTER_RESPONSE.md#single-width-molecular-contour).
 - `ev_solver="standard"` retains the ordinary iteration. On the array
-  drivers a positive `diis_space` enables shared DIIS. The facade reserves
-  `diis_space` for qsGW effective-Hamiltonian mixing.
+  drivers a positive `diis_space` enables shared DIIS. The facades expose
+  `diis_space` for analytic evGW poles and qsGW Hamiltonian mixing.
 - `ev_solver="adaptive"` is opt-in for real restricted and collinear
   unrestricted evGW₀ and evGW, with RI or four-center inputs. Projected
   `drpa_rank` predictors for the outer loop remain restricted-only.
@@ -341,10 +493,18 @@ print(jnp.argwhere(u.result.ev_iterations.competing))  # (spin, MO)
   static diagonal spread are within 1e−6 Ha. The final physical residual
   and its implicit response remain per orbital. It starts from short
   damped on-shell iterations, searches local upward
-  crossings for difficult levels, then corrects the entire coupled CD
-  residual. By default it uses a dense transition eigensystem and a bounded probe
+  crossings for difficult levels, then corrects the coupled residual
+  of the chosen backend. By default it uses a dense transition eigensystem and a bounded probe
   grid. Large RI predictors project one target at a time while preserving
-  every requested transition. Use the standard solver if the real dRPA
+  every requested transition. Fixed W₀ can retain signed projections within
+  the existing memory budget. For large full-window evGW₀ cold starts,
+  the predictor selects difficult orbital groups by residual and slope.
+  When a spin channel has more than 16 suspect groups at the initial
+  check, it propagates repaired levels from the frontier outwards.
+  This requires no orbital lists or additional options.
+  Large all-orbital RI cold starts can use a
+  [joint residual and local Jacobian sweep](OUTER_RESPONSE.md#full-orbital-ri-sweeps).
+  Use the standard solver if the real dRPA
   workspace is too large.
   `max_cycle` limits physical correction evaluations. Prediction is
   capped separately at `min(max_cycle, 64)`. The final independent
@@ -375,6 +535,44 @@ print(jnp.argwhere(u.result.ev_iterations.competing))  # (spin, MO)
 - The host-side `gw.evgw_branch_seed` builds a local restricted RI seed.
   Validate it in the physical CD driver. Review [outer response](OUTER_RESPONSE.md)
   before using `progress_file`, `resume` or sensitive branch derivatives.
+
+### Observe coupled CD corrections
+
+Pass an optional `on_cd_step` callback to the adaptive `GW` or `UGW` run,
+kernel or array driver. For example, with a converged mean-field object
+`mf`, this saves the latest retained spectrum and prints the largest
+orbital residual in Hartree.
+
+```python
+import numpy as np
+from gradscf import gw
+
+def observe(*, step, energy, residual_norm, worst_orbital, spin, refreshed, rejected):
+    print(step, residual_norm, worst_orbital + 1, spin, refreshed, rejected, flush=True)
+    np.save("evgw-seed.npy", energy)
+
+model = gw.GW(mf, method="evgw", ev_solver="adaptive", max_cycle=80, conv_tol=1e-8)
+model.run(on_cd_step=observe)
+```
+
+Steps start at one for each CD correction, including each rank trial.
+Orbitals use zero-based indexing in the callback. `spin` is `None` for
+restricted input and 0 or 1 for the two unrestricted channels.
+`refreshed` indicates a local model evaluation or an attempted inverse
+update. A joint sweep evaluates the local model at every trial. After a rejected trial,
+`rejected=True` and the callback reports the state retained for the next
+step. The callback skips internal JVPs and adjoints. Under JIT, close over
+a static callable. Host I/O needs a registered CPU backend. On a GPU
+worker with an explicit platform list, set `JAX_PLATFORMS=cuda,cpu` before
+importing JAX. The molecular arrays stay on CUDA. A CUDA-only process
+can omit the callback. Ordered host I/O adds synchronization and precludes
+`vmap`. Omit the callback for timings and batched runs.
+
+An intermediate spectrum can seed `initial_guess` for the same system,
+method, orbital ordering and units. No predictor history or inverse is
+restored. Check convergence, slope validity and branch identity before
+using a result. Passing a G₀W₀ spectrum skips the cold branch search
+and can lead to a different solution or failure.
 
 ## Tracking an evGW branch across geometries or parameters
 

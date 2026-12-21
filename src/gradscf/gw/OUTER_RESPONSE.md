@@ -489,12 +489,37 @@ the resonant denominator. For `broadening="spectral"` the predictor uses
 
 The coupled predictor includes the changes in both the external
 frequency and the G poles. Its approximate Jacobian omits changes of W.
-After eight updates, the solver probes only levels with nonpositive local
-slope or with large remaining residuals. The search uses 129 points in
+The ordinary predictor inspects levels with nonpositive local slopes or
+large residuals after eight updates. Large full-window evGW₀ predictors
+use the fixed-screening sweep described below. The search uses 129 points in
 tiles of 32 and polishes at most twelve upward crossings per level.
 A near-zero residual with invalid slope triggers an earlier search.
 These finite searches offer no guarantee of a unique or globally
 dominant branch. They never remove levels from propagation or screening.
+
+For a full MO window above the streamed-pair threshold, the fixed-W₀
+predictor checks the first residual after damped initialization. A group
+is suspect if its slope is nonpositive or its absolute residual exceeds
+both 1e−5 Ha and 10% of the maximum. The sweep activates only if one
+spin channel has more than 16 suspect groups. This choice remains fixed
+during the search to avoid unnecessary changes of branch.
+
+The sweep checks after four ordinary updates. It ranks complete groups
+by the sum of squared residuals and targets 80% of the total with up to
+16 groups, including ties at the cutoff. It also searches all groups
+with a slope at or below 1e−10. These choices control computational
+effort. They never freeze an orbital or change the CD tolerance.
+
+A G pole at $E_m+\Omega_s$ can resonate with a higher virtual level.
+A pole at $E_m-\Omega_s$ can resonate with a deeper occupied level.
+The sweep therefore processes virtual levels in ascending energy and
+occupied levels in descending energy. A repaired level immediately
+shifts its satellites for subsequent searches in that spin channel.
+The next coupled evaluation still tests every level. For predictor width
+$w$, the local half-window is twice the group's mean absolute residual,
+bounded below by $8w$ and capped at 0.07 Ha. The Newton displacement
+is limited to $\min(w,0.05\,\mathrm{Ha})$. These restrictions apply
+to the predictor. The weak-peak review still uses a common spectrum.
 
 A converged cold predictor reviews weak levels (estimated Z ≤ 0.5)
 over ±0.45 Ha. The local scan brackets positive-slope crossings and
@@ -572,6 +597,23 @@ is 0.05 Ha. If the residual retains at least 80% of its previous maximum,
 or at the first nonconverged warm-start step, refresh up to four columns
 whose residual exceeds 10% of the largest requested residual.
 
+When a cold evGW₀ prediction exhausts its budget without converging, the solver
+keeps the lowest maximum model residual seen on an ordinary sweep,
+preferring spectra with all positive partial slopes. The Jacobian follows
+the saved spectrum. A competing pole or multiplet trial remains subject to
+the separate acceptance and rollback rules above. In evGW the screening
+poles move with the levels. The predictor retains its final branch because
+a smaller historical model residual can produce a larger physical error.
+
+If the cold CD predictor reaches its cap and the first physical residual
+is at least η, start with a per-level step limit of min(η, 0.05 Ha).
+Reject a nonfinite or gap-closing trial, or one that increases both the
+maximum and Euclidean residual norms. A rejection shrinks the limit and
+leaves the retained energy and residual unchanged. It consumes a CD
+evaluation without updating the secant history. Reuse any exact column
+refresh at the unchanged state. A reduction of the maximum residual by
+more than half permits doubling the step limit, up to 0.05 Ha.
+
 For the exact CD Jacobian $J$, coordinate columns $E$ of the selected
 levels and approximate inverse $H$, the small block update is
 
@@ -583,8 +625,25 @@ This is the inverse of the approximate Jacobian with those columns
 replaced by exact JVPs, when both inverses exist. In particular
 $H'JE=E$. The small solve accounts for coupling through the other
 levels. No physical orbital is dropped. Keep H if the update is
-nonfinite or fails the block residual check. JVPs run one direction
-at a time and are additional work outside the CD trial count.
+nonfinite or fails the block residual check. Column actions are additional
+work outside the CD trial count.
+
+For all-orbital real RI panels with the usual CD quadrature, the numerical
+refresh evaluates the active columns together. For a symmetric vertex b
+and complex symmetric dielectric D, set y = D⁻¹b. With fixed vertices,
+
+```math
+d(b^\mathsf{T}D^{-1}b)=y^\mathsf{T}(d\Pi)y.
+```
+
+One retarded solve supplies all directions for that transfer. The frequency
+changes with both Green levels. For evGW the gap changes in both spin
+channels enter the charge response. For evGW₀ only transfers touching a
+moving level contribute. The smooth imaginary-axis terms and the static
+subtraction still enter each active column. Other layouts retain their
+existing directional derivatives. This shortcut is confined to the
+stopped numerical trajectory. The implicit parameter response retains
+the full CD residual, including reference screening and moving vertices.
 
 For a displacement s and residual change y the inverse secant update is
 `H ← H + (s − Hy) yᵀ/(yᵀy)`. Skip numerically unresolved changes. Frozen
@@ -592,6 +651,50 @@ rows remain tied to the reference. A final CD evaluation checks the
 actual residual and each requested partial QP slope. The stopped inverse
 can precondition the implicit response. Both the forward and transposed
 linear equations retain their full physical Jacobian.
+
+### Full-orbital RI sweeps
+
+For large, real, all-orbital RI calculations with the standard CD grid,
+the adaptive cold solver forms the physical on-shell residual and a local
+step matrix together. The panel holds at most one screened right-hand side
+per transfer. With a fixed set of screening poles, each pairwise self-energy
+term depends on the difference of two G levels. Its derivative with respect
+to those levels therefore has two opposite entries. One frequency slope
+per transfer suffices to assemble the orbital matrix. A transfer from an
+orbital to itself has zero frequency displacement. The imaginary-axis
+quadrature and static subtraction are included.
+
+This matrix is the complete energy Jacobian for evGW₀. For evGW the
+screening is recomputed at **every** trial, but the local matrix holds that
+trial's W fixed. The two spin channels use their joint charge response.
+After two consecutive rejections at the same state the moving-W solver
+replaces up to four columns with full coupled JVPs, including the motion
+of both screening spectra. The final endpoint checks and the implicit
+derivative always use the original physical residual.
+
+The solver compares the on-shell fixed-point step with regularized
+Newton proposals using one SVD of the small energy matrix. It tests a
+single trial against the physical residual, rejects invalid gaps and
+requires a decrease in the squared norm or an endpoint below tolerance.
+The initial component limit is min(η, 0.05 Ha). Poor agreement with the
+predicted reduction shrinks the limit. A rejected trial leaves the
+accepted spectrum unchanged. The maximum residual over all orbitals
+still controls convergence. The numerical trial model does not regularize
+the final derivative or change the prescribed self-energy width.
+
+This layout requires a full ordered MO window, ordinary quadrature and
+the real RI panel solver. It uses the predictor's large-pair threshold.
+Explicit seeds, reduced orbital windows, spectral broadening, other
+frequency layouts and four-center calculations keep their existing
+correction paths. The solver does not infer a converged endpoint from
+the number of iterations.
+
+The [MOLGW EVSC update](https://github.com/molgw/molgw/blob/7d5174ec37eeac8f23811ecd16472c6efde175d1/src/m_selfenergy_evaluation.f90#L163-L224)
+reuses the fixed W₀ pole frame in GnW0 and updates W in GnWn.
+Its [RI contraction](https://github.com/molgw/molgw/blob/7d5174ec37eeac8f23811ecd16472c6efde175d1/src/m_gw_selfenergy_analytic.f90#L69-L135)
+projects the target orbitals in blocks. GradSCF uses those scheduling
+principles with its own CD equation and local solver. To check the MOLGW
+analytic pole convention separately, use the spectral broadening option.
 
 ### Single-width molecular contour
 
@@ -680,8 +783,12 @@ For t transitions, p targets, g G poles and n levels the fully projected
 predictor uses O(t² + t p g + n²) storage. For RI, if the estimated live
 target intermediates exceed 128 MiB, first form the common map
 `(U.T * (2 sqrt(d))) @ B_ov.T` and apply it to one target's ordered
-vertices at a time. Only a flagged target needs its weights again during
-a local repair. With q auxiliary functions, storage including the input
+vertices at a time. In a multi-sweep evGW₀ prediction, retain the signed
+projected rows when the remaining predictor budget fits t × p × g real
+values. The signs are required for the multiplet score. Squaring and
+division by pole energies remain per-row operations. The fixed cache
+is released before CD correction. Without room for it, stream the rows
+again on demand. With q auxiliary functions, streaming including the input
 vertices scales as O(t² + t q + q p g + t g + n²). The predictor releases
 its scratch before the CD correction. The full dRPA diagonalization
 costs O(t³). With [projected dRPA](QP_SOLVERS.md#projected-drpa-prediction),
@@ -691,3 +798,169 @@ response still include the requested Green and screening windows. A projected
 predictor can select another self-consistent branch. See [the API](api.md) for
 solver limits, warm starts and the distinction between adaptive
 single-shot and self-consistent calculations.
+
+### Finite-width CD-WAC
+
+The retarded molecular kernel uses excitation gaps Δ and a positive η.
+Writing z = ω + iη and d = Δ − iη gives
+
+$$
+\frac{1}{\omega-\Delta+2i\eta}-\frac{1}{\omega+\Delta}
+=\frac{2d}{z^2-d^2}.
+$$
+
+The residue fit is built in the variable z². Even imaginary reference
+nodes in this expression retain the shifted gap d. Reusing the ordinary
+undamped imaginary integral samples as if they came from this family
+would change the finite-width self-energy. The imaginary integral,
+static subtraction and zero-transfer half-residue are retained. The
+diagonal molecular path evaluates the latter's frequency slope directly.
+
+The projected pair contractions use a common dielectric per node.
+Thiele reciprocal differences choose pivots per pair and evaluate the
+continued fraction with rescaled convergents. Refinement selects extra
+frequency bins using the current transfer distribution. It is a
+heuristic for sampling and cannot certify interpolation between nodes.
+For unpaired periodic responses both signs must be sampled independently.
+
+In verified mode only the numerical predictor uses the fit. The implicit
+equation, including the motion of W in evGW, is the direct CD residual.
+For the optional fitted equation JAX follows changes of sampled
+interaction values, evaluation frequencies and movable nodes. These
+local derivatives assume the selected root, pivot order, active
+residue set and selected refinement bins are unchanged. A branch jump
+or a change of discrete fit rank can make an individual derivative
+ill-defined.
+
+The CD-WAC construction follows [Panadés-Barrueta and Golze
+(2023)](https://doi.org/10.1021/acs.jctc.3c00555), especially Eqs. 28–31.
+The three derivative channels are discussed in [Gao et al., supplementary
+sections 5–6](https://arxiv.org/pdf/2611.19547#page=23). The width
+mapping, pivot priority, bin selection and acceptance tests here are
+specific to GradSCF.
+
+### Shared spectral preconditioning for direct CD
+
+For real RI factors let $B$ collect the auxiliary vertices, with one column
+per occupied–virtual transition. Write the positive gaps as $d$ and
+their spin multiplicities as $s$. With $z=w+2i\eta$, the shifted
+lossless polarizability uses $s[(z-d)^{-1}-(z+d)^{-1}]$. Its resonant
+part agrees with CD exactly. The difference in the antiresonant part
+of the physical polarizability is
+
+$$
+\Pi_{\mathrm{CD}}(w)-\Pi_0(z)
+= -B\,\mathrm{diag}\left(\frac{2i\eta s}{(w+d)(z+d)}\right)B^T.
+$$
+
+Set $T=B\,\mathrm{diag}(\sqrt{2sd})$ and diagonalize the real symmetric
+matrix $\mathrm{diag}(d^2)+T^T T=U\,\mathrm{diag}(\Omega^2)U^T$.
+The rectangular projection $P=U^T T^T$ is shared across all shifts.
+Woodbury elimination gives the preconditioner
+
+$$
+M(w)=I+P^T\,\mathrm{diag}[(z^2-\Omega^2)^{-1}]P.
+$$
+
+Starting from $x=M(w)b$, apply $x\leftarrow x+M(w)[b-A(w)x]$ with
+$A(w)=I-\Pi_{\mathrm{CD}}(w)$. Test every RHS against the original
+operator with the existing absolute and relative tolerances. Recompute
+any failed frequency by direct factorization. The custom linear solve
+differentiates the original operator, including the gap, width and
+vertex response. It treats the real eigenbasis as numerical data.
+The procedure shares an inverse approximation across different right
+sides and does not require a common Krylov vector.
+
+The real spectrum needs quadratic setup storage in the transition count.
+Only an eligible RI panel that fits the memory plan uses this path. Small
+or memory-limited panels retain static preconditioning. When the full
+spectrum is available, the graphical anchor or fixed-W₀ predictor can
+reuse the same projection. The stored projection grows as the number
+of transitions times the auxiliary dimension.
+
+For adaptive moving-W corrections, compare the trial gaps with the gaps
+at the most recent accepted factorization. Small changes up to 0.1η reuse
+the frame. For an almost rigid shift c of at most η, also allow a
+0.1η maximum deviation around c and evaluate the preconditioner at w−c.
+Rejecting a step restores the previous frame. These thresholds affect
+the numerical solver alone. The operator and all physical residuals use
+the current spectrum.
+
+### Local rational fits and transfer checks
+
+The optional [AAA algorithm](https://doi.org/10.1137/16M1106122)
+chooses support by sample residual and uses a small Loewner singular
+vector for the barycentric weights. A scaled null-residual check prevents
+extra supports after numerical rank termination. Its JVP projects away
+the unobservable singular-vector phase. These derivatives require a
+locally stable rank, support sequence and separated minimum singular value.
+Piecewise fits share imaginary samples and blend adjacent approximations
+with a quintic smoothstep along the positive real transfer line. This
+blend makes no holomorphic continuation claim away from the line.
+
+For the shifted molecular family let $D=d-i\eta$. The optional leading
+moment of a projected pair is
+$M_2=L^T B\,\mathrm{diag}(2sD) B^T R$.
+With $u=(z^2+i a^2)^{-1}$, fit $W^c/u$ including the limit $M_2$
+at $u=0$. Subtracting the fitted value at zero and adding $M_2$ enforces
+the leading tail even for an inexact fit.
+
+The optional posterior guard compares the retained fit with a lower-order
+continued fraction built from alternating samples, including a frequency
+slope comparison when requested. For equal real vertices the retarded
+imaginary part must be nonpositive up to rounding. This is a necessary
+passivity test, not a global causality proof. Numerical invalidity, an
+out-of-window query or failed estimates select only the affected transfers
+for direct CD. The selector is discrete. Two fits can miss the same pole,
+so only final direct CD verification certifies the original equation.
+
+### Analytic pole response
+
+For real orbitals, `frequency="poles"` uses the on-shell convention of
+[MOLGW EVSC](https://github.com/molgw/molgw/blob/7d5174ec37eeac8f23811ecd16472c6efde175d1/src/m_gw_selfenergy_analytic.f90#L85-L136).
+Let $A$ be the real symmetric squared-frequency dRPA operator,
+$R=\sqrt{A}$, and $C_{pm}$ the transition-space vertex including the
+gap and multiplicity factors. Define $c_{pm}=(2R)^{-1/2} C_{pm}$.
+For $s_m=-1$ on occupied and $+1$ on virtual states the correlation part is
+
+$$
+\Sigma_p(\omega) = \sum_m c_{pm}^T
+[(\omega-E_m+i s_m\eta)I-s_mR]^{-1}c_{pm}.
+$$
+
+The iteration evaluates $\omega=E_p$. The partial slope used for the
+spectral weight varies only $\omega$. The implicit Dyson residual varies
+the outer energy, each internal Green pole and the full screening operator.
+In evGW₀ the latter depends on the reference spectrum and vertices.
+
+The numerical eigenvectors define fixed coordinates. In that basis the
+square root is diagonal in the primal. Its differential solves
+$R\,dR+dR\,R=dA$ by division by $\Omega_i+\Omega_j$. Off-diagonal
+terms survive even at coincident positive frequencies. The same rule
+applies to $\sqrt{2R}$. Shifted solves use the full operator in their
+JVP and transpose. No derivative of a chosen dRPA eigenvector is needed.
+This construction assumes positive transition gaps, real symmetric
+integrals and a locally isolated QP solution. A zero slope, an unstable
+reference or a switch between distinct QP roots requires separate analysis.
+
+For large complete windows the numerical solver starts from damped DIIS
+and uses a local trial Jacobian. Write $d_j$ for a spin-preserving gap and
+$U_{j s}$ for a normalized eigenmode of the squared-frequency operator.
+At isolated poles the Hellmann–Feynman derivative is
+
+$$
+\frac{\partial\Omega_s}{\partial d_j}
+=\frac{U_{j s}^2}{2}\left(\frac{\Omega_s}{d_j}
+                           +\frac{d_j}{\Omega_s}\right).
+$$
+
+This gives all pole shifts from a single eigendecomposition. The trial
+matrix includes the explicit denominators, the internal Green energies,
+the pole shifts and the derivative of the residue normalization. It
+neglects rotations of the modes and changes of the unnormalized couplings.
+These estimates only propose a numerical step. For evGW₀ the poles are
+fixed and only the Green energies and external probes move. Nonpositive
+slopes or a proposed move exceeding twice the width trigger the existing
+spin-group crossing search. The full on-shell equation certifies the
+final spectrum, with positive local weights required on all requested
+levels. The implicit derivative uses the exact matrix equations above.

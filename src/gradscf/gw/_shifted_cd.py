@@ -9,7 +9,7 @@ from .._memory import array_device, workspace_bytes
 from ._drpa import ProjectedSpectrum, projected_spectrum, projection_bytes
 from ._graphical import grid_options, grid_workspace
 from ._low_rank import drpa_eigh
-from ._ri_panel import prepare_ri_panel, ri_resident
+from ._ri_panel import choose_panel, prepare_ri_panel, ri_resident
 from ._qp_anchor import anchor_workspace, secular_anchor
 
 
@@ -105,12 +105,20 @@ def prepare_cd(shared, stacked, scan, *, graphical, fixed=None, drpa_rank=None, 
         _, points, keep = grid_options(scan)
         if per_spin < anchor_workspace(t, q, g) + grid_workspace(points, t*g, p, keep):
             return shared, stacked
-        if len(rows) > 1:
-            # Each spin's preflight includes a full eigensolve reservation.
-            # The charge spectrum depends on W alone. Both scans can use it.
-            shared = dict(shared, anchor_frame=spin_graphical_frame(shared["channels"]))
+
     width = 0. if plan.spectral_width else shared["eta"]
-    panel = fixed if fixed is not None else prepare_ri_panel(shared["channels"], width)
+    if fixed is None:
+        panel = choose_panel(prepare_ri_panel(shared["channels"], width), plan, p*g*len(rows))
+    else:
+        panel = fixed
+    if graphical:
+        if isinstance(panel.inverse, tuple) and len(panel.inverse) == 2:
+            # All real modes are retained. Share their transition-to-RI
+            # projection with the anchor, including the two spin searches.
+            shared = dict(shared, reduced=ProjectedSpectrum(*panel.inverse))
+            per_spin -= panel.gaps.size*(q+1)*8
+        elif len(rows) > 1:
+            shared = dict(shared, anchor_frame=spin_graphical_frame(shared["channels"]))
     charged = replace(plan, resident_bytes=plan.resident_bytes+available-per_spin)
     return dict(shared, ri_panel=panel, execution_plan=charged), stacked
 

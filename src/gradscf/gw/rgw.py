@@ -35,7 +35,8 @@ from .g0w0 import (
 from .evgw import _compiled_ev, _adaptive_driver, _width_layout, evgw_cd_restricted
 from .qp import SecularPath, resolve_qp_method
 from ._continuation import check_steps
-from ._iterations import evgw_options, progress_options, run_driver
+from ._iterations import diis_history, evgw_options, progress_options, run_driver
+from ._wac import resolve as resolve_wac
 from .integrals import _integral_device
 from ..scf.reference import reference_state_signature, _array_signature
 from .._memory import DEFAULT_MAX_MEMORY_MB
@@ -93,7 +94,8 @@ class GW:
         a multipole predictor and a coupled CD corrector for evGW or evGW0.
     diis_space:
         For qsGW, use a positive history length to mix the full effective
-        Hamiltonian. Zero preserves eigenvalue damping.
+        Hamiltonian. Standard analytic pole iterations default to a history
+        of eight. Zero disables DIIS. Adaptive iterations manage their own history.
     g_orbitals, screening_occupied, screening_virtual:
         Independent correlation-sum windows in original zero-based MO indices.
         None retains all allowed indices; empty windows suppress correlation.
@@ -106,6 +108,10 @@ class GW:
     qp_policy, qp_scan:
         Newton candidate ranking and optional ``QPScan``. For graphical
         selection, qp_scan controls the grid and weight ranking is fixed.
+    frequency, wac:
+        Use frequency="cd-wac" or supply a WAC configuration to fit
+        the residue channel. Use frequency="poles" for analytic on-shell
+        evGW or evGW0 with a single pole width eta. Matsubara scGW has no CD residues.
     nw:
         Imaginary-axis quadrature size (default 100, PySCF convention).
     eta:
@@ -135,8 +141,9 @@ class GW:
                  screening_virtual=None, qp_solver=None, qp_policy="nearest_on_shell",
                  qp_scan=None, beta=None, mixing=.5,
                  max_memory=None, screening_config=None, retarded_config=None, iw_time_grid=None,
-                 scgw_grid=None, diis_space=0, continuation_steps=0, continuation_method="coupling",
-                 continuation_eta=None, ev_solver="standard", broadening="cd", drpa_rank: int | tuple[int, ...] | None = None):
+                 scgw_grid=None, diis_space=None, continuation_steps=0, continuation_method="coupling",
+                 continuation_eta=None, ev_solver="standard", broadening="cd", drpa_rank: int | tuple[int, ...] | None = None,
+                 frequency=None, wac=None):
         if getattr(mf, "mo_energy", None) is None:
             raise RuntimeError("GW requires a converged mean-field object; call mf.kernel() first.")
         self.ev_solver = ev_solver
@@ -144,8 +151,10 @@ class GW:
         self.drpa_rank = drpa_rank
         self.qp_policy, self.qp_scan = qp_policy, qp_scan
         self.method = str(method).lower()
+        self.frequency = frequency
+        self.wac = resolve_wac(frequency, wac, self.method)
         self.qp_solver = resolve_qp_method(qp_solver) if self.method == "g0w0" else qp_solver
-        self.diis_space = diis_space
+        self.diis_space = diis_history(frequency, ev_solver, diis_space)
         self.continuation_steps = continuation_steps
         self.continuation_method = continuation_method
         self.continuation_eta = continuation_eta
@@ -218,7 +227,8 @@ class GW:
         return (
             self.nw,
             self.eta,
-            self.method, self.max_cycle, self.conv_tol, self.damp, self.diis_space, self.qp_solver, self.ev_solver, self.broadening,
+            self.method, self.max_cycle, self.conv_tol, self.damp, self.diis_space, self.qp_solver,
+            self.ev_solver, self.broadening, self.frequency, self.wac,
             self.qp_policy, self.qp_scan, self.drpa_rank, self.continuation_steps, self.continuation_method,
             self.continuation_eta, self.beta, self.mixing,
             self.max_memory, self.screening_config, self.retarded_config,
@@ -433,7 +443,7 @@ class GW:
 
     @recorded("gw")
     def kernel(self, orbs: Sequence[int] | None = None, *, initial_guess=None, resume=None, progress_file=None,
-               checkpoint_interval=None):
+               checkpoint_interval=None, on_cd_step=None):
         self.iteration_history = {}
         self.result = None
         self.converged = False
@@ -441,12 +451,11 @@ class GW:
         progress = progress_options(self, resume, progress_file, checkpoint_interval)
         if self.method not in {"g0w0", "evgw", "evgw0", "qsgw", "scgw"}:
             raise ValueError("GW method must be g0w0, evgw, evgw0, qsgw or scgw")
-        outer = evgw_options(self, initial_guess)
+        wac = resolve_wac(self.frequency, self.wac, self.method)
+        outer = evgw_options(self, initial_guess, on_cd_step)
         check_steps(self.continuation_steps, self.continuation_method, self.continuation_eta)
         if self.continuation_steps and self.method not in {"evgw", "evgw0", "qsgw"}:
             raise ValueError("continuation_steps requires evGW, evGW0 or qsGW")
-        if self.method != "qsgw" and self.diis_space:
-            raise ValueError("GW facade diis_space is supported only for qsGW")
         if self.scgw_grid is not None and self.method != "scgw":
             raise ValueError("scgw_grid requires method='scgw'")
         if self.method in {"qsgw", "scgw"} and self._streamed_ri:
@@ -502,6 +511,8 @@ class GW:
                 nw=self.nw, max_iter=self.max_cycle, tol=self.conv_tol)
             if self.method == "qsgw":
                 from .qsgw import qsgw_cd_restricted
+                if wac is not None:
+                    common["wac"] = wac
                 if self.diis_space:
                     common["diis_space"] = self.diis_space
                 if self.continuation_steps:
@@ -535,9 +546,10 @@ class GW:
         driver = _run_g0w0_numerics if self.method == "g0w0" else evgw_cd_restricted
         g_window, occupied_window, virtual_window = (
             self.g_orbitals, self.screening_occupied, self.screening_virtual)
-        if self.ev_solver == "adaptive":
+        compiled = self.ev_solver == "adaptive" or self.frequency == "poles"
+        if compiled:
             driver = partial(_adaptive_driver, _compiled_ev)
-        if self.method == "g0w0" or self._streamed_ri or self.ev_solver == "adaptive":
+        if self.method == "g0w0" or self._streamed_ri or compiled:
             nmo = result.mo_energy.shape[0]
             orbs = _requested_orbitals(orbs, nmo)
             g_window = _window_indices(g_window, range(nmo), "g_orbitals")
@@ -552,7 +564,7 @@ class GW:
             source["_preparation"] = prepare_streamed_restricted(
                 plan, parameters, aux_parameters, result.mo_coeff, result.mo_energy,
                 nocc=nocc, orbs=orbs, g_orbitals=g_window, screening_occupied=occupied_window,
-                screening_virtual=virtual_window, nw=self.nw, v_mf=v_mf,
+                screening_virtual=virtual_window, nw=None if self.frequency == "poles" else self.nw, v_mf=v_mf,
                 max_memory=self.max_memory, screening_config=self.screening_config,
                 retarded_config=_width_layout(self.broadening, self.eta, self.retarded_config),
                 reserved_bytes=extra+array_storage_bytes(
@@ -560,11 +572,13 @@ class GW:
         controls = dict(max_memory=self.max_memory, reserved_bytes=extra, v_mf_matrix=v_mf,
             screening_config=self.screening_config, retarded_config=self.retarded_config,
             iw_time_grid=self.iw_time_grid)
+        if wac is not None:
+            controls["wac"] = wac
         if self.drpa_rank is not None:
             controls["drpa_rank"] = self.drpa_rank
         if self.method == "g0w0":
             use_default_screening = all(config is None for config in
-                (self.screening_config, self.retarded_config, self.iw_time_grid))
+                (self.screening_config, self.retarded_config, self.iw_time_grid, wac))
             controls.update(qp_solver=qp_solver, qp_policy=self.qp_policy, qp_scan=self.qp_scan,
                 resolvent_expansion=self.drpa_rank is None and factors is not None and use_default_screening
                 and not isinstance(qp_solver, SecularPath)
@@ -606,10 +620,10 @@ class GW:
         return self.mo_energy
 
     def run(self, orbs: Sequence[int] | None = None, *, initial_guess=None, resume=None, progress_file=None,
-            checkpoint_interval=None) -> "GW":
-        """Optionally seed evGW with a full spectrum in matching orbital order."""
+            checkpoint_interval=None, on_cd_step=None) -> "GW":
+        """Optionally seed evGW or observe adaptive CD steps via a static callback."""
         self.kernel(orbs, initial_guess=initial_guess, resume=resume, progress_file=progress_file,
-                    checkpoint_interval=checkpoint_interval)
+                    checkpoint_interval=checkpoint_interval, on_cd_step=on_cd_step)
         return self
 
 
