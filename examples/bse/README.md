@@ -8,6 +8,7 @@ executed source, numerical gates and hardware.
 
 | Example | Calculation and evidence |
 | --- | --- |
+| [BODIPY Herzberg–Teller strengths](bodipy_ht.py) | Project the saved evGW–BSE transition dipole derivative onto 57 modes on CPU, or [recompute it on a GPU](../../reproducibility/gw_bse/bodipy_ht/). |
 | [Spin-adapted RO-GW/X-BSE](ro_gw_xbse.py) | Triplet H4, full-frequency QP poles, two orbital starting points, two static kernels and a same-basis FCI check. [Theory and limits](../../src/gradscf/bse/XBSE.md). |
 | [X-BSE fragment separation](xbse_fragments.py) | Two disconnected H3 doublets. Compare additivity of the reference energy after tensor truncation and full CI of the same effective Hamiltonian. |
 | [Reduced-dimensional H2 polarizability](reduced_hydrogen.py) | One H2 wire and one H2 layer, LDA/G0W0/static TDA-BSE with matching finite-part Coulomb boundaries. Same-QP independent-particle controls, signed-v NumPy checks, and line/sheet polarizability. [Plotting](plot_reduced_hydrogen.py), [results and limits](../../reproducibility/ad_showcase/reduced_bse_body/README.md). Eager finite models; no q-cell integration or AD claim. |

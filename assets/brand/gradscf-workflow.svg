@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1120" height="300" viewBox="0 0 1120 300" role="img" aria-labelledby="title desc">
+  <title id="title">Differentiable electronic structure in GradSCF</title>
+  <desc id="desc">Geometry and basis functions determine integrals and grids. Electronic structure solvers give states and observables. Neural models can supply basis functions and exchange-correlation energies. Dashed arrows trace gradients back through each stage.</desc>
+  <defs>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#f2f7ff"/>
+    </linearGradient>
+    <linearGradient id="area" x2="0" y2="1">
+      <stop stop-color="#3368e0" stop-opacity=".55"/><stop offset="1" stop-color="#3368e0" stop-opacity=".08"/>
+    </linearGradient>
+    <g id="flow" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5">
+      <path d="M-42 -12H42m-11 -8 11 8-11 8" stroke="#3164d9"/>
+      <path d="M42 12H-42" stroke="#008476" stroke-dasharray="7 7"/>
+      <path d="M-31 4l-11 8 11 8" stroke="#008476"/>
+    </g>
+    <g id="model-link" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-138 0h-135q-16 0-16-16v-35m-7 9 7-9 7 9" stroke="#3164d9"/>
+      <path d="M-271-51v17q0 16 16 16h117" stroke="#008476" stroke-dasharray="6 6"/>
+      <path d="M-147-25l9 7-9 7" stroke="#008476"/>
+    </g>
+    <pattern id="grid" width="14" height="14" patternUnits="userSpaceOnUse">
+      <circle cx="7" cy="7" r="1.7" fill="#b1c5df"/>
+    </pattern>
+  </defs>
+  <rect x="1" y="1" rx="17" width="1118" height="298" fill="url(#paper)" stroke="#c9d9e9" stroke-width="2"/>
+  <g transform="translate(0 72)">
+    <use xlink:href="#flow" x="280"/><use xlink:href="#flow" x="560"/><use xlink:href="#flow" x="840"/>
+    <g transform="translate(92 0)" stroke="#425f7b" stroke-width="6">
+      <path d="M-33 18 0-10 33 18" fill="none"/>
+      <circle cy="-10" r="16" fill="#3164d9" stroke="white" stroke-width="2"/>
+      <g fill="#edf5ff" stroke-width="2.5"><circle cx="-33" cy="18" r="10"/><circle cx="33" cy="18" r="10"/></g>
+    </g>
+    <g transform="translate(195 0)" stroke="#147e7b" stroke-width="2.5" stroke-linejoin="round">
+      <path d="M0-35 31-18V17L0 35-31 17V-18Z" fill="#d6f6ef"/>
+      <path d="M-31-18 0 0 31-18M0 0V35" fill="none"/>
+      <path d="M-31 17 0 0 31 17M0 0V-35" stroke-dasharray="4 4" opacity=".5" fill="none"/>
+      <g fill="#008476" stroke="white" stroke-width="1">
+        <circle cy="-35" r="5"/><circle cx="-31" cy="-18" r="5"/><circle cx="31" cy="-18" r="5"/>
+        <circle r="5"/><circle cx="-31" cy="17" r="5"/><circle cx="31" cy="17" r="5"/><circle cy="35" r="5"/>
+      </g>
+    </g>
+    <g transform="translate(420 0)" stroke-width="3">
+      <rect x="-88" y="-44" width="176" height="88" fill="url(#grid)"/>
+      <path d="M-84 34C-43 34-54-34-25-34S-7 34 34 34" fill="url(#area)" stroke="#3164d9"/>
+      <path d="M-34 34C7 34-4-18 25-18S43 34 84 34" fill="#25b59f" fill-opacity=".25" stroke="#008476"/>
+      <path d="M-88 34H88" stroke="#6582a2" stroke-width="2"/>
+    </g>
+    <g transform="translate(700 0)">
+      <path d="M-79-33h53m-53 19h53m-53 36h53m-53 15h53" stroke="#425f7b" stroke-width="3"/>
+      <path d="M-52 20v-31m-6 7 6-7 6 7" stroke="#3164d9" stroke-width="3.5" fill="none" stroke-linejoin="round"/>
+      <g transform="translate(42 0) rotate(-30)">
+        <path d="M-3 0C-6-27-54-38-54 0s48 27 51 0" fill="#447eeb"/>
+        <path d="M3 0C6-27 54-38 54 0S6 27 3 0" fill="#0ea594"/>
+        <path d="M-35 0h70" stroke="#263e60" stroke-width="3"/>
+        <g fill="#263e60" stroke="#fff" stroke-width="2"><circle cx="-22" r="6"/><circle cx="22" r="6"/></g>
+      </g>
+    </g>
+    <g transform="translate(980 0)">
+      <path d="M-82 34C-47 34-61-3-42-3S-27 32-13 32C7 32-4-40 16-40S23 31 40 31C52 31 48 12 59 12S65 34 82 34" fill="url(#area)" stroke="#3164d9" stroke-width="3.5"/>
+      <path d="M-42 33V8M16 33V-28M59 33V21" stroke="#008476" stroke-width="4"/>
+      <path d="M-84 34H84" stroke="#6582a2" stroke-width="2"/>
+    </g>
+  </g>
+  <g font-family="Arial, Helvetica, sans-serif" text-anchor="middle">
+    <g fill="#122d51" font-size="23" font-weight="700">
+      <text x="140" y="150">Structure &amp; basis</text><text x="420" y="150">Integrals &amp; grids</text>
+      <text x="700" y="150">Electronic states</text><text x="980" y="150">Observables</text>
+    </g>
+    <g fill="#425f7b" font-size="19">
+      <text x="140" y="178">Molecules · crystals</text><text x="420" y="178">Atomic orbitals</text>
+      <text x="700" y="178">HF · DFT · CC · GW</text><text x="980" y="178">Energies · spectra</text>
+    </g>
+    <g transform="translate(420 255)">
+      <use xlink:href="#model-link"/><use xlink:href="#model-link" transform="scale(-1 1)"/>
+      <rect x="-127" y="-40" width="254" height="61" rx="15" fill="#f2edff" stroke="#c9b2ef" stroke-width="1.6"/>
+      <g transform="translate(-88 -10)" stroke="#7545b5" stroke-width="2">
+        <path d="M-19-10 0-16 19 0 0 16-19-10 0 0 19 0M-19 10 0-16M-19 10 0 16M-19 10 0 0" fill="none" opacity=".7"/>
+        <g fill="#7545b5"><circle cx="-19" cy="-10" r="3"/><circle cx="-19" cy="10" r="3"/>
+          <circle cy="-16" r="3"/><circle r="3"/><circle cy="16" r="3"/><circle cx="19" r="3"/></g>
+      </g>
+      <text x="27" y="-2" font-size="22" fill="#55318e" font-weight="700">Neural models</text>
+      <g font-size="18" fill="#55318e"><text x="-197" y="-32">Basis</text><text x="197" y="-32">XC energy</text></g>
+    </g>
+    <path d="M804 205v73" stroke="#c9d9e9" stroke-width="2"/>
+    <use xlink:href="#flow" transform="translate(862 243) scale(.57 1.34)"/>
+    <g text-anchor="start" font-weight="600" font-size="19">
+      <text x="906" y="233" fill="#214fba">Forward solve</text>
+      <text x="906" y="266" fill="#007467">Reverse-mode AD</text>
+    </g>
+  </g>
+</svg>
