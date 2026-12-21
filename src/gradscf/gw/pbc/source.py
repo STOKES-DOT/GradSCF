@@ -14,9 +14,11 @@ import jax.numpy as jnp
 import numpy as np
 
 from ...integrals.periodic.fft import get_kpoint_jk
+from ..._memory import DEFAULT_MAX_MEMORY_MB, array_device, array_storage_bytes, workspace_bytes
 from ...solvers import LinearSolverConfig
 from ...solvers.linear import factor_shifted, solve_shifted
 from ..freq import scaled_legendre_grid
+from .. import _wac
 from ..screened import solve_transition_screening
 from .product_basis import kpoint_product_factor_builder, lehmann_weights
 from .query import _require_eager, _source, _sigma_imag_full, _sigma_residue_full
@@ -270,15 +272,18 @@ def build_periodic_model(mf, *, tolerance=1e-12, fc=False,
 
 
 @partial(jax.jit, static_argnames=('nk', 'config'))
-def _screening_frequencies(gram, differences, signs, projected, frequencies, factorization=None, *, nk, config):
+def _screening_frequencies(gram, differences, signs, projected, frequencies, factorization=None, *,
+                           nk, config, residue_eta=None):
     """Reuse one executable while G/W numbers change between outer steps."""
     flat = projected.reshape(len(differences), -1)
     def at_frequency(frequency):
+        z = 1j*frequency if residue_eta is None else frequency
         if factorization is None:
-            response = lehmann_weights(frequency, differences, signs, nk)
+            response = (lehmann_weights(frequency, differences, signs, nk) if residue_eta is None
+                        else 2*signs/(nk*(z+differences+1j*residue_eta*signs)))
             value = solve_transition_screening(gram, response, flat, config=config).solution
         else:
-            value = solve_shifted(factorization, -2/nk*signs[:, None]*flat, 1j*frequency,
+            value = solve_shifted(factorization, -2/nk*signs[:, None]*flat, z,
                                   rtol=config.rtol, atol=config.atol)
         solution = value.reshape(projected.shape)
         return jnp.einsum('rkmp,rkmv->kmpv', projected.conj(), solution)/nk
@@ -403,6 +408,77 @@ def correlation_diagonal(cache, k, omega, bands):
                      for value in cache['blocks']))
     sigma = correlation_at(projected, k, omega)
     return sigma if len(bands) == 1 else jnp.trace(sigma)/len(bands)
+
+
+def signed_predict(cache, config, static, *, diagonal=False):
+    """Stopped source-k proposals using both signs of the OV+VO spectrum.
+
+    Each q block already carries the 1/Nk from the response, and the
+    contractions below include the outer 1/Nk. For a general signed
+    response W(z) need not equal W(-z). Use sqrt(z) at both entry points
+    of the squared-coordinate interpolator so its variable is z itself.
+    Never reuse the eta-free imaginary samples as time-ordered references.
+    """
+    if config.pieces > 1:
+        raise ValueError("Signed source-k CD-WAC requires pieces=1")
+    if config.refine:
+        raise ValueError("Signed source-k CD-WAC requires refine=0")
+    if any("screening_eta" in block for block in cache["blocks"]):
+        raise ValueError("Signed CD-WAC seeds require the time-ordered residue convention")
+    static = jnp.asarray(static, dtype=jnp.complex128)
+    energy, eta = cache["energy"], cache["eta"]
+    nk, n = energy.shape
+    ef = cache["ef"]
+    extent = jnp.ptp(energy)
+    upper = _wac._upper(config, extent)
+    positive = _wac.nodes(config, extent, eta)
+    grid = jnp.concatenate((positive, -positive))
+    # Account for both signed grids and copies of the two imaginary branches.
+    count = nk*nk*n**3
+    resident = array_storage_bytes(*jax.tree.leaves(cache))
+    fit = 2*_wac.fit_bytes(config, count)
+    workspace_bytes(DEFAULT_MAX_MEMORY_MB, device=array_device(energy),
+                    resident_bytes=resident+fit+16*count*(2*len(cache["frequencies"])+1))
+    samples = []
+    for block in cache["blocks"]:
+        values = _screening_frequencies(block["gram"], block["differences"], block["signs"],
+            block["projected"], grid, block.get("shifted_factor"), nk=nk,
+            config=cache["linear_config"], residue_eta=eta)
+        samples.append(values)
+    values = jnp.concatenate(samples, axis=2).transpose(1, 2, 3, 4, 0)
+    model = _wac._fit(config, jnp.sqrt(grid), values)
+    plus, minus = (jnp.concatenate(cache[key], axis=2) for key in ("positive", "negative"))
+    zero, internal = (jnp.concatenate(cache[key], axis=1) for key in ("static", "internal"))
+
+    def row(k, p, omega):
+        m = internal[k]
+        integral = _sigma_imag_full(omega, plus[:, k], minus[:, k], m, ef,
+            cache["frequencies"], cache["weights"], eta, static=zero[k])
+        delta = omega-m
+        signed = jnp.where((m > ef) & (delta > 0), 1.,
+                           jnp.where((m < ef) & (delta < 0), -1., 0.))
+        z = delta+1j*eta*jnp.where(delta >= 0, 1., -1.)
+        fitted, valid = _wac._query(jax.tree.map(lambda a: a[k], model),
+                                         jnp.sqrt(z)[:, None, None])
+        ok = jnp.all((signed[:, None, None] == 0) | (valid & (abs(delta) <= upper)[:, None, None]))
+        sigma = integral + jnp.einsum("m,mpq->pq", signed, fitted-zero[k])
+        return jnp.where(ok, .5*(sigma[p]+sigma[:, p].conj()), jnp.nan)
+
+    def step(_, state):
+        levels, _ = state
+        def at_k(k):
+            rows = jax.lax.map(lambda p: row(k, p, levels[k, p]), jnp.arange(n))
+            return static[k]+.5*(rows+rows.conj().T)
+        trial = jax.lax.map(at_k, jnp.arange(nk))
+        if diagonal:
+            new = jnp.diagonal(trial, axis1=1, axis2=2).real
+        else:
+            ok = jnp.all(jnp.isfinite(trial), axis=(1, 2))
+            safe = jnp.where(ok[:, None, None], trial, 0.)
+            new = jnp.where(ok[:, None], jnp.linalg.eigvalsh(safe), jnp.nan)
+        return new, trial
+
+    return jax.tree.map(jax.lax.stop_gradient, jax.lax.fori_loop(0, config.steps, step, (energy, static)))
 
 
 def diagonal_dyson_residual(model, energy, *, nw=32, eta=1e-3, linear_config=None):

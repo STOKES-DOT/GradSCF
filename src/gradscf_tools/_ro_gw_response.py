@@ -9,6 +9,7 @@ from gradscf import gw, scf
 from gradscf._memory import resolve_memory_mb, tree_storage_bytes
 from gradscf.ao2mo.frame import project_frame
 from gradscf.gw._ro_conventional import common_eri
+from gradscf.gw.ro import _ro_frequency
 from gradscf.gw.g0w0 import _mo_factors
 from gradscf.gw.outer_response import require_valid
 from ._gw_geometry import geometry_auxiliary, geometry_factors, geometry_source
@@ -24,17 +25,20 @@ class MolecularROGW:
     or semicanonical poles and spin-resolved QP corrections. Only isolated
     block eigenvalues and smooth QP branches have individual derivatives.
 
-    An auxiliary basis applies to post-SCF GW only. Without one, CD uses
-    four-center MO tensors in the common orbital frame. The poles reference
+    An auxiliary basis applies to post-SCF GW only. Without one, CD and
+    analytic evGW use four-center MO tensors. The G0W0 poles reference
     or explicit conventional=False retains dense exact-pair factors.
     Pass the result to gradscf.bse.xbse for the spin-adapted static model.
     """
 
-    def __init__(self, mf, *, starting_point="scalar", method="g0w0", frequency="cd",
+    def __init__(self, mf, *, starting_point="scalar", method="g0w0", frequency=None, wac=None,
                  auxbasis=None, conventional=None, max_aux=1024, max_memory=None, jk_backend=None,
                  forward="minimize", **controls):
         if not isinstance(mf, scf.ROKS):
             raise TypeError("MolecularROGW requires an ROHF/ROKS reference.")
+        frequency, wac = _ro_frequency(frequency, wac, method)
+        if wac is not None:
+            controls["wac"] = wac
         mf._check_reference_source()
         self.max_memory = resolve_memory_mb(max_memory, mf)
         self.reference = MolecularEnergy(
@@ -45,10 +49,11 @@ class MolecularROGW:
         self.order = np.argsort(-occ.astype(float), kind="stable")
         self.ncore = int(np.count_nonzero(occ == 2))
         self.nopen = int(np.count_nonzero(occ == 1))
+        pole_reference = frequency == "poles" and method == "g0w0"
         if conventional is None:
-            conventional = auxbasis is None and frequency == "cd"
-        if conventional and (auxbasis is not None or frequency == "poles"):
-            raise ValueError("Conventional RO-GW excludes auxbasis and frequency='poles'")
+            conventional = auxbasis is None and not pole_reference
+        if conventional and (auxbasis is not None or pole_reference):
+            raise ValueError("Conventional RO-GW excludes auxbasis and the G0W0 poles reference")
         self.conventional = conventional
         self.auxiliary = geometry_auxiliary(mf, self.reference, auxbasis)
         if not conventional:

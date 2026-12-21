@@ -46,6 +46,8 @@ def _coulomb(source, density, max_memory, reserved_bytes=0):
 def _transition_plan(c, t, pairs, nw, max_memory, resident, config, retarded_config):
     device = array_device(c)
     available = workspace_bytes(max_memory, resident_bytes=resident, device=device)
+    if nw is None:
+        return GWExecutionPlan(float(max_memory), resident, 0, 1, 1)
     if config is not None and not isinstance(config, LinearSolverConfig):
         raise TypeError("screening_config must be a shared LinearSolverConfig")
     config = config or LinearSolverConfig(method="gmres" if t > _DIRECT_LIMIT else "direct",
@@ -105,7 +107,7 @@ def prepare(coefficients, energy, *, source, nocc, orbs, gi, oi, va, nw,
             if value.dtype != promoted:
                 resident += value.size*promoted.itemsize
     # Matrix, three ordered vertices, projected W, and loop/update copies.
-    resident += 8*(2*t*t+6*t*pairs+2*(nw+1)*pairs+3*c.shape[0]**2+4*energy.size)
+    resident += 8*(2*t*t+6*t*pairs+2*(0 if nw is None else nw+1)*pairs+3*c.shape[0]**2+4*energy.size)
     plan = _transition_plan(c, t, pairs, nw, max_memory, resident, config, retarded_config)
     potential = (jnp.asarray(fock)-jnp.asarray(hcore)-_coulomb(source, density, max_memory, reserved_bytes=resident-
                      array_storage_bytes(density, *jax.tree.leaves(source)))
@@ -226,7 +228,7 @@ def g0w0_conventional(*, mo_energy, mo_coeff, nocc, eri, eri_pair_matrix, direct
                       mo_energy_poles, screening_energy,
                       g_orbitals, screening_occupied, screening_virtual, linearized,
                       evaluate_only, qp_initial, qp_tol, max_memory, reserved_bytes,
-                      screening_config, v_mf_matrix, _preparation=None, retarded_config=None):
+                      screening_config, v_mf_matrix, _preparation=None, retarded_config=None, wac=None):
     from .g0w0 import _graphical_batch, _requested_orbitals, _window_indices, _qp_loop
     from .outer_response import require_occupation_gap
     from .freq import scaled_legendre_grid
@@ -261,7 +263,12 @@ def g0w0_conventional(*, mo_energy, mo_coeff, nocc, eri, eri_pair_matrix, direct
         w = screened(data, gap, jnp.concatenate((jnp.zeros(1), frequencies)))
     prepared = dict(wmn_p=w[1:].transpose(1, 0, 2), wmn_static=w[0],
                     c_left=data["left_r"], c_right=data["right"], p_index=jnp.asarray(orbs))
+    from . import _wac
+    sampling = _wac.single_shot(wac, qp_solver, qp_initial)
+    frame, = _wac.prepare(sampling, data, screen, nocc, eta, orbs,
+                          green=gi, occupied=oi, virtual=va)
     qp, sigma, mask, done, residual, weight, diagnostics = _qp_loop(
+        wac=wac, wac_frame=frame,
         mo_energy=poles, b_mn=None, channels=(), wmn=None, freqs=frequencies,
         wts=wts, ef=.5*(jnp.max(poles[:nocc])+jnp.min(poles[nocc:])), eta=eta,
         delta_v=data["delta_v"], nocc=nocc, orbs=orbs, diff_mode=diff_mode,
@@ -274,4 +281,4 @@ def g0w0_conventional(*, mo_energy, mo_coeff, nocc, eri, eri_pair_matrix, direct
         converged_mask=mask, nw=nw, qp_residual=residual, qp_weight=weight,
         qp_computed_mask=jnp.zeros_like(e, dtype=bool).at[jnp.asarray(orbs)].set(not evaluate_only),
         screening_energy=screen, g_orbitals=gi, screening_occupied=oi,
-        screening_virtual=va, method="g0w0", **diagnostics)
+        screening_virtual=va, method="g0w0", wac=wac, **diagnostics)

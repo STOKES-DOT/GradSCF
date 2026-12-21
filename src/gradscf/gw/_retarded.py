@@ -95,6 +95,19 @@ def contract_poles(frequencies, weights, channels, eta, width, right, contract, 
     output = jnp.zeros((nrow, *result.shape), dtype=result.dtype)
     if not nrow or not ng or not q:
         return output
+
+    def panel(w, rows, cols, valid):
+        b = jax.vmap(right)(rows, cols)
+        b = jnp.where(valid[:, None, None], b, 0.)
+        screened = _panel_action(w, b, channels, eta) if action is None else action(w, b)
+        return jax.vmap(contract)(rows, cols, screened)
+
+    return sum_pole_panels(frequencies, weights, width, output, panel)
+
+
+def sum_pole_panels(frequencies, weights, width, output, panel):
+    """Visit only active transfers in frequency order, including a padded tail."""
+    nrow, ng = frequencies.shape
     active = weights != 0
     count = jnp.sum(active)
     order = jnp.argsort(jnp.where(active, frequencies, jnp.inf).ravel())
@@ -107,12 +120,9 @@ def contract_poles(frequencies, weights, channels, eta, width, right, contract, 
             valid = k*width + jnp.arange(width) < count
             rows, cols = jnp.divmod(indices[k], ng)
             w = jnp.where(valid, frequencies[rows, cols], 0.)
-            b = jax.vmap(right)(rows, cols)
-            b = jnp.where(valid[:, None, None], b, 0.)
-            screened = _panel_action(w, b, channels, eta) if action is None else action(w, b)
-            products = jax.vmap(contract)(rows, cols, screened)
+            products = panel(w, rows, cols, valid)
             scale = jnp.where(valid, weights[rows, cols], 0.)
-            scale = scale.reshape((width,) + (1,) * len(result.shape))
+            scale = scale.reshape((width,) + (1,) * (output.ndim-1))
             return value.at[rows].add(jnp.where(scale != 0, scale * products, 0.))
         return jax.lax.cond(k*width < count, evaluate, lambda value: value, total)
 

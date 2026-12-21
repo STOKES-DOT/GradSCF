@@ -430,6 +430,12 @@ def qp_residual(omega: Array, e_mf: Array, delta_v: Array, ctx: dict) -> Array:
 
 def sigma_cd_batch(omega: Array, shared: dict, stacked: dict, *, active=None) -> Array:
     """Independent QP lanes with representation-specific, live PyTree vertices."""
+    if "wac" in stacked:
+        from ._wac import sigma
+        frame = stacked["wac"]
+        stacked = {key: value for key, value in stacked.items() if key != "wac"}
+        if not shared["wac"].verify:
+            return sigma(omega, shared, stacked, frame, active)
     stacked = {"p_index": jnp.arange(omega.size), **stacked}
     plan = shared.get("execution_plan")
     if "ri_panel" in shared or "shifted" in shared or (plan is not None and plan.retarded_batch_size
@@ -510,9 +516,12 @@ def _correct_cd(anchor, e_mf, delta_v, shared, stacked, cfg, *, scan=False):
         slope = jnp.where(active, df, slope)
         usable = active & jnp.isfinite(fx) & jnp.isfinite(df) & (df >= cfg.slope_floor)
         step = fx/jnp.where(usable, df, 1.)
-        # Both modes take at least one live step even for an exact
-        # stopped grid point. Test the displacement at the new iterate.
-        done = usable & small_step & (jnp.abs(fx) < cfg.ftol)
+        # An implicit root with a WAC proposal may already pass both
+        # physical tests. An unrolled derivative still needs a live step.
+        small = small_step
+        if not scan and "wac" in stacked and shared["wac"].verify:
+            small |= jnp.abs(step) < cfg.xtol
+        done = usable & small & (jnp.abs(fx) < cfg.ftol)
         trial = x-jnp.clip(step, -cfg.step_cap, cfg.step_cap)
         move = usable & ~done & (jnp.abs(trial-start) < radius) & (k < cfg.maxiter)
         return (k+1, jnp.where(move, trial, x), sigma, slope, move,
@@ -520,7 +529,12 @@ def _correct_cd(anchor, e_mf, delta_v, shared, stacked, cfg, *, scan=False):
 
     missing = jnp.full_like(start, jnp.nan)
     flags = jnp.zeros_like(anchor.valid)
-    state = (0, start, missing.astype(jnp.complex128), missing,
+    trial = start
+    if "wac" in stacked and shared["wac"].verify:
+        from ._wac import propose
+        trial = propose(start, e_mf+delta_v, shared, stacked, stacked["wac"],
+                        shared["wac"].steps, jnp.minimum(.5*radius, .1*shared["eta"]))
+    state = (0, trial, missing.astype(jnp.complex128), missing,
              anchor.valid & (radius > 0.), flags, flags)
     if scan:
         def body(state, _):
@@ -761,6 +775,7 @@ def solve_qp_batch(
     diff_mode: str = "implicit",
     method: str | SecularPath | None = None,
     initial_guess: Array | None = None,
+    prediction: Array | None = None,
     return_diagnostics: bool = False,
     policy: str = "nearest_on_shell",
     root_scan: QPScan | None = None,
@@ -840,6 +855,15 @@ def solve_qp_batch(
         if x0.shape != e_mf.shape or jnp.iscomplexobj(x0):
             raise ValueError("initial_guess must be a real vector matching the requested QP states")
         x0 = x0.astype(e_mf.dtype)
+    if prediction is not None:
+        if method != "newton" or initial_guess is not None or prediction.shape != e_mf.shape:
+            raise ValueError("A numerical prediction requires a matching cold Newton batch")
+        x0 = jax.lax.stop_gradient(prediction)
+    if (method == "newton" and initial_guess is None and "wac" in stacked
+            and shared["wac"].verify):
+        from ._wac import propose
+        x0 = propose(x0, e_mf+delta_v, shared, stacked, stacked["wac"],
+                     shared["wac"].steps, jnp.minimum(_STEP_CAP, .1*shared["eta"]))
     f = lambda w: qp_residual_batch(w, e_mf, delta_v, shared, stacked)
 
     if diff_mode == "implicit":
