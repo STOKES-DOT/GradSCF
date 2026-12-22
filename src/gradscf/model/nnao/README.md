@@ -83,28 +83,30 @@ The nine published models are available in
 [`checkpoint/`](../../../../reproducibility/nnao/checkpoint/), with the
 architecture and calibrated exponent pool linked by the
 [model index](../../../../reproducibility/nnao/models/canonical-nine.json).
-This water example evaluates a DF-RHF total energy with fixed trained weights.
+Run the shared prediction once, then choose GradSCF, PySCF, or GPU4PySCF
+to compute the DF-RHF energy of water with the same spherical basis.
 
-From the repository root on the `gradscf_nnao` branch, use an environment with
-the NNAO dependencies and build the native library once.
+From the repository root on `gradscf_nnao`, use an environment with the NNAO
+dependencies and the chosen SCF package. Set JAX to CPU for MACE inference
+so GPU4PySCF can use the GPU for SCF.
 
 ```bash
 git lfs pull --include='reproducibility/nnao/checkpoint/nnao_szp_s.npz'
 export PYTHONPATH="$PWD/src:$PWD/src/gradscf/model/nnao/vendor/mace-jax"
-python -m gradscf.integrals._native.build
+export JAX_PLATFORMS=cpu
 ```
+
+### Predict the basis
 
 ```python
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import jax
 import numpy as np
 from gradscf.data.molecule import atomic_number
 from gradscf.model.nnao import build_graph, prepare_direct_basis
 from gradscf.model.nnao.initialization import bind_pool_candidate
-from gradscf.model.nnao.integrals.fixed_pool import prepare_fixed_pool
 from gradscf.model.nnao.training.trainer import make_mace_predictor
 
 jax.config.update("jax_enable_x64", True)
@@ -128,25 +130,73 @@ layout = prepare_direct_basis(atom, basis_family=family,
                               core_primitives=identity["references"]["core_primitives"])
 layout = bind_pool_candidate(layout, identity["candidate"])
 coefficients = predict(weights, graph)
+auxbasis = identity["auxbasis"]
+```
+
+To switch models, change `family` and download the matching checkpoint.
+Repeat the prediction for each new geometry.
+
+### GradSCF
+
+Build the native library once with `python -m gradscf.integrals._native.build`.
+Use `gradient=False` for energy-only evaluation.
+
+```python
+from tempfile import TemporaryDirectory
+from gradscf.model.nnao.integrals.fixed_pool import prepare_fixed_pool
 
 row = dict(structure_id="water", symbols=symbols, coords_angstrom=coords, charge=0, spin=0)
 with TemporaryDirectory() as cache_dir:
     evaluator, _ = prepare_fixed_pool(row, layout, Path(cache_dir) / "water.npz",
-                                      auxbasis=identity["auxbasis"])
+                                      auxbasis=auxbasis)
     energy, _, info = evaluator.evaluate(coefficients, gradient=False)
 print(f"RHF energy: {energy:.10f} Eh, converged: {info['converged']}, AOs: {layout.topology.nao}")
 ```
 
-The CPU validation with the published SZP-S weights returned
+### PySCF and GPU4PySCF
 
-```text
-RHF energy: -75.9226489585 Eh, converged: True, AOs: 18
+After [predicting the basis](#predict-the-basis), build a PySCF molecule
+and run either backend below. Unique atom labels (`O0`, `H1`, `H2`) preserve
+the predicted coefficients for each site, including atoms of the same element.
+
+```python
+from pyscf import gto
+
+labels = [f"{symbol}{i}" for i, symbol in enumerate(symbols)]
+shells = layout.atom_shells(layout.bind(coefficients))
+mol = gto.M(atom=list(zip(labels, coords)), basis=dict(zip(labels, shells)),
+            unit="Angstrom", cart=False, verbose=0)
+assert mol.nao_nr() == layout.topology.nao
 ```
 
-Set `family` to any of the nine released basis names and download its weight
-file to use another model. The corresponding entry in `canonical-nine.json`
-selects the matching network configuration and exponent pool automatically.
-`gradient=False` requests energy evaluation only.
+**PySCF on CPU**
+
+```python
+from pyscf import scf
+
+mf = scf.RHF(mol).density_fit(auxbasis=auxbasis)
+mf.conv_tol = 1e-12
+energy = mf.kernel()
+assert mf.converged
+print(f"PySCF RHF energy: {energy:.10f} Eh")
+```
+
+**GPU4PySCF on a CUDA GPU**
+
+```python
+from gpu4pyscf.scf import hf
+
+mf = hf.RHF(mol).density_fit(auxbasis=auxbasis)
+mf.conv_tol = 1e-12
+energy = mf.kernel()
+assert mf.converged
+print(f"GPU4PySCF RHF energy: {energy:.10f} Eh")
+```
+
+For this water geometry, all three calculations converged to
+`-75.9226489585 Eh` with 18 spherical AOs and `def2-universal-jkfit`.
+The largest pairwise difference was below `1e-12 Eh` in a run with
+PySCF 2.8.0 and GPU4PySCF 1.7.0 on an NVIDIA A800.
 
 ## Running NNAO
 
