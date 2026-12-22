@@ -77,6 +77,77 @@ runnable experiments. Execute a workflow with
 | [`workflows/joint_ad.py`](workflows/joint_ad.py) | Runs joint coefficient and exponent training with native automatic differentiation. |
 | [`workflows/optimize.py`](workflows/optimize.py) | Optimizes contraction coefficients for an individual molecule. |
 
+## SCF with a pretrained checkpoint
+
+The nine published models are available in
+[`checkpoint/`](../../../../reproducibility/nnao/checkpoint/), with the
+architecture and calibrated exponent pool linked by the
+[model index](../../../../reproducibility/nnao/models/canonical-nine.json).
+This water example evaluates a DF-RHF total energy with fixed trained weights.
+
+From the repository root on the `gradscf_nnao` branch, use an environment with
+the NNAO dependencies and build the native library once.
+
+```bash
+git lfs pull --include='reproducibility/nnao/checkpoint/nnao_szp_s.npz'
+export PYTHONPATH="$PWD/src:$PWD/src/gradscf/model/nnao/vendor/mace-jax"
+python -m gradscf.integrals._native.build
+```
+
+```python
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import jax
+import numpy as np
+from gradscf.data.molecule import atomic_number
+from gradscf.model.nnao import build_graph, prepare_direct_basis
+from gradscf.model.nnao.initialization import bind_pool_candidate
+from gradscf.model.nnao.integrals.fixed_pool import prepare_fixed_pool
+from gradscf.model.nnao.training.trainer import make_mace_predictor
+
+jax.config.update("jax_enable_x64", True)
+
+root = Path("reproducibility/nnao")
+family = "nnao_szp_s"
+entry = json.loads((root / "models/canonical-nine.json").read_text())[family]
+identity = json.loads((root / entry["metadata_path"]).read_text())["identity"]
+with np.load(root / "checkpoint" / f"{family}.npz", allow_pickle=False) as checkpoint:
+    weights = checkpoint["parameters"]
+
+symbols = ["O", "H", "H"]
+coords = [[0., 0., 0.], [0., 0., 0.958], [0.926, 0., -0.240]]  # Angstrom
+atom = list(zip(symbols, coords))
+config = identity["model_config"]
+initial, predict, _ = make_mace_predictor(identity["seed"], config)
+assert weights.shape == initial.shape
+graph = build_graph([atomic_number(s) for s in symbols], coords,
+                    element_order=config["elements"], cutoff=config["cutoff"])
+layout = prepare_direct_basis(atom, basis_family=family,
+                              core_primitives=identity["references"]["core_primitives"])
+layout = bind_pool_candidate(layout, identity["candidate"])
+coefficients = predict(weights, graph)
+
+row = dict(structure_id="water", symbols=symbols, coords_angstrom=coords, charge=0, spin=0)
+with TemporaryDirectory() as cache_dir:
+    evaluator, _ = prepare_fixed_pool(row, layout, Path(cache_dir) / "water.npz",
+                                      auxbasis=identity["auxbasis"])
+    energy, _, info = evaluator.evaluate(coefficients, gradient=False)
+print(f"RHF energy: {energy:.10f} Eh, converged: {info['converged']}, AOs: {layout.topology.nao}")
+```
+
+The CPU validation with the published SZP-S weights returned
+
+```text
+RHF energy: -75.9226489585 Eh, converged: True, AOs: 18
+```
+
+Set `family` to any of the nine released basis names and download its weight
+file to use another model. The corresponding entry in `canonical-nine.json`
+selects the matching network configuration and exponent pool automatically.
+`gradient=False` requests energy evaluation only.
+
 ## Running NNAO
 
 See [ELEMENTS.md](ELEMENTS.md) for the expanded element vocabulary and original
