@@ -1,6 +1,41 @@
 # Changelog
 
-## Unreleased — GradSCF
+## GradSCF 1.1.0 - 2026-12-22
+
+### GW and optical response
+
+- Molecular nonlinear G₀W₀ now ranks graphical candidates by spectral weight
+  and corrects them with contour deformation (CD). Inspect the selected branch
+  before comparing against v1.0.0, particularly near satellites (#74, #77).
+- **Migration.** Remove `qp_solver="secant"` and `qp_solver="hybrid"`.
+  The graphical default requires positive broadening. Select `"newton"` for
+  a local search or zero width. The shared scalar root solver also removes
+  `hybrid_every`. See the [QP solver guide](src/gradscf/gw/QP_SOLVERS.md).
+- Add streamed RI screening, four-center paths, branch tracking, and batched
+  BSE transition-dipole derivatives. Report qsGW nonconvergence separately
+  from orbital separation failures (#76, #77–#79).
+- Add optional analytic pole sums for molecular evGW₀ and evGW and verified
+  CD-WAC predictions. Direct CD remains the default. See the
+  [frequency and method controls](src/gradscf/gw/api.md) for the approximation
+  and memory limits (#80).
+- Add experimental [RO-GW and X-BSE](src/gradscf/bse/XBSE.md) for real
+  high-spin references with common orbitals and a static TDA kernel (#72).
+
+### Records, examples and installation
+
+- Add [calculation records](src/gradscf/io/README.md), implicit adjoint
+  diagnostics and continuation at supported iteration boundaries. Install
+  `gradscf[io]` for HDF5 support (#73).
+- Add a differentiable H₂ example and the
+  [BODIPY evGW–BSE Herzberg–Teller example](reproducibility/gw_bse/bodipy_ht/).
+  The CPU example projects an archived dipole derivative (#81).
+- Publish version-matched source packages from stable GitHub releases.
+  The [installation guide](INSTALL.md) covers the core package, optional
+  CUDA kernels and Apple silicon XC support (#70, #71).
+
+[Compare GradSCF v1.0.0 and v1.1.0](https://github.com/STOKES-DOT/GradSCF/compare/v1.0.0...v1.1.0)
+
+## GradSCF 1.0.0 - 2026-12-15
 
 ### Installation
 
@@ -289,7 +324,7 @@
   comparisons with PySCF. Gamma strengths are not macroscopic absorption
   coefficients; basis and k-mesh convergence are not claimed.
 
-## 1.0.0 - 2026-08-24
+## GradTDDFT 1.0.0 - 2026-08-24
 
 ### Features
 

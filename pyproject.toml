@@ -11,7 +11,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gradscf"
-version = "1.0.0"
+version = "1.1.0"
 description = "JAX toolkit for differentiable Hartree-Fock and Kohn-Sham SCF, response theory, and Neural XC training."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -38,8 +38,8 @@ Repository = "https://github.com/STOKES-DOT/GradSCF"
 
 [project.optional-dependencies]
 io = ["h5py>=3.8"]
-cuda12 = ["gradscf-cuda==1.0.0", "jax[cuda12]>=0.6.2"]
-cuda13 = ["gradscf-cuda==1.0.0", "jax[cuda13]>=0.8.1"]
+cuda12 = ["gradscf-cuda==1.1.0", "jax[cuda12]>=0.6.2"]
+cuda13 = ["gradscf-cuda==1.1.0", "jax[cuda13]>=0.8.1"]
 model = [
   "flax>=0.10.7,<0.11; python_version < '3.11'",
   "flax>=0.12.0; python_version >= '3.11'",
