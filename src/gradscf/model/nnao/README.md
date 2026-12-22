@@ -1,51 +1,116 @@
-# NNAO 模型模块
+# NNAO Model
 
-NNAO 使用 MACE 预测收缩系数，并通过 GradSCF 的基组组装、native 积分和
-implicit SCF 计算变分能量与梯度。此目录包含 GradSCF 的实现；原始 MACE
-项目隔离在 [`vendor/mace-jax/`](vendor/mace-jax/)，由其 `UPSTREAM.json`
-记录版本和逐文件哈希，许可证保留在上游目录。
+NNAO uses MACE to predict radial Gaussian contraction coefficients conditioned
+on the molecular environment. GradSCF assembles the contracted basis, evaluates
+the integrals, solves SCF, and differentiates the converged energy. The native
+integral kernels and implicit SCF solver are shared with the rest of GradSCF.
+The pinned MACE implementation is in [vendor/mace-jax/](vendor/mace-jax/).
+Its `UPSTREAM.json` records the upstream revision and file hashes, with the
+original licenses alongside the source.
 
-## 文件归属
+## Module responsibilities
 
-- `encoder.py`、`graph.py`：网络和输入图。
-- `initialization.py`：原有初始指数与参考收缩模板；本次整理不改变数值。
-- `basis.py`、`grimme.py`、`data/`：基组组装和物理资产。
-- `integrals/context.py`：orbital／auxiliary 计划与固定 primitive 数据准备。
-- `integrals/fixed_exponents.py`：固定指数下的 JAX 收缩及其自动微分。
-- `integrals/variable_exponents.py`：native contracted 积分及系数／指数 VJP。
-- `integrals/cache.py`：primitive 缓存身份、NPZ 与只读 mmap。
-- `integrals/fixed_pool.py`：选定候选指数后的混合池缓存，保持内层已收缩。
-- `training/objective.py`：`BasisRHF` 能量与 SCF 有效性诊断。
-- `training/trainer.py`、`checkpoints.py`：接受状态、优化器与续训。
-- `training/alternating.py`、`native.py`：现有两种指数更新实现。
-- `training/validation.py`：数值检查；`runtime.py`：数据读取与来源校验。
-- `workflows/`：固定指数训练、交替标定、native 联合训练及检查。
+### Basis, network, and runtime
 
-## 运行
+| Module | Responsibility |
+| --- | --- |
+| [`__init__.py`](__init__.py) | Public NNAO interface with lazy imports of the basis, MACE model, and workflow subpackages. |
+| [`config.py`](config.py) | Model architecture, ordered element vocabulary, basis family, and shared exponent-channel configuration. |
+| [`graph.py`](graph.py) | Constructs molecular MACE graphs from positions, atomic species, and neighbor topology prepared outside autodiff. |
+| [`encoder.py`](encoder.py) | Adapts MACE and Flax NNX to element-specific heads that predict radial contraction coefficients. |
+| [`initialization.py`](initialization.py) | Provides reference core shells, primitive exponent pools, initial contractions, and candidate-pool parameterization and binding. |
+| [`basis.py`](basis.py) | Builds per-atom shell layouts and assembles differentiable, normalized contracted basis parameters through `NeuralBasis` and `DirectBasis`. |
+| [`grimme.py`](grimme.py) | Supports neural contractions using the published qavg-vSZPs primitive and ECP assets. |
+| [`runtime.py`](runtime.py) | Reads structures and prepares explicit numerical runtime settings, source verification, cache locations, and experiment metadata. |
+| [`data/`](data/) | Bundled basis templates, reference core basis data and provenance, small calibration structures, and qavg-vSZPs basis and ECP assets. |
+| [`vendor/mace-jax/`](vendor/mace-jax/) | Pinned upstream MACE-JAX implementation and licenses used by source workflows. |
 
-扩展元素配置与原始基组来源见 [ELEMENTS.md](ELEMENTS.md)。九个基组配置可使用
-显式元素表和 `core_primitives='6-31g'`：内层 s/p 使用原始六 primitive 收缩，
-Ga–Kr 的 3d 只取原始三 primitive 单收缩，保持内层 single-zeta。
-`reference` 是这一策略的别名；运行中的旧 CHNOF 训练保持其冻结源码。
+### Integral execution
 
-Primitive 池与自由收缩的 A/B 参考流程见
-[池标定说明](POOL_CALIBRATION.md)，入口为
-`python -m gradscf.model.nnao.workflows.pool_calibration --help`。
-候选池确定后的阶段 C 入口为 `workflows.fixed_pool`，仅优化 MACE 参数。
-指定 `batch_size`（CLI `--batch-size 50`）时，每个分子每轮仅进行一次能量与
-implicit 梯度计算，batch 平均梯度后更新 Adam。训练不执行启动冷热重放、
-更新后的候选复算、轮末整集评分或方向差分；SCF不收敛、稳定性未通过或梯度
-非有限时停止，保留最近检查点和失败输入。未指定 batch_size 的小样本整集验证
-入口仍保留独立验证流程。
+The [`integrals/`](integrals/) subpackage owns NNAO's integral plans, contraction
+operations, parameter derivatives, and numerical caches.
 
-训练 loss 是不同更新时刻的 batch 能量均值，记录为 `online_pre_update_mean`，
-不能解释为最终参数的整集能量，也不用于自动选择 `best.npz`。旧的整集最佳
-检查点保留原样。`last.npz` 保存更新后的参数和 Adam；其梯度属于前一次参数，
-由 `gradient_update_step` 标明，`parameters_evaluated=False` 表示新参数尚未复算。
-断点恢复不重放已处理 batch；旧版本在轮中接续时，仅统计剩余 batch 的真实
-样本数，缺失的训练 loss 不补算、不伪造。
+| Module | Responsibility |
+| --- | --- |
+| [`integrals/__init__.py`](integrals/__init__.py) | Lazy public interface for integral preparation and fixed- or variable-exponent evaluation. |
+| [`integrals/context.py`](integrals/context.py) | Prepares native orbital and auxiliary basis plans and fixed primitive S, h, and density-fitting (DF) data. |
+| [`integrals/cache.py`](integrals/cache.py) | Builds fixed-integral cache identities and handles NPZ storage and read-only memory mapping. |
+| [`integrals/pool.py`](integrals/pool.py) | Uncontracts the active primitive pool while retaining contracted core shells and constructs the pool-to-compact projection. |
+| [`integrals/fixed_exponents.py`](integrals/fixed_exponents.py) | Projects fixed primitive matrices and packed DF factors into the contracted AO representation through differentiable JAX operations. |
+| [`integrals/fixed_pool.py`](integrals/fixed_pool.py) | Prepares and reuses persistent mixed-pool integral caches after an exponent candidate has been selected. |
+| [`integrals/variable_exponents.py`](integrals/variable_exponents.py) | Evaluates native contracted integrals and their coefficient and exponent vector-Jacobian products (VJPs). |
 
-在已有依赖环境中，从仓库根目录运行。使用本地上游快照时：
+### Training
+
+The [`training/`](training/) subpackage supplies the variational objectives,
+gradient evaluation, optimizer updates, and checkpoint recovery.
+
+| Module | Responsibility |
+| --- | --- |
+| [`training/__init__.py`](training/__init__.py) | Lazy exports of the RHF objective, native joint-training engine, Adam optimizer, and shared training loop. |
+| [`training/objective.py`](training/objective.py) | Defines `BasisRHF`, which evaluates restricted-HF energies and implicit SCF gradients with diagnostics for convergence, stability, and finite gradients. |
+| [`training/initial_guess.py`](training/initial_guess.py) | Provides neutral main-group atomic population densities for bounded SCF initial-guess recovery. |
+| [`training/pool.py`](training/pool.py) | Defines `PoolRHF` and `FreeContractionRHF` for uncontracted-pool calibration and independent compact-contraction optimization. |
+| [`training/trainer.py`](training/trainer.py) | Implements batch evaluation, MACE predictor and evaluator construction, trainable-parameter masking, Adam, and accepted-state training updates. |
+| [`training/minibatch.py`](training/minibatch.py) | Runs single-pass minibatch Adam with deterministic shuffling, resumable traversal, and optional energy-based early stopping. |
+| [`training/native.py`](training/native.py) | Implements `NativeJointEngine` and `JointAdam` for shared MACE and exponent gradients through native integrals and implicit RHF. |
+| [`training/alternating.py`](training/alternating.py) | Alternates coefficient optimization with element-specific Powell exponent calibration and evaluates molecular energies. |
+| [`training/checkpoints.py`](training/checkpoints.py) | Saves and restores accepted training states and records failed candidates separately. |
+| [`training/validation.py`](training/validation.py) | Checks integral cache identities, energy and gradient consistency, directional derivatives, and training acceptance criteria. |
+
+### Workflows
+
+The [`workflows/`](workflows/) subpackage combines the preceding modules into
+runnable experiments. Execute a workflow with
+`python -m gradscf.model.nnao.workflows.<module> --help`.
+
+| Module | Responsibility |
+| --- | --- |
+| [`workflows/__init__.py`](workflows/__init__.py) | Defines the workflow namespace. Calculations begin at explicit entry points. |
+| [`workflows/select.py`](workflows/select.py) | Selects deterministic GMTKN55 v2 training and validation structures by composition, eligibility, size, and integral-cache budget. |
+| [`workflows/validate.py`](workflows/validate.py) | Prepares caches and validates model inputs, energies, and gradients for training. |
+| [`workflows/pool_calibration.py`](workflows/pool_calibration.py) | Runs stage A uncontracted-pool calibration and stage B free-contraction evaluation on reference molecules. |
+| [`workflows/basis_grid.py`](workflows/basis_grid.py) | Calibrates, selects a candidate, and trains one member of the S/M/L × SZP/DZP/TZP basis family. |
+| [`workflows/fixed_pool.py`](workflows/fixed_pool.py) | Runs stage C MACE training using a selected fixed exponent pool and cached integrals. |
+| [`workflows/train.py`](workflows/train.py) | Trains shared MACE contraction coefficients with fixed exponents using the prepared training inputs. |
+| [`workflows/joint.py`](workflows/joint.py) | Runs alternating coefficient and Powell exponent optimization. |
+| [`workflows/joint_ad.py`](workflows/joint_ad.py) | Runs joint coefficient and exponent training with native automatic differentiation. |
+| [`workflows/optimize.py`](workflows/optimize.py) | Optimizes contraction coefficients for an individual molecule. |
+
+## Running NNAO
+
+See [ELEMENTS.md](ELEMENTS.md) for the expanded element vocabulary and original
+basis-set sources. The nine basis families support explicit element lists and
+`core_primitives='6-31g'`. The core s/p shells use the original six-primitive
+contractions. For Ga–Kr, the core 3d shell uses the original three-primitive
+single contraction, preserving single-zeta core shells. `reference` is an
+alias for this core policy. Historical CHNOF runs use their frozen source.
+
+The [pool calibration guide](POOL_CALIBRATION.md) describes the stage A/B
+reference workflows. Use `workflows.pool_calibration` for those stages and
+`workflows.fixed_pool` for stage C at the selected fixed pool, which optimizes
+the MACE parameters alone. With `batch_size` (CLI `--batch-size 50`), each
+molecule receives one energy and implicit gradient evaluation per epoch.
+Adam updates use the mean batch gradient. This path performs a single pass
+without startup replay, post-update candidate reevaluation, end-of-epoch
+full-dataset scoring, or directional finite differences. An unconverged SCF,
+failed stability check, or nonfinite gradient stops the run and preserves the
+latest checkpoint and failed input. The small-sample full-batch entry point
+retains its independent validation workflow.
+
+The training loss, recorded as `online_pre_update_mean`, averages energies
+from batches evaluated at different parameter updates. It represents the
+online training trajectory and is excluded from automatic `best.npz` selection.
+Historical full-batch best checkpoints remain available. `last.npz` stores
+the updated parameters and Adam state. Its gradient corresponds to the
+preceding parameters, as indicated by `gradient_update_step`. The field
+`parameters_evaluated=False` identifies an update awaiting reevaluation.
+Resume from the saved batch position. When resuming an older run partway
+through an epoch, report the remaining batches and their actual sample count,
+leaving missing training losses unreported.
+
+From the repository root, use the upstream source snapshot in an environment
+with the required dependencies.
 
 ```bash
 export PYTHONPATH="$PWD/src:$PWD/src/gradscf/model/nnao/vendor/mace-jax"
@@ -57,61 +122,70 @@ python -m gradscf.model.nnao.workflows.joint_ad --help
 python -m gradscf.model.nnao.workflows.optimize --help
 ```
 
-固定指数小批次训练支持 `early_stop_window=10, early_stop_tolerance=1e-4`，
-或对应的 `--early-stop-window 10 --early-stop-tolerance 1e-4`。
-阈值单位为 Hartree，统计最近十次完整 epoch 在线平均能量变化的绝对值之和；
-至少需要十一轮完整记录，残缺轮次不参与判定。默认关闭，策略和历史随断点保存。
-判定复用已有 forward/backward 的能量，不增加 SCF 评分；在线均值并非最终保存参数上的整集能量。
+Production shared training verifies that MACE comes from the local snapshot.
+The optional installation entry point `GradSCF[nnao]` installs MACE as a
+separate dependency. Existing `tools/train_nnao_*.py` CLIs
+delegate to the model-owned workflows and retain their command-line arguments.
 
-生产共享训练的来源校验要求 MACE 来自本地快照。公共模型的可选安装入口
-仍为 `GradSCF[nnao]`；源码快照不作为嵌套 Python 包打进 GradSCF wheel。
-`tools/train_nnao_*.py` 等保留原命令行参数，仅调用这些模型内工作流。
-
-训练主体可直接导入，不依赖仓库 `tools/`：
+The training code is available through library imports.
 
 ```python
 from gradscf.model.nnao.training import BasisRHF, NativeJointEngine, JointAdam
 from gradscf.model.nnao.integrals import prepare_native_context, native_projection
 ```
 
-`BasisRHF` 当前限于中性闭壳层 RHF；默认的甲烷几何用于最小演示。
-共享训练工作流保留原有 CHNOF、`szp663_direct`/core6 配置及参数顺序。
-这次文件重组没有扩大已验证的科学适用范围。
+`BasisRHF` currently supports neutral closed-shell RHF systems. Its default
+methane geometry provides a minimal demonstration. The original shared
+training workflow uses the CHNOF vocabulary and `szp663_direct`/core6
+configuration with the original parameter order.
 
-## 积分与微分约定
+## Integral and differentiation conventions
 
-固定几何／指数时，缓存 primitive 的 S、h 和 packed DF 因子；JAX 通过
-含归一化的收缩矩阵投影到 contracted AO。DF 投影按辅助指标分块展开，
-但当前实现仍需要完整 packed 输入与完整 contracted 三指标输出，不是磁盘流式算法。
+At fixed geometries and exponents, the cache contains primitive S, h, and packed
+DF factors. JAX projects these integrals into the contracted AO representation
+using a normalized contraction matrix. DF projection expands auxiliary-index
+blocks in turn and currently requires the complete packed input and contracted
+three-index output in memory.
 
-阶段 C 的 `FreeContractionRHF` 将固定积分投影、既有 implicit SCF 与系数反向
-合并为一次 JIT 调用；`evaluate_device()` 保留设备上的系数梯度供 MACE 反向，
-`evaluate()` 则为自由收缩参考优化返回主存数组。mmap 缓存每次完整能量／梯度
-调用只作为一组输入传入，避免前后向分别传输同一组 primitive 因子。
-稳定性检查仍逐次执行，其内部 HVP 使用与轨道旋转能量 Hessian 等价的
-occupied/virtual DF 分块表达式，不改变稳定性阈值或驻点逃逸策略。
+In stage C, `FreeContractionRHF` fuses fixed-integral projection, implicit SCF,
+and coefficient backpropagation into one JIT call. `evaluate_device()` keeps
+coefficient gradients on the device for MACE backpropagation, while
+`evaluate()` returns host arrays for free-contraction reference optimization.
+Each joint energy and gradient evaluation receives the mmap-backed primitive
+factors once. Stability checks run at each evaluation. Their Hessian-vector
+products use occupied/virtual DF blocks equivalent to the orbital-rotation
+energy Hessian, with the existing stability thresholds and escape strategy.
 
-native 联合路径直接计算 contracted S、h、三中心积分并求系数／指数 VJP。
-辅助基度量在固定几何和辅助基时复用。不缓存完整四指标 ERI。
-当前 DF 参数 AD 不包含几何／辅助基导数，不能据此宣称完整力训练已受支持。
-指数微调仍使用这条 native 路径；冻结网络输出时，指数相关的收缩归一化导数
-仍由 native 参数规则保留。阶段 C 的融合不会把动态指数作为固定缓存复用。
+The native joint pathway evaluates contracted S, h, and three-center integrals
+directly and computes coefficient and exponent VJPs. It reuses the auxiliary
+metric when the geometry and auxiliary basis are fixed. Electron-repulsion
+integrals are represented by DF factors. DF parameter differentiation currently
+covers coefficients and exponents. Full force training also requires geometry
+and auxiliary-basis derivatives. Exponent fine-tuning uses the native pathway,
+including derivatives of contraction normalization when the raw network
+outputs are frozen. Stage C restricts its fused cache to fixed exponents.
 
-本次迁移保留现有数值缓存签名与严格来源检查：旧的已验证缓存不被静默
-解释为新版本训练结果。完整训练源码身份因迁移变化，旧运行目录不得直接
-作为同一来源续训；需显式恢复参数并重新验证，不移除来源保护。
+Numerical cache signatures and strict source checks identify the inputs and
+implementation used for a run. Source changes require explicit parameter
+recovery and revalidation before training can resume from an earlier run.
 
-当前支持小样本候选池标定、自由收缩评估和指定候选池的固定指数 MACE 训练。
-候选通过显式 JSON 输入，不修改默认基组模板。冻结 MACE 微调指数的阶段 D
-尚未接入新候选池工作流；不默认周期性交替更新。
-完整 C/D 训练编排和更大规模缓存管理仍需另行实现和验证。
+The candidate workflow supports small-sample pool calibration, free-contraction
+evaluation, and fixed-exponent MACE training. Candidate exponents are loaded
+from explicit JSON inputs. Stage D (exponent fine-tuning with frozen MACE)
+has a native derivative pathway but is not yet integrated into the new
+candidate workflow. Complete stage C/D orchestration and larger-scale cache
+management require further implementation and validation.
 
-更多已记录实验和方法说明见 [NNAO.md](NNAO.md)。
+See [NNAO.md](NNAO.md) for recorded experiments and method details and
+[BASIS_GRID.md](BASIS_GRID.md) for the nine-family basis design.
 
-## 可训练参数与常量
+## Trainable parameters and constants
 
-MACE 的扁平状态同时包含权重和 `is_mutable=False` 的激活归一化常量。
-当前共享模型保留 7171 个状态值，其中 7167 个可训练；4 个常量仍保存在检查点中。
-`training.trainer.trainable_parameter_mask()` 是统一的掩码来源，固定指数和联合路径
-共同使用。Adam 更新及方向有限差分必须遵守同一个掩码。上游对常量使用
-`stop_gradient`；有限差分若改变这些常量，检查的就不是实际训练参数空间。
+The flattened MACE state includes weights and activation-normalization constants
+marked `is_mutable=False`. In the original shared pilot model, 7,167 of
+7,171 state values are trainable. The four constants are also stored in the
+checkpoint. `training.trainer.trainable_parameter_mask()` supplies the common
+mask for fixed-exponent and joint training. Both Adam updates and directional
+finite differences respect the mask. The upstream model applies
+`stop_gradient` to constants, so finite-difference checks must perturb only
+the actual trainable parameter space.
