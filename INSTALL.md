@@ -7,29 +7,34 @@ JAX-XC installation. The analytic pole backend postdates v1.0.0.
 
 ## Stable release
 
-Install the [stable v1.0.0 release](https://github.com/STOKES-DOT/GradSCF/releases/tag/v1.0.0)
-using **one** command for your environment. Each requirements file pins the
-release downloads by SHA-256. pip resolves other dependencies from your index.
+For the core CPU package from PyPI, run `python -m pip install gradscf==1.1.0`.
+Add `[io]` for HDF5 or `[model]` for neural models, for example
+`python -m pip install 'gradscf[io,model]==1.1.0'`.
+
+Alternatively, choose **one** of these [v1.1.0 release](https://github.com/STOKES-DOT/GradSCF/releases/tag/v1.1.0)
+files. They pin the release downloads by SHA-256. pip resolves other
+dependencies from your index.
 
 ```sh
-# Linux x86-64, CPython 3.11, CPU or CUDA 12
-python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/install-linux-cpu.txt
-python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/install-linux-cuda12.txt
-
-# Apple silicon, native CPython 3.12, including conventional XC
-python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/install-macos-arm64.txt
-
 # CPU source distribution, with or without the model extra
-python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/install-cpu.txt
-python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/install-model.txt
+python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.1.0/install-cpu.txt
+python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.1.0/install-model.txt
+
+# Linux with an NVIDIA toolkit, choose CUDA 12 or 13
+python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.1.0/install-cuda12.txt
+python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.1.0/install-cuda13.txt
+
+# Apple silicon, native CPython 3.12, CPU with conventional XC
+python -m pip install -r https://github.com/STOKES-DOT/GradSCF/releases/download/v1.1.0/install-macos-arm64.txt
 ```
 
-For the stable source distribution on PyPI, use `python -m pip install gradscf` or
-`python -m pip install 'gradscf[model]'`. The [publishing workflow](.github/RELEASING.md) publishes the core package first.
-PyPI provides source distributions of both `gradscf` and `gradscf-cuda`
-for v1.0.0. Use the release files above for prebuilt wheels on the listed platforms.
+The [publishing workflow](.github/RELEASING.md) publishes the core package
+to PyPI first, then the matching `gradscf-cuda` package separately.
+The CPU and CUDA source distributions require the [build tools](#source-builds)
+below. For the GPU plugin, check [toolkit and driver compatibility](#nvidia-gpu-installation-on-linux)
+before installing.
 
-The Apple silicon command pairs the GradSCF CPU wheel with JAX 0.8.1 and a
+The Apple silicon command uses the matching GradSCF CPU package, JAX 0.8.1 and a
 community build of [JAX-XC 0.0.11](https://github.com/sail-sg/jax_xc/tree/v0.0.11)
 using native Libxc 6.0.0. The [build script](https://github.com/STOKES-DOT/GradSCF/releases/download/v1.0.0/build_jax_xc_arm64.py)
 pins its inputs. Use GradSCF's DFT interface for conventional functionals.
