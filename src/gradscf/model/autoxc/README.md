@@ -1,4 +1,4 @@
-# Analytic XC design with a fixed Python evaluator
+# Analytic XC design with a fixed Python evaluator--NO AutoXC! Only GPT-6.3 Astro!
 
 The Python controller owns the experiment. An optional Codex thread proposes a
 formula, GradSCF evaluates it, and the controller records the result and feeds
