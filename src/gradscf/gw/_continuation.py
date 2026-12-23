@@ -6,6 +6,8 @@ from numbers import Integral, Real
 import jax
 import jax.numpy as jnp
 
+from .outer_response import _on_failure
+
 
 def stopped_trajectory(forward, initial):
     """Freeze the initial state and every captured input before numerical loops.
@@ -96,5 +98,5 @@ def continuation_seed(initial, correct, first_slope, *, steps, tol, method, solv
             f"({reason} at lambda={float(target)/end:.6g}, residual {float(norm):.3e} Ha)."
         )
 
-    jax.lax.cond(index == end, lambda: None, lambda: jax.debug.callback(fail, index, attempts, trial))
+    _on_failure(index == end, fail, index, attempts, trial)
     return seed

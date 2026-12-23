@@ -11,6 +11,7 @@ import jax.numpy as jnp
 
 from ._bordered import bordered_step
 from ._continuation import stopped_trajectory
+from .outer_response import _on_failure
 
 
 class ContinuationTrace(NamedTuple):
@@ -168,6 +169,5 @@ def arclength_seed(initial, equation, first_slope, *, steps, max_iter, tol, meth
             f"residual {float(trial.residual):.3e}, linear residual {float(trial.linear_residual):.3e}).")
 
     last = jax.tree.map(lambda x: x[tries-1], trace)
-    jax.lax.cond(point[-1] == 1., lambda: None, lambda: jax.debug.callback(
-        fail, point[-1], tries, last))
+    _on_failure(point[-1] == 1., fail, point[-1], tries, last)
     return point[:-1], trace

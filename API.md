@@ -552,6 +552,12 @@ The lower and upper surfaces use indices 0 and 1 within the pair. Choose
 FSSH is forward-only. The quantum reference supports smooth parameter AD.
 See the [H₃⁺ comparison](examples/dynamic/h3_hopping.py).
 
+Pass `devices=jax.local_devices(backend="gpu")` to `dynamic.fssh` to distribute
+a fixed total `ntraj` across the GPUs on one host. For molecular trajectories,
+start with `trajectory_batch_size=None` so each GPU evaluates one geometry
+at a time. See [multi-device ensembles](src/gradscf/dynamic/README.md#multi-device-ensembles)
+for random streams, memory use and a paired comparison.
+
 For [on-the-fly dynamics](examples/dynamic/h3_on_the_fly.py), supply a converged
 reference. The state labels follow NAC numbering, but initial_state and
 path.active index this list from zero. The following example starts on S₂
@@ -568,7 +574,9 @@ assert path.valid.all()
 
 By default, `dynamic.molecular` reuses numerical guesses between steps and
 computes forces and coupling directions on demand. For a cold comparison
-pass `warm_start=False, response="full"`. Calling `live.evaluate(q)` directly
+pass `warm_start=False, response="full"`. To isolate the effect of static RI
+screening reuse in GW/BSE, keep warm starts enabled and compare
+`reuse_screening=True` with `False`. Calling `live.evaluate(q)` directly
 always returns every gradient. See the [continuation and response
 rules](src/gradscf/dynamic/README.md#electronic-reuse-and-response).
 
