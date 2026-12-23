@@ -10,7 +10,8 @@ import numpy as np
 from jaxtyping import Array
 
 from ..models._arrays import real_array
-from ..electronic import Surface
+from ..electronic import MolecularModel, Surface
+from ..electronic.molecular import _Point
 from ..tracking import polar_overlap
 from ..sampling import sample_states
 from .decoherence import energy_decoherence
@@ -56,7 +57,9 @@ class _State(NamedTuple):
     active: Array
     c: Array
     frame: Frame | Surface
-    forces: Array
+    force: Array
+    seed: object
+    outgoing: Array | None
     energy: Array
     valid: Array
 
@@ -96,43 +99,57 @@ def rescale(momentum, mass, direction, delta):
     return jnp.where(possible, momentum + shift*n, momentum), possible
 
 
-def _surfaces(model, q):
+def _surfaces(model, q, previous=None):
+    if isinstance(model, MolecularModel):
+        return model._point(q, previous)
     if hasattr(model, "evaluate"):
         frame = model.evaluate(q)
-        ids = jnp.arange(frame.energies.size)
-        return frame, -frame.gradient[ids, ids]
+        overlap = None if previous is None else model.overlap(previous.q, previous.frame, q, frame)
+        return _Point(frame, None, overlap, lambda i, j: frame.gradient[i, j],
+                      lambda v: frame.gradient @ v)
     h, pull = jax.vjp(model.hamiltonian, q)
     frame = eigenframe(h)
-    # Hellmann-Feynman forces, reused on the next nuclear step.
-    forces = -jax.vmap(lambda u: pull(jnp.outer(u, u))[0])(frame.vectors.T)
-    return frame, forces
+    def pair(i, j):
+        return pull(jnp.outer(frame.vectors[:, i], frame.vectors[:, j]))[0]
+    return _Point(frame, None, None, pair, None)
 
 
-def _state(q, p, a, c, frame, forces, mass, gap_tol, valid):
+def _state(q, p, a, c, point, force, mass, dt, method, gap_tol, valid, more):
+    frame = point.frame
     energy = frame.energies[a] + .5*jnp.dot(p, p/mass)
+    outgoing = None
     if isinstance(frame, Surface):
         valid &= frame.valid
+        if method == "adiabatic" and frame.gradient is None:
+            # The next Verlet drift is fixed after the hop and second kick.
+            # Project now so that no electronic tape crosses the step boundary.
+            next_q = q + dt*(p + .5*dt*force)/mass
+            outgoing = jax.lax.cond(
+                more & valid, lambda: point.along((next_q-q)/dt),
+                lambda: jnp.full((c.size, c.size), jnp.nan, q.dtype))
     ok = (valid & jnp.all(jnp.diff(frame.energies) > gap_tol) & jnp.isfinite(energy)
-          & jnp.all(jnp.isfinite(c)) & jnp.all(jnp.isfinite(forces)))
-    return _State(q, p, a, c, frame, forces, energy, ok)
+          & jnp.all(jnp.isfinite(c)) & jnp.all(jnp.isfinite(force)))
+    return _State(q, p, a, c, frame, force, point.seed, outgoing, energy, ok)
 
 
-def _transition(model, state, q, frame, dt, method, substeps, gap_tol, min_overlap):
-    left, c = state.frame, state.c
+def _transition(model, state, q, point, dt, method, substeps, gap_tol, min_overlap):
+    left, frame, c = state.frame, point.frame, state.c
     n = c.size
     # A two-state net loss fixes the only target. Larger spaces need the
     # signed propagator to resolve simultaneous incoming and outgoing flow.
     initial = c if n == 2 else jnp.eye(n, dtype=c.dtype)
     minimum = jnp.asarray(1., q.dtype)
     if isinstance(frame, Surface):
-        overlap = model.overlap(state.q, left, q, frame)
+        overlap = point.overlap
         link = polar_overlap(overlap, min_overlap=min_overlap)
         minimum = link.minimum
         if method == "local":
             u, ok = local.transport(left, frame, link.rotation, initial, dt, substeps)
         else:
-            u, ok = adiabatic.interpolate(left, frame, overlap, (q-state.q)/dt,
-                                          initial, dt, substeps, gap_tol, min_overlap)
+            velocity = (q-state.q)/dt
+            projected = None if state.outgoing is None else (state.outgoing, point.along(velocity))
+            u, ok = adiabatic.interpolate(left, frame, overlap, velocity, initial, dt, substeps,
+                                          gap_tol, min_overlap, projected=projected)
         ok &= link.valid & frame.valid
     else:
         propagate = adiabatic.propagate if method == "adiabatic" else local.propagate
@@ -151,35 +168,59 @@ def _transition(model, state, q, frame, dt, method, substeps, gap_tol, min_overl
     return new, probabilities, minimum, ok
 
 
-def _step(model, mass, dt, method, substeps, gap_tol, min_overlap, decoherence, state, draw):
-    # Velocity Verlet on the original surface, switching at the endpoint.
+def _finish_step(point, half, mass, dt, active, target, attempt, more=True):
+    """One shared pullback site, executed once, twice or three times.
+
+    First finish Verlet on the old surface. Only a proposed hop needs its
+    coupling direction. Only an accepted hop needs the new surface force.
+    """
+    def needed(data):
+        stage, _, _, switched, valid = data
+        return valid & ((stage == 0) | ((stage == 1) & attempt) | ((stage == 2) & switched & more))
+
+    def respond(data):
+        stage, p, force, switched, valid = data
+        i = jnp.where(stage == 2, target, active)
+        j = jnp.where(stage == 0, active, target)
+        g = point.pair(i, j)
+
+        def adjust():
+            energies = point.frame.energies
+            return rescale(p, mass, g, energies[target]-energies[active])
+
+        p, switched = jax.lax.cond(stage == 1, adjust, lambda: (
+            jnp.where(stage == 0, half-.5*dt*g, p), switched))
+        force = jnp.where(stage == 1, force, -g)
+        return stage+1, p, force, switched, valid & jnp.all(jnp.isfinite(g))
+
+    initial = (0, half, jnp.zeros_like(half), False, True)
+    _, p, force, switched, valid = jax.lax.while_loop(needed, respond, initial)
+    return p, force, switched & valid, valid
+
+
+def _step(model, mass, dt, method, substeps, gap_tol, min_overlap, decoherence, state, draw, more):
+    # The propagator uses the drift velocity, independent of the second kick.
     a = state.active
-    half = state.p + .5*dt*state.forces[a]
+    half = state.p + .5*dt*state.force
     q = state.q + dt*half/mass
-    frame, forces = _surfaces(model, q)
-    p = half + .5*dt*forces[a]
+    point = _surfaces(model, q, state)
+    frame = point.frame
     c, probs, minimum, ok = _transition(
-        model, state, q, frame, dt, method, substeps, gap_tol, min_overlap)
+        model, state, q, point, dt, method, substeps, gap_tol, min_overlap)
     ok &= state.valid & jnp.all(jnp.diff(frame.energies) > gap_tol)
     passed = draw < jnp.cumsum(probs)
     attempt = ok & jnp.any(passed)
     target = jnp.argmax(passed).astype(a.dtype)
 
-    def adjust(_):
-        # The gap-weighted coupling is parallel to d_ab at resolved levels.
-        if isinstance(frame, Surface):
-            direction = frame.gradient[a, target]
-        else:
-            u = frame.vectors
-            direction = jax.grad(lambda r: u[:, a] @ model.hamiltonian(r) @ u[:, target])(q)
-        return rescale(p, mass, direction, frame.energies[target]-frame.energies[a])
-
-    p, switched = jax.lax.cond(attempt, adjust, lambda _: (p, jnp.asarray(False)), None)
+    p, force, switched, finite = _finish_step(point, half, mass, dt, a, target, attempt, more)
+    ok &= finite
+    attempt &= finite
+    probs = jnp.where(finite, probs, jnp.nan)
     a = jnp.where(switched, target, a)
     if decoherence is not None:
         c = energy_decoherence(c, frame.energies, a, .5*jnp.dot(p, p/mass), dt,
                                constant=decoherence)
-    new = _state(q, p, a, c, frame, forces, mass, gap_tol, ok)
+    new = _state(q, p, a, c, point, force, mass, dt, method, gap_tol, ok, more)
     return new, (probs, switched, attempt & ~switched, jnp.where(attempt, target, -1), minimum)
 
 
@@ -227,14 +268,15 @@ def _run(model, q, p, *, key, mass, dt, steps, initial_state, method, electronic
         raise ValueError("mass must be positive")
 
     def start(position, momentum, label):
-        frame, forces = _surfaces(model, position)
-        n = frame.energies.size
+        point = _surfaces(model, position)
+        n = point.frame.energies.size
         if required > n or (mixed and required != n):
             raise ValueError("initial_state does not match the electronic window")
         a = jnp.maximum(label, 0)
         c = jax.nn.one_hot(a, n, dtype=jnp.complex128)
         valid = (label >= 0) & jnp.all((mass > 0) & jnp.isfinite(mass))
-        return _state(position, momentum, a, c, frame, forces, mass, gap_tol, valid)
+        return _state(position, momentum, a, c, point, -point.pair(a, a),
+                      mass, dt, method, gap_tol, valid, steps > 0)
 
     # Avoid vmapping an entire molecular SCF or GW calculation.
     def batch(fn, *args):
@@ -267,19 +309,19 @@ def _run(model, q, p, *, key, mass, dt, steps, initial_state, method, electronic
     propagate = partial(_step, model, mass, dt, method, electronic_substeps,
                         gap_tol, min_overlap, decoherence)
 
-    def one(s, draw):
+    def one(s, draw, more):
         if not isinstance(s.frame, Surface):
-            return propagate(s, draw)
+            return propagate(s, draw, more)
         # Never submit a geometry from a failed step to the next SCF solve.
-        def stopped(x, _):
+        def stopped(x, _, _more):
             events = (jnp.full_like(x.c.real, jnp.nan), False, False,
                       jnp.full_like(x.active, -1), jnp.full_like(x.energy, jnp.nan))
             return x, events
-        return jax.lax.cond(s.valid, propagate, stopped, s, draw)
+        return jax.lax.cond(s.valid, propagate, stopped, s, draw, more)
 
     def advance(state, i):
         draws = jax.random.uniform(jax.random.fold_in(key, i), initial.active.shape, dtype=q.dtype)
-        state, events = batch(one, state, draws)
+        state, events = batch(partial(one, more=i+1 < steps), state, draws)
         return state, observe(state, events)
 
     zeros = jnp.zeros_like(initial.active, dtype=bool)

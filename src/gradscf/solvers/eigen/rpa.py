@@ -114,6 +114,7 @@ def _davidson_lowest_tdhf(
             residual_norms=residual_norms,
         )
 
+    guess_w = None
     if initial_vectors is None:
         guess_dim = nroots if initial_guess_count is None else max(nroots, int(initial_guess_count))
         guess_dim = min(dim, max_subspace, guess_dim)
@@ -121,12 +122,21 @@ def _davidson_lowest_tdhf(
         guess_v = jax.nn.one_hot(guess_idx, dim, dtype=dtype).T
     else:
         guess_v = jax.lax.stop_gradient(jnp.asarray(initial_vectors, dtype=dtype))
-        if (guess_v.ndim != 2 or guess_v.shape[0] != dim
+        if (guess_v.ndim != 2 or guess_v.shape[0] not in (dim, 2 * dim)
                 or not nroots <= guess_v.shape[1] <= max_subspace):
             raise ValueError("initial_vectors must fit the requested RPA subspace")
         guess_dim = guess_v.shape[1]
-        guess_v, _ = jnp.linalg.qr(guess_v, mode="reduced")
-    guess_w = jnp.zeros_like(guess_v)
+        if guess_v.shape[0] == dim:
+            guess_v, _ = jnp.linalg.qr(guess_v, mode="reduced")
+        else:
+            # The paired basis also contains [Y; X]. Orthogonalize the
+            # two exchange-parity sectors separately, as in the corrections.
+            x, y = jnp.split(guess_v, 2)
+            plus, _ = jnp.linalg.qr(x + y, mode="reduced")
+            minus, _ = jnp.linalg.qr(x - y, mode="reduced")
+            guess_v, guess_w = (plus + minus) * .5, (plus - minus) * .5
+    if guess_w is None:
+        guess_w = jnp.zeros_like(guess_v)
     guess_u1, guess_u2 = _apply_pair_with_workload(
         guess_v, guess_w, iteration=0, purpose="initial", effective_columns=guess_dim,
         subspace_dim=0, residual_norms=missing_residuals,

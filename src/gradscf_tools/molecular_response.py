@@ -6,6 +6,7 @@ adapter assembles moving molecular inputs and the electric field interaction;
 it contains no SCF, response or diagonalization algorithm.
 """
 from dataclasses import replace
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -17,6 +18,24 @@ from gradscf.scf.inputs import build_rks_integral_inputs, build_uks_integral_inp
 from gradscf.scf.rsh import local_xc_spec, rsh_preset
 from gradscf._memory import (tree_storage_bytes, validate_memory_mb,
                             validate_reserved_bytes, workspace_bytes)
+
+
+class _ElectronicSeed(NamedTuple):
+    """Numerical guesses only. A new stationary solve supplies the live response."""
+    coordinates: jax.Array
+    coefficients: jax.Array
+    valid: jax.Array
+    qp_energy: jax.Array | None = None
+    mf_energy: jax.Array | None = None
+
+    @classmethod
+    def capture(cls, coordinates, coefficients, valid, qp_energy=None, mf_energy=None):
+        fields = cls(coordinates, coefficients, valid, qp_energy, mf_energy)
+        stopped = jax.tree.map(jax.lax.stop_gradient, fields)
+        ok = stopped.valid
+        for value in jax.tree.leaves(stopped):
+            ok &= jnp.all(jnp.isfinite(value))
+        return stopped._replace(valid=ok)
 
 
 class MolecularEnergy:
@@ -272,12 +291,14 @@ class MolecularEnergy:
         """Return the relaxed array-valued state, retaining its implicit response."""
         return self.solve_with_inputs(coordinates, field, potential=potential, solution=solution)[0]
 
-    def _scf_seed(self, inputs):
+    def _scf_seed(self, inputs, coefficients=None):
         """Use existing DIIS for the numerical forward, before implicit AD."""
         from gradscf.scf.orbital_optimization import _orthonormalize
         from gradscf.scf.rks import run_rks_from_integrals_traceable
 
-        numerical, coefficients = jax.tree.map(jax.lax.stop_gradient, (inputs, self.coefficients))
+        if coefficients is None:
+            coefficients = self.coefficients
+        numerical, coefficients = jax.tree.map(jax.lax.stop_gradient, (inputs, coefficients))
         if self.unrestricted:
             from gradscf.scf.uks import run_uks_from_integrals
             coefficients = _orthonormalize(coefficients, numerical['overlap'])
@@ -310,14 +331,25 @@ class MolecularEnergy:
         return jax.lax.stop_gradient(coefficients)
 
     def solve_with_inputs(self, coordinates, field=None, *, potential=None, solution=None,
-                          orbital_cholesky=None):
-        """Return ``(state, inputs)`` from one assembly for downstream response."""
+                          orbital_cholesky=None, seed=None):
+        """Return ``(state, inputs)`` from one assembly for downstream response.
+
+        The previous point seeds SCF or minimization in the new AO metric.
+        A supplied stationary solution is local to forward='reference'.
+        """
         if solution is not None and self.forward != "reference":
             raise ValueError("A supplied solution requires forward='reference'.")
-        inputs = self.inputs(coordinates, field, potential=potential)
         coefficients = self.coefficients if solution is None else jnp.asarray(solution)
+        if seed is not None:
+            if self.forward == "reference":
+                raise ValueError("A numerical seed requires forward='scf' or 'minimize'.")
+            guess = jax.lax.stop_gradient(seed.coefficients)
+            if guess.shape != coefficients.shape or jnp.iscomplexobj(guess):
+                raise ValueError("SCF seed must match the real orbital frame.")
+            coefficients = jnp.where(seed.valid & jnp.all(jnp.isfinite(guess)), guess, coefficients)
+        inputs = self.inputs(coordinates, field, potential=potential)
         if self.forward == "scf":
-            coefficients = self._scf_seed(inputs)
+            coefficients = self._scf_seed(inputs, coefficients)
         minimize = scf.minimize_uks_from_integrals if self.unrestricted else scf.minimize_roks_from_integrals
         options = (dict(direct_scf_workers=self.direct_scf_workers,
                         direct_scf_tol=self.direct_scf_tol)
@@ -325,7 +357,7 @@ class MolecularEnergy:
         if self.max_memory is not None:
             options.update(max_memory=self.max_memory,
                 reserved_bytes=self.reserved_bytes+tree_storage_bytes(
-                    self._memory_inputs(), coordinates, field, potential, solution,
+                    self._memory_inputs(), coordinates, field, potential, solution, seed,
                     exclude=(inputs, coefficients, self.occupations)))
         if orbital_cholesky is not None:
             if self.unrestricted or self.forward != "reference":

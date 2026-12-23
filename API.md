@@ -566,6 +566,12 @@ path = dynamic.trajectory(live, position, momentum, mass=masses, key=jax.random.
 assert path.valid.all()
 ~~~
 
+By default, `dynamic.molecular` reuses numerical guesses between steps and
+computes forces and coupling directions on demand. For a cold comparison
+pass `warm_start=False, response="full"`. Calling `live.evaluate(q)` directly
+always returns every gradient. See the [continuation and response
+rules](src/gradscf/dynamic/README.md#electronic-reuse-and-response).
+
 The module also includes `dynamic.tracking`, `dynamic.ThermalWigner` and
 `dynamic.ehrenfest` for differentiable mean-field dynamics on fixed-basis models.
 Full TDDFT and BSE connections have the response-mode interpretation documented

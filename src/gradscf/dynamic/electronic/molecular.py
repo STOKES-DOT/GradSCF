@@ -1,8 +1,10 @@
 """Moving electronic surfaces for real CIS, TD and static BSE trajectories."""
-from dataclasses import dataclass, replace
-from typing import NamedTuple
+from dataclasses import dataclass
+from typing import Callable, NamedTuple
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 from jaxtyping import Array
 
 from ...solvers import EigenSolverConfig
@@ -12,10 +14,19 @@ from ...tools import nac
 class Surface(NamedTuple):
     """One nuclear point. Energies in Ha, weighted derivatives in Ha/bohr."""
     energies: Array
-    gradient: Array
+    gradient: Array | None
     vectors: Array
     orbitals: Array
     valid: Array
+
+
+class _Point(NamedTuple):
+    """Step-local response actions. Never carry their closures through a scan."""
+    frame: Surface
+    seed: object
+    overlap: Array | None
+    pair: Callable
+    along: Callable
 
 
 @dataclass(frozen=True)
@@ -31,8 +42,16 @@ class MolecularModel:
     solver: EigenSolverConfig | None
     gap_tol: float
     batch_size: int | None
+    warm_start: bool = True
+    response: str = "active"
 
     def __post_init__(self):
+        if not isinstance(self.warm_start, bool):
+            raise ValueError("warm_start must be a boolean")
+        if self.response not in ("active", "full"):
+            raise ValueError("response must be 'active' or 'full'")
+        if self.batch_size is not None and (type(self.batch_size) is not int or self.batch_size < 1):
+            raise ValueError("batch_size must be a positive integer")
         if self.problem.basis is None or self.problem.basis.nocc is None:
             raise ValueError("Moving surfaces need an orbital basis and occupations")
 
@@ -53,25 +72,90 @@ class MolecularModel:
         (E_j-E_i) <i|d j> in the moving Ritz frame. At unresolved endpoints,
         individual states are undefined and the trajectory must stop.
         """
-        problem = replace(self.problem, coordinates=self._geometry(q))
-        g, roots, ok, (e0, c) = nac._derivative(
-            problem, self.states, self.solver, None, True, self.batch_size, total=True)
-        e, isolated, _ = nac._separation(roots, self.states, False, self.gap_tol)
+        return self._point(q, full=True).frame
+
+    def _point(self, q, previous=None, *, full=False):
+        """Build a single electronic tape and expose individual rows or a JVP."""
+        coords = self._geometry(q)
+        problem, states = self.problem, self.states
+        rpa = problem.kind == "rpa"
+        k = len(states)
+        rows, cols = np.triu_indices(k)
+        recycle = self.warm_start and (self.solver is None or self.solver.method != "dense")
+
+        def elements(r):
+            old = previous is not None and self.warm_start
+            if old and problem.build_seeded is not None:
+                ops = problem.build_seeded(r, previous.seed[0])
+            else:
+                ops = problem.build(r)
+            if ops.orbitals is None or ops.reference_energy is None or jnp.ndim(ops.reference_energy):
+                raise ValueError("Moving surfaces need orbitals and a scalar reference energy")
+            # One finite MO overlap serves trial-vector transport and state tracking.
+            # Keep it separate from the local, differentiated basis connection.
+            m = guess = None
+            if previous is not None:
+                m = ops.previous_overlap
+                if m is None:
+                    m = problem.basis.overlap(self._geometry(previous.q), previous.frame.orbitals,
+                                              jax.lax.stop_gradient(r), jax.lax.stop_gradient(ops.orbitals))
+                if recycle:
+                    basis = problem.basis
+                    move = nac.orbital_transport(m.swapaxes(-1, -2), nocc=basis.nocc,
+                                                 occupied=basis.occupied, virtual=basis.virtual,
+                                                 singlet=basis.singlet)
+                    blocks = jnp.split(previous.seed[1], 2 if rpa else 1)
+                    guess = jnp.concatenate([move(x)[0] for x in blocks])
+            roots = nac._solve(ops, max(states), self.solver, rpa, False, initial_vectors=guess)
+            roots = jax.tree.map(jax.lax.stop_gradient, roots)
+            h, valid = nac._project(ops, roots, states, rpa, diagonal=True)
+            h += ops.reference_energy*jnp.eye(k, dtype=h.dtype)
+            seed = (ops.seed, roots.vectors if recycle else None) if self.warm_start else None
+            return h[rows, cols], (roots, valid, ops.reference_energy, ops.orbitals, seed, m)
+
+        y, push, aux = jax.linearize(elements, coords, has_aux=True)
+        roots, ok, e0, c, seed, m = aux
+        pull = jax.linear_transpose(push, coords)
+        e, isolated, _ = nac._separation(roots, states, False, self.gap_tol)
         e = e0 + e
-        ok &= jnp.all(isolated) & jnp.all(jnp.isfinite(g)) & jnp.all(jnp.isfinite(e))
-        k = len(self.states)
-        ground = self.states[0] == 0
-        z = roots.vectors[:, jnp.asarray(self.states[int(ground):])-1]
+        ok &= roots.valid & jnp.all(isolated) & jnp.all(jnp.isfinite(e))
+        ground = states[0] == 0
+        z = roots.vectors[:, jnp.asarray(states[int(ground):])-1]
         if ground:
-            # Explicit reference row followed by unit-normalized singles.
             z = jnp.pad(z, ((1, 0), (1, 0))).at[0, 0].set(1.)
-        return Surface(e, jnp.where(ok, g.reshape(k, k, -1), jnp.nan), z, c, ok)
+        g = None
+        if full or self.response == "full":
+            values = nac._first_order(nac._pull_rows(pull, y, self.batch_size))
+            ok &= jnp.all(jnp.isfinite(values))
+            g = nac._symmetric(k, rows, cols, values.reshape(y.size, -1))
+            g = jnp.where(ok, g, jnp.nan)
+        frame = Surface(e, g, z, c, ok)
+        overlap = None if m is None else self._overlap(m, previous.frame, frame)
+
+        def pair(i, j):
+            if g is not None:
+                return g[i, j]
+            # Packed upper triangle in row-major order, including the diagonal.
+            a, b = jnp.minimum(i, j), jnp.maximum(i, j)
+            index = a*k - a*(a+1)//2 + b
+            return pull(jax.nn.one_hot(index, y.size, dtype=y.dtype))[0].ravel()
+
+        def along(v):
+            if g is not None:
+                return g @ v
+            return nac._symmetric(k, rows, cols, push(v.reshape(coords.shape)))
+
+        return _Point(frame, seed, overlap, pair, along)
 
     def overlap(self, q0, left, q1, right):
         """Signed left/right overlaps, without permutation or sign fixing."""
+        m = self.problem.basis.overlap(self._geometry(q0), left.orbitals,
+                                       self._geometry(q1), right.orbitals)
+        return self._overlap(m, left, right)
+
+    def _overlap(self, m, left, right):
         from ..tracking import excitation_overlap
         basis = self.problem.basis
-        m = basis.overlap(self._geometry(q0), left.orbitals, self._geometry(q1), right.orbitals)
         raw = excitation_overlap(m, left.vectors, right.vectors, nocc=basis.nocc,
                                  occupied=basis.occupied, virtual=basis.virtual,
                                  singlet=basis.singlet, full=self.problem.kind == "rpa",
@@ -80,7 +164,7 @@ class MolecularModel:
 
 
 def molecular(source, *, states, solver=None, gap_tol=1.e-8, batch_size=None,
-              config=None, occupied=None, virtual=None):
+              config=None, occupied=None, virtual=None, warm_start=True, response="active"):
     """Bind a converged CIS, TD or molecular GW source to a moving geometry.
 
     State 0 denotes the SCF reference, allowed for singles. Positive labels
@@ -88,6 +172,11 @@ def molecular(source, *, states, solver=None, gap_tol=1.e-8, batch_size=None,
     with an explicit BSEConfig. E_SCF + Omega is a model potential there.
     Choose a smooth QP solution branch and check continuity independently.
     Full RPA yields mode connections. All molecular responses are first order.
+
+    Trajectories reuse numerical guesses unless warm_start=False. The default
+    response="active" contracts only the gradients needed by each step.
+    Use response="full" for the complete gradient tensor at every point.
+    Standalone evaluate always returns all entries, batched by batch_size.
     """
     from gradscf_tools.gw_response import MolecularGW
 
@@ -104,4 +193,5 @@ def molecular(source, *, states, solver=None, gap_tol=1.e-8, batch_size=None,
     labels = nac._selection(states, problem, gap_tol)
     if len(labels) < 2 or labels != tuple(sorted(labels)):
         raise ValueError("Choose at least two state labels in ascending order")
-    return MolecularModel(problem, tuple(map(int, labels)), solver, gap_tol, batch_size)
+    return MolecularModel(problem, tuple(map(int, labels)), solver, gap_tol, batch_size,
+                          warm_start, response)

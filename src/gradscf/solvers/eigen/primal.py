@@ -21,6 +21,54 @@ class RitzResult(NamedTuple):
     residual_inf_norms: object | None
 
 
+def _cold_start(diagonal, config, count, width, dtype):
+    n = diagonal.size
+    requested = 2 * count if config.initial_guess_count is None else config.initial_guess_count
+    guess_count = min(width, max(count, requested))
+    guesses = jax.nn.one_hot(jnp.argsort(diagonal)[:count], n, dtype=dtype).T
+    initial = jax.random.normal(
+        jax.random.PRNGKey(config.seed), (n, guess_count), dtype=dtype
+    ) / jnp.sqrt(float(n))
+    return initial.at[:, :count].add(guesses)
+
+
+def _recycle(cold, previous, count, *, rpa=False, canonical=0):
+    """Retain the leading cold search block and an independent guard direction."""
+    previous = jax.lax.stop_gradient(jnp.asarray(previous))
+    if jnp.iscomplexobj(previous):
+        raise NotImplementedError("Davidson warm starts require real vectors")
+    n = cold.shape[0] // 2 if rpa else cold.shape[0]
+    if (previous.ndim != 2 or previous.shape[0] != cold.shape[0]
+            or not 1 <= previous.shape[1] <= n):
+        raise ValueError("initial_vectors must contain columns in the current excitation space")
+    protected = max(count, canonical + 1)
+    keep = min(previous.shape[1], count - 1, max(0, cold.shape[1] - protected))
+    if not keep:
+        return cold
+    x = previous[:, :keep].astype(cold.dtype)
+    # Only the oversampling slots can be reused. Rank loss after orbital
+    # transport or a failed previous solve restores the entire cold block.
+    gram = x[:n].T @ x[:n]
+    if rpa:
+        gram -= x[n:].T @ x[n:]
+    valid = jnp.all(jnp.isfinite(gram)) & (
+        jnp.linalg.eigvalsh(gram)[0] > jnp.sqrt(jnp.finfo(x.dtype).eps))
+    return cold.at[:, -keep:].set(jnp.where(valid, x, cold[:, -keep:]))
+
+
+def davidson_start(diagonal, config, previous):
+    """Complete a short transported Ritz frame for solve_hermitian, including the guard."""
+    if previous is None or config.method == "dense":
+        return None
+    if diagonal is None:
+        raise ValueError("Davidson requires an operator diagonal approximation")
+    n = diagonal.size
+    count = min(config.nroots + 1, n)
+    width = _davidson_max_subspace(count, n, config.max_subspace)
+    cold = _cold_start(diagonal, config, count, width, diagonal.dtype)
+    return _recycle(cold, previous, count)
+
+
 def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
                batch_size=None, workload_callback=None, return_residual_inf=False,
                include_guard=True, _progress=None):
@@ -71,24 +119,7 @@ def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
             workload_callback, solver='symmetric_davidson', nroots=count,
             max_subspace=width, tolerance=config.atol)
         if initial_vectors is None and (_progress is None or _progress.resume is None):
-            guess_count = min(
-                width,
-                max(
-                    count,
-                    (
-                        2 * count
-                        if config.initial_guess_count is None
-                        else config.initial_guess_count
-                    ),
-                ),
-            )
-            guesses = jax.nn.one_hot(
-                jnp.argsort(operator.diagonal)[:count], n, dtype=operator.dtype
-            ).T
-            initial_vectors = jax.random.normal(
-                jax.random.PRNGKey(config.seed), (n, guess_count), dtype=operator.dtype
-            ) / jnp.sqrt(float(n))
-            initial_vectors = initial_vectors.at[:, :count].add(guesses)
+            initial_vectors = _cold_start(operator.diagonal, config, count, width, operator.dtype)
         elif initial_vectors is not None and jnp.iscomplexobj(initial_vectors):
             raise NotImplementedError("Public solvers require real initial vectors")
         scale = jnp.maximum(1.0, jnp.max(jnp.abs(operator.diagonal)))

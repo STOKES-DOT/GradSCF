@@ -127,6 +127,43 @@ at the first false validity flag. Molecular trajectories stop evaluating
 new electronic geometries there. At a degeneracy use the complete projected
 cluster in a local model instead of assigning an individual force.
 
+### Electronic reuse and response
+
+`dynamic.molecular(..., warm_start=True, response="active")` is the default.
+Each trajectory owns its previous numerical guesses. The solver recomputes
+the integrals, SCF stationary point and excitation spectrum at the new
+geometry. Gradients refer to that point alone. No differentiation passes
+through the guess or the random hop decision.
+
+- The SCF solver reorthonormalizes the previous orbitals in the new AO metric.
+- Standard evGW₀ and evGW (CD or poles) add the previous QP corrections to
+  the new mean-field levels after matching orbitals by absolute MO overlap.
+  Each row and column must have one match of at least 0.9. An ambiguous match,
+  a change of occupation or orbital window, or an invalid predicted gap
+  restores the mean-field guess. Explicit QP seeds, continuation, adaptive
+  solvers and WAC retain their own initialization. G₀W₀ and qsGW reuse the
+  SCF guess only at the GW stage.
+- Davidson transports the previous amplitudes into the new occupied and
+  virtual spaces. Full RPA transports both X and Y. Only spare initial
+  columns are replaced. The independent search directions, boundary root,
+  stability tests and convergence tolerances remain in force. Dense solvers
+  ignore this optimization. Check difficult crossings against a cold solve.
+
+For a window of K states, `response="full"` differentiates K(K+1)/2 entries
+at every endpoint. `response="active"` uses one force pullback for the
+Verlet kick. A proposed hop needs one additional coupling vector. After a
+successful hop the new force seeds the next kick. All use the same electronic
+linearization. Local propagation uses signed overlaps. Adiabatic propagation
+also contracts the derivative matrix with the incoming and outgoing drift
+velocities by JVP. The next step carries the outgoing contraction, so the
+linearization can be released. A failed derivative invalidates the step.
+
+Use `warm_start=False` to disable continuation independently of the response
+setting. Pass `--baseline` to the H₃⁺ example for a cold, full comparison.
+Check the validity mask, energies, populations and hop records with the same
+random key. Eigenvector signs can differ. Standalone `live.evaluate(q)` always
+returns the complete gradient tensor and honors `batch_size`.
+
 ## From a molecular crossing to the model
 
 Use the complete isolated pair returned by

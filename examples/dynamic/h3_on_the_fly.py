@@ -15,14 +15,15 @@ from gradscf.solvers import EigenSolverConfig
 from examples.nac.h3_intersection import geometry, reference
 
 
-def run(*, full=False, method="local", dt=.25, steps=40, seed=31):
+def run(*, full=False, method="local", dt=.25, steps=40, seed=31, baseline=False):
     """Start on S2. The energy window includes S0 for CIS only."""
     mf = reference("3-21g")
     center, (x, y) = geometry()
     states = (1, 2, 3) if full else (0, 1, 2)
     source = tdscf.TDDFT(mf) if full else ci.CIS(mf)
     model = dynamic.molecular(
-        source, states=states, solver=EigenSolverConfig(atol=1.e-10, seed=11, maxiter=160))
+        source, states=states, warm_start=not baseline, response="full" if baseline else "active",
+        solver=EigenSolverConfig(atol=1.e-10, seed=11, maxiter=160))
     mass = 1836.15267343
     path = dynamic.trajectory(
         model, center-.04*x+.008*y, mass*.008*x, mass=mass,
@@ -39,12 +40,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--full", action="store_true", help="Use TDHF modes instead of CIS states")
     parser.add_argument("--method", choices=("adiabatic", "local"), default="local")
+    parser.add_argument("--baseline", action="store_true",
+                        help="Start each point cold and differentiate all state pairs")
     parser.add_argument("--dt", type=float, default=.25, help="Nuclear time step in atomic units")
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--seed", type=int, default=31)
     parser.add_argument("--output", type=Path, help="Optional output .npz with the complete history")
     args = parser.parse_args()
-    states, path = run(full=args.full, method=args.method, dt=args.dt, steps=args.steps, seed=args.seed)
+    states, path = run(full=args.full, method=args.method, dt=args.dt, steps=args.steps, seed=args.seed,
+                       baseline=args.baseline)
     print("State labels", states)
     print("Accepted hop steps", np.flatnonzero(path.hopped))
     print("Frustrated hop steps", np.flatnonzero(path.frustrated))

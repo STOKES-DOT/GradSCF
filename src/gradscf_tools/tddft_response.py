@@ -19,7 +19,7 @@ from gradscf.tddft.unrestricted import (
 )
 
 from .molecular_ep import _cross_overlap_fn
-from .molecular_response import MolecularEnergy, _restricted_reference
+from .molecular_response import MolecularEnergy, _ElectronicSeed, _restricted_reference
 
 
 def _td_model(mf, gradient_tolerance, max_memory, *, forward="reference"):
@@ -72,17 +72,20 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forwa
     unrestricted = model.unrestricted
     basis = OrbitalBasis(cross, nocc, singlet=None if unrestricted else True)
 
-    def build(coords):
-        state, inputs = model.solve_with_inputs(coords)
+    def build(coords, seed=None):
+        state, inputs = model.solve_with_inputs(coords, seed=seed)
         ref = (_unrestricted_reference(state, inputs, nocc) if unrestricted else
                _restricted_reference(model, state, inputs, nocc))
         # Only the ket moves. The derivative of the same-geometry AO
         # overlap would include the bra and lose the antisymmetric part.
         left, bra = model.coordinates, model.coefficients
+        next_seed = None
         if forward == "scf":
-            left, bra = jax.tree.map(jax.lax.stop_gradient, (coords, state.mo_coeff))
+            next_seed = _ElectronicSeed.capture(coords, state.mo_coeff, state.stationary)
+            left, bra = next_seed.coordinates, next_seed.coefficients
         common = dict(transport=basis.transport(left, bra, coords, state.mo_coeff),
-                      valid=state.stationary, reference_energy=state.total_energy, orbitals=state.mo_coeff)
+                      valid=state.stationary, reference_energy=state.total_energy, orbitals=state.mo_coeff,
+                      seed=next_seed)
         if tda:
             builder = build_unrestricted_tda_operator if unrestricted else build_restricted_tda_operator
             action, diagonal, *_ = builder(ref, functional, response_kernel_options=options)
@@ -101,7 +104,8 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forwa
         return Operators(a, b, h=h, **common)
 
     kind = ("cis" if model.kind == "HF" else "tda") if tda else "rpa"
-    return Problem(coordinates=model.coordinates, build=build, kind=kind, ground=tda, basis=basis)
+    return Problem(coordinates=model.coordinates, build=build, kind=kind, ground=tda, basis=basis,
+                   build_seeded=build if forward == "scf" else None)
 
 
 class TDDFTGeometry:

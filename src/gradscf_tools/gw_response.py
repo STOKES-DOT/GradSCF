@@ -15,12 +15,13 @@ from gradscf.gw._iterations import diis_history
 from gradscf.gw._wac import resolve as resolve_wac
 from gradscf.gw import conventional
 from gradscf.gw.integrals import prepare_restricted
+from gradscf.gw.outer_response import occupation_gap
 from gradscf.gw.g0w0 import (
     _graphical_batch, _mo_factors, _prepare_unrestricted, _requested_orbitals,
     _validate_qp_controls, _window_indices,
 )
 from gradscf.solvers import EigenResponseConfig, EigenSolverConfig, solve_hermitian
-from .molecular_response import MolecularEnergy
+from .molecular_response import MolecularEnergy, _ElectronicSeed
 from ._ro_gw_response import MolecularROGW
 
 __all__ = ["MolecularGW", "MolecularROGW", "bse_nac_problem"]
@@ -37,6 +38,30 @@ def _canonical(c, f, density, metric, nocc, occupancy):
     error = c.T @ metric @ density @ metric @ c - expected
     valid = jnp.all(orbitals.response_valid) & (jnp.max(jnp.abs(error)) < 1e-8)
     return orbitals.values, c, valid
+
+
+def _qp_guess(seed, levels, overlap, nocc, windows):
+    """Move QP corrections between isolated MO frames, or start at the new MF.
+
+    Old MOs index rows. A unique match above 0.9 in every row and column
+    suffices for a signed permutation. Reject mixed blocks and any change of
+    occupations or G/W/QP windows. The implicit GW residual stays unchanged.
+    """
+    from_previous = jnp.abs(overlap) >= .9
+    ok = seed.valid & jnp.all(jnp.isfinite(overlap))
+    ok &= jnp.all(from_previous.sum(-1) == 1) & jnp.all(from_previous.sum(-2) == 1)
+    order = jnp.argmax(from_previous, axis=-2)
+    indices = np.arange(levels.shape[-1])
+    occupied = indices < np.asarray(nocc)[..., None]
+    ok &= jnp.all(jnp.take_along_axis(jnp.asarray(occupied), order, axis=-1) == occupied)
+    for ids in windows.values():
+        if 0 < len(ids) < indices.size:
+            member = jnp.asarray(np.isin(indices, ids))
+            ok &= jnp.all(member[order] == member)
+    computed = jnp.asarray(np.isin(indices, windows["orbs"]))
+    delta = jnp.take_along_axis(seed.qp_energy - seed.mf_energy, order, axis=-1)
+    guess = levels + jnp.where(computed, delta, 0.)
+    return jax.lax.stop_gradient(jnp.where(ok & (occupation_gap(guess, nocc) > 0), guess, levels))
 
 
 class MolecularGW:
@@ -174,8 +199,17 @@ class MolecularGW:
                 screening_virtual=_window_indices(screening_virtual, range(self.nocc, self.nmo), "screening_virtual"))
         self.outer_response = scf.SCFDifferentiationConfig(tolerance=1e-10, max_iter=100, restart=40)
 
-    def _prepare(self, coordinates, *, with_energy=False):
-        state, inputs = self.reference.solve_with_inputs(coordinates)
+    def _prepare(self, coordinates, *, with_energy=False, seed=None):
+        if seed is not None:
+            # GW stores canonical order. Restore the caller's SCF occupation labels.
+            occ = self.reference.occupations
+            if not self.unrestricted:
+                occ = occ[0]
+            if np.any(np.diff(occ) > 0):
+                inverse = np.argsort(np.argsort(-occ, kind="stable"))
+                seed = seed._replace(coefficients=jnp.take_along_axis(
+                    seed.coefficients, jnp.asarray(inverse)[..., None, :], axis=-1))
+        state, inputs = self.reference.solve_with_inputs(coordinates, seed=seed)
         metric = inputs["overlap"]
         density = state.density_matrix.sum(axis=0)
         diagonal = self.method in {"g0w0", "evgw0", "evgw"}
@@ -189,7 +223,7 @@ class MolecularGW:
             levels, coefficients, valid = _canonical(
                 state.mo_coeff, fock, density, metric, self.nocc, 2.)
         reference_valid = state.stationary & jnp.all(valid)
-        owners = (self.reference._memory_inputs(), coordinates, state, inputs,
+        owners = (self.reference._memory_inputs(), coordinates, seed, state, inputs,
                   levels, coefficients, fock, density)
         reserved = tree_storage_bytes(*owners)
         available = workspace_bytes(self.max_memory, resident_bytes=reserved,
@@ -286,10 +320,18 @@ class MolecularGW:
             initial_guess=self.qp_initial if initial_guess is None else initial_guess,
             **self._ev_settings(), **controls)
 
-    def _solve(self, coordinates, *, initial_guess=None):
+    def _can_seed_qp(self, initial_guess):
+        # Adaptive and WAC drivers own their cold predictors. Explicit branch
+        # seeds and continuation also take precedence over trajectory history.
+        return (self.method in {"evgw0", "evgw"} and self.ev_solver == "standard"
+                and self.wac is None and not self.continuation_steps
+                and self.qp_initial is None and initial_guess is None)
+
+    def _solve(self, coordinates, *, initial_guess=None, previous=None):
         if initial_guess is not None and self.method not in {"evgw", "evgw0"}:
             raise ValueError("initial_guess requires evGW or evGW0")
-        common, reference_valid, factors, e0 = self._prepare(coordinates, with_energy=True)
+        common, reference_valid, factors, e0 = self._prepare(coordinates, with_energy=True, seed=previous)
+        previous_overlap = None
         if self.continuation_steps:
             common.update(continuation_steps=self.continuation_steps,
                           continuation_method=self.continuation_method,
@@ -301,6 +343,12 @@ class MolecularGW:
         elif self.method in {"evgw0", "evgw"}:
             driver = gw.evgw_cd_unrestricted if self.unrestricted else gw.evgw_cd_restricted
             seed = self.qp_initial if initial_guess is None else initial_guess
+            if (previous is not None and previous.qp_energy is not None
+                    and self._can_seed_qp(initial_guess)):
+                left, right, bra, ket = jax.tree.map(jax.lax.stop_gradient, (
+                    previous.coordinates, coordinates, previous.coefficients, common["mo_coeff"]))
+                previous_overlap = bra.swapaxes(-1, -2) @ self._cross_overlap(left, right) @ ket
+                seed = _qp_guess(previous, common["mo_energy"], previous_overlap, self.nocc, self.windows)
             result = driver(**common, **self._ev_settings(), initial_guess=seed)
         elif self.method == "qsgw":
             result = gw.qsgw_cd_restricted(**common, eta=self.eta,
@@ -326,7 +374,7 @@ class MolecularGW:
         result = replace(result, mo_energy=jnp.where(reference_valid, result.mo_energy, jnp.nan),
                           converged=result.converged & reference_valid,
                           converged_mask=result.converged_mask & reference_valid)
-        return result, (common, factors, e0)
+        return result, (common, factors, e0, previous_overlap)
 
     def pole_seeds(self, coordinates=None, *, max_dense=2048, solver="dense"):
         """Host-only eta=0 largest-weight seeds for the full G0W0 orbital space.
@@ -393,10 +441,12 @@ class MolecularGW:
             raise NotImplementedError("Matsubara scGW has no QP poles for a static optical/BSE reference.")
         return bse.make_bse_space(self.nmo, self.nocc, occupied=occupied, virtual=virtual)
 
-    def _bse_inputs(self, coordinates, initial_guess):
+    def _bse_inputs(self, coordinates, initial_guess, previous=None):
         """Share moving GW, optical vertices and screening windows across properties."""
-        result, (inputs, packed, e0) = (self._solve(coordinates) if initial_guess is None else
-                                        self._solve(coordinates, initial_guess=initial_guess))
+        options = {} if initial_guess is None else dict(initial_guess=initial_guess)
+        if previous is not None:
+            options["previous"] = previous
+        result, (inputs, packed, e0, overlap) = self._solve(coordinates, **options)
         full = tuple(range(self.nmo))
         complete = self.windows["orbs"] == self.windows.get("g_orbitals", full) == full
         data = inputs.get("_preparation")
@@ -436,7 +486,8 @@ class MolecularGW:
             factors = _mo_factors(packed, result.mo_coeff, max_memory=self.max_memory)
         screening = bse.make_bse_space(self.nmo, self.nocc,
             occupied=result.screening_occupied, virtual=result.screening_virtual)
-        return result, e0, dict(
+        frame = (inputs["mo_coeff"], inputs["mo_energy"], overlap)
+        return result, e0, frame, dict(
             qp_energy=result.mo_energy, screening_energy=result.screening_energy,
             mo_factors=factors, mo_eri=mo_eri, screening_space=screening,
             qp_computed_mask=result.qp_computed_mask, qp_converged_mask=result.converged_mask,
@@ -450,7 +501,7 @@ class MolecularGW:
         Full BSE and TDA have their separate shared response contracts.
         """
         space = self._optical_space(occupied, virtual)
-        result, _, inputs = self._bse_inputs(coordinates, initial_guess)
+        result, _, _, inputs = self._bse_inputs(coordinates, initial_guess)
         response = bse.run_bse(space=space, config=config, **inputs)
         moving = replace(self.reference.parameters, centers=coordinates[self.reference.owners],
                          nuclear_coords=coordinates)
@@ -480,8 +531,11 @@ class MolecularGW:
 
         basis = OrbitalBasis(self._cross_overlap, self.nocc, space.occupied, space.virtual, config.singlet)
 
-        def build(coordinates):
-            result, e0, inputs = self._bse_inputs(coordinates, initial_guess)
+        moving = self.reference.forward != "reference"
+        reuse_qp = self._can_seed_qp(initial_guess)
+
+        def build(coordinates, seed=None):
+            result, e0, frame, inputs = self._bse_inputs(coordinates, initial_guess, seed)
             a, b, valid, _, _ = _build_operators(space=space, config=config, **inputs)
             if _reference_qp is not None:
                 # Reject a different endpoint after rebuilding a live facade.
@@ -490,12 +544,21 @@ class MolecularGW:
             c = result.mo_coeff
             left, bra = jax.tree.map(jax.lax.stop_gradient, (coordinates, c))
             transport = basis.transport(left, bra, coordinates, c)
+            # qsGW rotates its output orbitals. Only its input KS orbitals
+            # can initialize the next SCF at the same occupation topology.
+            coeff, levels, previous_overlap = frame
+            next_seed = None
+            if moving:
+                next_seed = _ElectronicSeed.capture(coordinates, coeff, valid & result.converged,
+                    result.mo_energy if reuse_qp else None, levels if reuse_qp else None)
             return Operators(a, b=b, transport=transport, valid=valid,
-                             reference_energy=e0, orbitals=c)
+                             reference_energy=e0, orbitals=c, seed=next_seed,
+                             previous_overlap=previous_overlap)
 
         return Problem(coordinates=self.coordinates, build=build,
                        kind="tda" if config.tda else "rpa",
-                       ground=bool(config.tda and config.singlet), basis=basis)
+                       ground=bool(config.tda and config.singlet), basis=basis,
+                       build_seeded=build if moving else None)
 
     def transition_dipole_response(self, coordinates, *, config=None, state=0,
                                    cotangents=None, batch_size=None, initial_guess=None):
