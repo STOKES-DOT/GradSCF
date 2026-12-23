@@ -144,6 +144,50 @@ metric-constrained solve retains the entire complement including negative
 RPA partners. Neither observable assigns a unique derivative to an individual
 member of a degenerate group.
 
+## An actual crossing in H₃⁺
+
+The [equilateral H₃⁺ example](../../../examples/nac/h3_intersection.py)
+follows the lowest pair of excited singlets at a side length of 1.8 bohr.
+This is the equilateral intersection described by
+[Barragán et al. (2006)](https://doi.org/10.1063/1.2193516).
+Run it from the repository root with the native CPU integrals built.
+
+~~~sh
+PYTHONPATH=src JAX_PLATFORMS=cpu python examples/nac/h3_intersection.py --basis def2-svp
+~~~
+
+For repeated geometries, use the SCF scan option of the TD adapter. It
+reconverges the reference at each input before taking the one-sided
+derivative. Restrict the scan to one stable SCF branch with unchanged
+occupations, basis and atom ordering.
+
+~~~python
+from dataclasses import replace
+import jax
+from gradscf_tools.tddft_response import nac_problem
+
+model = nac_problem(mf, tda=True, forward="scf")
+pair_at = jax.jit(lambda r: nac.coupling(replace(model, coordinates=r), states=(1, 2)))
+pair = pair_at(model.coordinates + displacement_bohr)
+~~~
+
+For the two orthonormal distortions, let $G_k$ be the corresponding
+two-by-two projected derivatives from the same Ritz frame. Put
+$B_{1k}=(G_k)_{11}-(G_k)_{22}$ and $B_{2k}=2(G_k)_{12}$.
+The linearized energy gap is $\|Bq\|_2$. Two nonzero singular values
+establish a cone and are independent of the basis within the pair.
+Here both values agree by symmetry. On approach along the first axis,
+the magnitude of the transverse coupling scales as $1/(2|q_1|)$.
+Its product with the gap tends to half the gap slope along this path.
+At zero displacement use the full projected matrices or projector
+response. Sorted individual energies have a cusp there.
+
+The [finite-difference test](../../../tests/nac/test_intersection.py) uses
+independently reconverged PySCF states, a central difference of the
+transported two-state projector and a polar alignment of the split
+eigenframes. It also checks the sign acquired by each state after a closed
+loop. Pointwise signs from independent diagonalizations are arbitrary.
+
 ## Further reading
 
 - [Fatehi et al., CIS derivative couplings and translation factors](https://doi.org/10.1063/1.3665031)

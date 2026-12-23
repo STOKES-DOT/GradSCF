@@ -31,6 +31,7 @@ code from `reproducibility/` or the development archive.
 | [response](response/) | Electric-field derivatives and static polarizabilities. |
 | [vibrations](vibrations/) | Harmonic IR/Raman intensities and mode response. |
 | [tdscf](tdscf/README.md) | Absorption spectra, state tracking, excited-state derivatives and relaxed CIS densities. |
+| [nac](nac/) | [Molecular derivative couplings](nac/molecular.py) and an [H₃⁺ singlet conical intersection](nac/h3_intersection.py) with CIS and full TDHF. |
 | [bse](bse/README.md) | Optical spectra, temperature response and matched frozen/relaxed BSE electron-vibration vertices. |
 | [cc](cc/) | Ground-state and EOM coupled cluster. |
 | [ci](ci/) / [fci](fci/) | Truncated and full configuration interaction. |

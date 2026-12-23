@@ -22,9 +22,9 @@ from .molecular_ep import _cross_overlap_fn
 from .molecular_response import MolecularEnergy, _restricted_reference
 
 
-def _td_model(mf, gradient_tolerance, max_memory):
+def _td_model(mf, gradient_tolerance, max_memory, *, forward="reference"):
     """Share the local stationary SCF chart and unscreened direct response."""
-    model = MolecularEnergy(mf, forward="reference", jk_backend="direct",
+    model = MolecularEnergy(mf, forward=forward, jk_backend="direct",
                             gradient_tolerance=gradient_tolerance, max_memory=max_memory)
     if model.rsh is not None or model.direct_scf_tol != 0:
         raise NotImplementedError("Supply HF or global-hybrid/semilocal KS with zero direct screening threshold.")
@@ -53,18 +53,21 @@ def _unrestricted_reference(state, inputs, nocc):
         overlap_matrix=inputs["overlap"], nocc_alpha=nocc[0], nocc_beta=nocc[1], fock_matrix=f)
 
 
-def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None):
+def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forward="reference"):
     """Local spin-conserving singles or RPA coupling at a stationary HF/KS geometry.
 
     Supply a real RHF/RKS (singlet) or UHF/UKS reference with full or
-    unscreened direct J/K. Build a fresh problem after moving the nuclei.
-    The SCF solution is the origin of an implicit orbital response. The
+    unscreened direct J/K. The default reference is local to mf. For scans,
+    forward="scf" reconverges at each new Problem.coordinates, then attaches
+    the implicit response to the new stationary orbitals. The
     operators act on unit-normalized spin-adapted singles or concatenated
     alpha/beta transitions, in occupied-major order within each spin.
     """
     from gradscf.tools.nac import Operators, Problem, orbital_transport
 
-    model, nocc, functional, options = _td_model(mf, gradient_tolerance, max_memory)
+    if forward not in ("reference", "scf"):
+        raise ValueError("NAC requires forward='reference' or 'scf'")
+    model, nocc, functional, options = _td_model(mf, gradient_tolerance, max_memory, forward=forward)
     cross = _cross_overlap_fn(model.plan.topology, model.parameters, model.owners)
     unrestricted = model.unrestricted
 
@@ -74,7 +77,10 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None):
                _restricted_reference(model, state, inputs, nocc))
         # Only the ket moves. The derivative of the same-geometry AO
         # overlap would include the bra and lose the antisymmetric part.
-        overlap = model.coefficients.swapaxes(-1, -2) @ cross(model.coordinates, coords) @ state.mo_coeff
+        left, bra = model.coordinates, model.coefficients
+        if forward == "scf":
+            left, bra = jax.tree.map(jax.lax.stop_gradient, (coords, state.mo_coeff))
+        overlap = bra.swapaxes(-1, -2) @ cross(left, coords) @ state.mo_coeff
         transport = orbital_transport(overlap, nocc=nocc, singlet=not unrestricted)
         if tda:
             builder = build_unrestricted_tda_operator if unrestricted else build_restricted_tda_operator
