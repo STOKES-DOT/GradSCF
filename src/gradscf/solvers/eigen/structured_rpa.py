@@ -269,6 +269,7 @@ def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
         orth_eps=min(1e-10, 0.01 * cfg.atol),
         matrix_eps=matrix_eps,
         initial_vectors=initial,
+        _early_exit=True,
     )
     metric_norm = jnp.sum(x * x - y * y, axis=0)
     z = (

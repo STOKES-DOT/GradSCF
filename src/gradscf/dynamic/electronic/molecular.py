@@ -165,7 +165,7 @@ class MolecularModel:
 
 def molecular(source, *, states, solver=None, gap_tol=1.e-8, batch_size=None,
               config=None, occupied=None, virtual=None, warm_start=True, response="active",
-              reuse_screening=None):
+              reuse_screening=None, integral_cache="none"):
     """Bind a converged CIS, TD or molecular GW source to a moving geometry.
 
     State 0 denotes the SCF reference, allowed for singles. Positive labels
@@ -180,6 +180,8 @@ def molecular(source, *, states, solver=None, gap_tol=1.e-8, batch_size=None,
     Standalone evaluate always returns all entries, batched by batch_size.
     For direct RI-BSE, reuse_screening=None chooses narrow windows by size.
     False disables the auxiliary predictor independently of orbital reuse.
+    integral_cache="auto" permits a bounded full CUDA ERI tile at a small
+    unscreened HF geometry. The default "none" preserves direct J/K.
     """
     from gradscf_tools.gw_response import MolecularGW
 
@@ -192,12 +194,16 @@ def molecular(source, *, states, solver=None, gap_tol=1.e-8, batch_size=None,
             raise ValueError("Use forward='scf' or 'minimize' to relax each GW reference")
         if config is None:
             raise ValueError("MolecularGW requires an explicit BSEConfig")
+        if integral_cache != "none":
+            from copy import copy
+            source = copy(source)
+            source.reference = source.reference._with_integral_cache(integral_cache)
         problem = source.nac_problem(config=config, occupied=occupied, virtual=virtual,
                                      reuse_screening=reuse_screening if warm_start else False)
     else:
         if reuse_screening or any(x is not None for x in (config, occupied, virtual)):
             raise ValueError("BSE settings require a moving MolecularGW source")
-        problem = nac.prepare(source, forward="scf")
+        problem = nac.prepare(source, forward="scf", integral_cache=integral_cache)
     labels = nac._selection(states, problem, gap_tol)
     if len(labels) < 2 or labels != tuple(sorted(labels)):
         raise ValueError("Choose at least two state labels in ascending order")

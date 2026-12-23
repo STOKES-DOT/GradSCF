@@ -574,7 +574,10 @@ assert path.valid.all()
 
 By default, `dynamic.molecular` reuses numerical guesses between steps and
 computes forces and coupling directions on demand. For a cold comparison
-pass `warm_start=False, response="full"`. To isolate the effect of static RI
+pass `warm_start=False, response="full"`. Direct J/K is preserved by default.
+For small unscreened GPU HF trajectories, `integral_cache="auto"` permits
+one full CUDA ERI tile per geometry. See [execution limits](src/gradscf/dynamic/README.md#small-gpu-systems).
+To isolate the effect of static RI
 screening reuse in GW/BSE, keep warm starts enabled and compare
 `reuse_screening=True` with `False`. Calling `live.evaluate(q)` directly
 always returns every gradient. See the [continuation and response

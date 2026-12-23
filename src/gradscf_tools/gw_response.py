@@ -322,7 +322,7 @@ class MolecularGW:
     def _cross_overlap(self):
         from .molecular_ep import _cross_overlap_fn
         ref = self.reference
-        return _cross_overlap_fn(ref.plan.topology, ref.parameters, ref.owners)
+        return _cross_overlap_fn(ref.plan.topology, ref.parameters, ref.owners, integral_device=ref.integral_device)
 
     def track(self, start, target, *, initial_guess=None, **controls):
         """Track evGW along a straight segment in Bohr, matching moving AO frames."""

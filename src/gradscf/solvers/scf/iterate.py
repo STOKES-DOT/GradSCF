@@ -41,9 +41,33 @@ def _pack_error(error):
     return error.reshape(-1)
 
 
+def _seed_loop(step, initial, limit):
+    """Exit a stopped numerical SCF without traversing the entire scan tail.
+
+    Keep one padding step for the existing best-RMS tie rule. Repeating
+    that last record reconstructs every remaining scalar history entry.
+    """
+    zeros = jnp.zeros(limit, initial.metrics.density_rms.dtype)
+    history = SCFHistory(zeros, zeros, zeros, jnp.zeros(limit, bool), ())
+
+    def body(data):
+        i, state, buffers = data
+        state, row = step(state, None)
+        buffers = jax.tree.map(lambda xs, x: xs.at[i].set(x), buffers, row)
+        return i+1, state, buffers
+
+    def pending(data):
+        i, state, _ = data
+        return (i < limit) & (i <= state.cycles)
+
+    count, state, history = jax.lax.while_loop(pending, body, (initial.cycles, initial, history))
+    index = jnp.minimum(jnp.arange(limit), count-1)
+    return state, jax.tree.map(lambda xs: xs[index], history)
+
+
 def solve_scf(initial_state, *, evaluate, diagonalize, density_from_coeff,
               diis_error, orbital_gradient, config=None, shift_fock=None,
-              initial_last_fock=None, energy_change=None, prepare=None):
+              initial_last_fock=None, energy_change=None, prepare=None, _numerical_seed=False):
     """Converge a matrix fixed point with DIIS, preserving explicit AD.
 
     ``evaluate(D,C,eps,previous)`` returns ``(energy,raw_fock,aux)``; previous
@@ -176,7 +200,11 @@ def solve_scf(initial_state, *, evaluate, diagonalize, density_from_coeff,
         return current, SCFHistory(rms, delta, current.metrics.gradient, current.converged,
                                    iterates, energy)
 
-    final, history = jax.lax.scan(step, initial, xs=None, length=cfg.max_cycle)
+    if _numerical_seed and not (cfg.store_iterates or cfg.record_energy):
+        # This route is only for guesses whose inputs and outputs are stopped.
+        final, history = _seed_loop(step, initial, cfg.max_cycle)
+    else:
+        final, history = jax.lax.scan(step, initial, xs=None, length=cfg.max_cycle)
     # A wholly invalid history must expose the failed iterate, not the seed.
     valid_best = jnp.isfinite(final.best_rms)
     best = jax.lax.cond(valid_best, lambda _: final.best_state, lambda _: final.state, operand=None)

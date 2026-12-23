@@ -47,13 +47,15 @@ def _unrestricted_reference(state, inputs, nocc):
     return UnrestrictedMolecule(
         ao=inputs["ao"], ao_deriv1=inputs["ao_deriv1"], grid_ao=inputs.get("grid_ao"),
         grid=QuadratureGrid(inputs["grid_weights"]), dipole_integrals=None,
-        rep_tensor=jnp.zeros(0, dtype=c.dtype), direct_basis=inputs["direct_basis"],
+        rep_tensor=inputs["eri"] if inputs["eri"] is not None else jnp.zeros(0, dtype=c.dtype),
+        direct_basis=inputs.get("direct_basis"),
         mo_coeff=c, mo_occ=state.mo_occ, mo_energy=jnp.einsum("spi,spi->si", c, f @ c),
         rdm1=state.density_matrix, h1e=inputs["hcore"], nuclear_repulsion=inputs["nuclear_repulsion"],
         overlap_matrix=inputs["overlap"], nocc_alpha=nocc[0], nocc_beta=nocc[1], fock_matrix=f)
 
 
-def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forward="reference"):
+def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forward="reference",
+                integral_cache="none"):
     """Local spin-conserving singles or RPA coupling at a stationary HF/KS geometry.
 
     Supply a real RHF/RKS (singlet) or UHF/UKS reference with full or
@@ -68,7 +70,8 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forwa
     if forward not in ("reference", "scf"):
         raise ValueError("NAC requires forward='reference' or 'scf'")
     model, nocc, functional, options = _td_model(mf, gradient_tolerance, max_memory, forward=forward)
-    cross = _cross_overlap_fn(model.plan.topology, model.parameters, model.owners)
+    model = model._with_integral_cache(integral_cache)
+    cross = _cross_overlap_fn(model.plan.topology, model.parameters, model.owners, integral_device=model.integral_device)
     unrestricted = model.unrestricted
     basis = OrbitalBasis(cross, nocc, singlet=None if unrestricted else True)
 

@@ -131,12 +131,14 @@ class ProjectorResponse(NamedTuple):
     valid: object
 
 
-def prepare(source, *, forward="reference"):
+def prepare(source, *, forward="reference", integral_cache="none"):
     """Bind the physical model of a molecular CIS, TD or BSE calculation.
 
     The default uses a local SCF anchor. For CIS and TD sources,
     forward="scf" reconverges SCF at each input geometry.
     """
+    if integral_cache != "none" and forward != "scf":
+        raise ValueError("The integral cache requires a moving SCF reference")
     if isinstance(source, Problem):
         if forward != "reference":
             raise ValueError("An existing Problem owns its forward settings")
@@ -159,7 +161,7 @@ def prepare(source, *, forward="reference"):
         raise TypeError("Expected a NAC Problem, CIS, UCIS, TDA, TDDFT or BSE")
     from gradscf_tools.tddft_response import nac_problem
     problem = nac_problem(source.mf, tda=not isinstance(source, tdscf.TDDFT),
-                          max_memory=source.max_memory, forward=forward)
+                          max_memory=source.max_memory, forward=forward, integral_cache=integral_cache)
     if cis and problem.kind != "cis":
         raise ValueError("CIS requires an HF reference")
     return problem

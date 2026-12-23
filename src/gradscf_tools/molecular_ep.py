@@ -44,8 +44,15 @@ def align_fock(frame_overlap, energies, *, min_overlap=0.95):
     return (fock + fock.T) * .5, smallest
 
 
-def _cross_overlap_fn(topology, parameters, owners):
+def _cross_overlap_fn(topology, parameters, owners, *, integral_device="auto"):
     """Build one cross-geometry overlap map for a fixed primitive basis."""
+    if integral_device == "gpu":
+        from gradscf.integrals.backends.native.one_electron import cross_overlap
+
+        basis = integrals.make_plan(topology)
+        return jax.jit(lambda left, right: cross_overlap(
+            basis, parameters, left[owners], right[owners]))
+
     doubled = BasisTopology(topology.angular_momenta * 2, topology.primitive_counts * 2,
                             topology.contraction_counts * 2, topology.nuclear_charges,
                             topology.cart)

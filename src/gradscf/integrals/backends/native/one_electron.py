@@ -104,7 +104,7 @@ def _attraction(p, center, e, nuclei, charges, zeta=None):
     return -2*pi/p * jax.lax.fori_loop(0, batches, jax.checkpoint(block), 0.)
 
 
-def _pair(limit, alpha, beta, a, b, la, lb, nuclei, charges, origin, zeta):
+def _pair(limit, alpha, beta, a, b, la, lb, nuclei, charges, origin, zeta, overlap_only):
     p = alpha + beta
     center = a + beta/p * (b-a)
     inv = .5 / p
@@ -129,14 +129,16 @@ def _pair(limit, alpha, beta, a, b, la, lb, nuclei, charges, origin, zeta):
         rinv = _attraction(p, center, e, origin, charges, zeta)
         return (gaussian * rinv)[None]
     base = e[:, 0]
+    volume = (pi/p)**1.5
+    overlap = volume * jnp.prod(base)
+    if overlap_only:
+        return (gaussian * overlap)[None]
     # E0 for b raised by two. The two extra coefficients beyond degree
     # 2*limit are never needed for the kinetic or dipole integral.
     e1 = e[:, 1] if limit else jnp.zeros_like(base)
     e2 = e[:, 2] if limit else jnp.zeros_like(base)
     upper = ((center-b)**2 + inv)*base + 2*(center-b)*e1 + 2*e2
     area = jnp.roll(base, 1) * jnp.roll(base, -1)
-    volume = (pi/p)**1.5
-    overlap = volume * jnp.prod(base)
     kinetic = (beta*(2*lb.sum()+3)*overlap
                - volume*jnp.dot(2*beta**2*upper + .5*lb*(lb-1)*lowered, area))
     nuclear = _attraction(p, center, e, nuclei, charges)
@@ -148,7 +150,7 @@ def _pair(limit, alpha, beta, a, b, la, lb, nuclei, charges, origin, zeta):
 
 
 @lru_cache(maxsize=32)
-def _program(top, include_dipole):
+def _program(top, include_dipole, *, cross=False):
     from ...plan import make_plan
 
     plan = make_plan(top)
@@ -165,12 +167,15 @@ def _program(top, include_dipole):
     powers = rows[:, 4:7]
     angular = powers.sum(axis=1)
     scale = np.where(angular == 0, sqrt(1/(4*pi)), np.where(angular == 1, sqrt(3/(4*pi)), 1.))
-    count = len(primitive)*(len(primitive)+1)//2
+    count = len(primitive)**2 if cross else len(primitive)*(len(primitive)+1)//2
     tile = min(count, 1024)
 
     @jax.jit
-    def compute(env, nuclei, origin, zeta=None):
-        centers = env[rows[:, 0, None] + np.arange(3)]
+    def compute(env, nuclei, origin, zeta=None, *, frames=None):
+        if cross:
+            left, right = (centers[rows[:, 7]] for centers in frames)
+        else:
+            left = right = env[rows[:, 0, None] + np.arange(3)]
         prim = jnp.asarray(primitive)
         alpha = env[exponent]
         weight = env[coefficient] * jnp.asarray(scale)[prim]
@@ -180,29 +185,42 @@ def _program(top, include_dipole):
         def reduce_tile(index, result):
             t = index*tile + jnp.arange(tile)
             row = jnp.minimum(t, count-1)
-            i = jnp.floor((jnp.sqrt(8.*row+1.)-1.)*.5).astype(row.dtype)
-            j = row - i*(i+1)//2
+            if cross:
+                # Independent bra and ket frames need every ordered pair.
+                i, j = divmod(row, len(primitive))
+            else:
+                i = jnp.floor((jnp.sqrt(8.*row+1.)-1.)*.5).astype(row.dtype)
+                j = row - i*(i+1)//2
             a, b = prim[i], prim[j]
-            block = jax.vmap(partial(_pair, limit, nuclei=nuclei, charges=charges, origin=origin, zeta=zeta))(
-                alpha[i], alpha[j], centers[a], centers[b], xyz[a], xyz[b])
-            factor = weight[i]*weight[j] * jnp.where(i == j, .5, 1.)
+            pair = partial(_pair, limit, nuclei=nuclei, charges=charges, origin=origin,
+                           zeta=zeta, overlap_only=cross)
+            block = jax.vmap(pair)(alpha[i], alpha[j], left[a], right[b], xyz[a], xyz[b])
+            factor = weight[i]*weight[j]
+            if not cross:
+                factor *= jnp.where(i == j, .5, 1.)
             block = jnp.where((t < count)[:, None], block*factor[:, None], 0.)
             return result.at[:, a, b].add(block.T)
 
-        outputs = 1 if zeta is not None else 6 if include_dipole else 3
+        outputs = 1 if cross or zeta is not None else 6 if include_dipole else 3
         shape = (outputs, len(rows), len(rows))
         # Retain neither per-pair moments nor a pair-by-nucleus tape in VJP.
         lower = jax.lax.fori_loop(0, (count+tile-1)//tile, jax.checkpoint(reduce_tile),
                                   jnp.zeros(shape, env.dtype))
-        matrices = lower + lower.transpose(0, 2, 1)
+        matrices = lower if cross else lower + lower.transpose(0, 2, 1)
         if not top.cart and limit > 1:
             transform = cartesian_to_spherical(top)
             matrices = transform.T @ matrices @ transform
-        if zeta is not None:
+        if cross or zeta is not None:
             return matrices[0]
         return matrices[0], matrices[1], matrices[2], matrices[3:] if include_dipole else None
 
     return compute
+
+
+def cross_overlap(plan, parameters, left, right):
+    """Ordered AO overlap for two sets of shell centers in the same basis."""
+    env = plan.pack(parameters)[2]
+    return _program(plan.topology, False, cross=True)(env, None, None, frames=(left, right))
 
 
 def rinv(plan, parameters, origin, width, *, weighted=None):

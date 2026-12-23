@@ -206,6 +206,38 @@ Check the validity mask, energies, populations and hop records with the same
 random key. Eigenvector signs can differ. Standalone `live.evaluate(q)` always
 returns the complete gradient tensor and honors `batch_size`.
 
+### Small GPU systems
+
+For a fixed primitive basis and a moving geometry, the strict GPU path
+computes the ordered cross-geometry overlap directly from the two sets
+of shell centers. Its derivative moves the ket in the local connection.
+The numerical orbital guess and Davidson solve can stop when converged.
+Explicit differentiation through iterations retains the bounded scan.
+For up to eight real HF orbital rotations, the moving GPU reference uses
+a direct solve of the current orbital Jacobian when the memory budget
+permits. Both tangent and transpose solutions must pass the original
+linear residual check. Larger problems keep the iterative response.
+
+~~~python
+from gradscf import ci, dynamic, scf
+
+mf = scf.RHF(mol, execution_device="gpu", strict_gpu=True,
+             jk_backend="direct", direct_scf_tol=0., init_guess="hcore").run()
+live = dynamic.molecular(ci.CIS(mf), states=(0, 1, 2), integral_cache="auto")
+~~~
+
+The default `integral_cache="none"` retains direct J/K. With `"auto"`,
+eligible moving RHF/UHF references reuse a full, unscreened FP64 AO ERI
+tile across SCF, orbital response and excitation calculations at **one**
+geometry. The CUDA slab kernel recomputes it at each new geometry and
+provides its coordinate derivatives. No integral values cross time steps.
+The tile is limited to 128 KiB, with a separate workspace check. It requires
+a strict GPU reference, `forward="scf"`, zero screening and a supported
+Cartesian s–g shell layout (including equivalent spherical s/p bases).
+Unsupported layouts, larger windows, CPU and hybrid execution retain
+the original integral route. A moving GW model keeps its own post-SCF
+auxiliary basis and screening policy.
+
 ### Screening in a moving RI basis
 
 For direct RI-BSE the trajectory can retain one numerical inverse of the

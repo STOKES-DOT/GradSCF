@@ -14,7 +14,7 @@ from .davidson import (
     _davidson_search_nroots, _davidson_max_subspace,
     _residual_tol_with_dtype_slack, _all_roots_converged, _matmul,
     _safe_preconditioner_denominator, _resolve_symmetric_linear_operator,
-    _davidson_lowest_symmetric,
+    _davidson_lowest_symmetric, _run_davidson,
 )
 
 DEFAULT_RPA_TOL = 1e-5
@@ -58,6 +58,7 @@ def _davidson_lowest_tdhf(
     initial_guess_count: int | None = None,
     workload_callback: Callable[[dict], None] | None = None,
     reuse_linear_action: bool = False,
+    _early_exit=False,
 ) -> tuple[Array, Array, Array, Array]:
     """Real structured Davidson for stable TDHF/TDDFT problems in JAX.
 
@@ -544,9 +545,7 @@ def _davidson_lowest_tdhf(
 
         return jax.lax.cond(done_cur, lambda s: s, do_iteration, state)
 
-    final_state = jax.lax.fori_loop(
-        0,
-        int(max_iter),
+    final_state = _run_davidson(
         _step,
         (
             v_basis,
@@ -562,6 +561,8 @@ def _davidson_lowest_tdhf(
             converged0,
             done0,
         ),
+        max_iter,
+        early_exit=_early_exit,
     )
     (
         _v_basis,
@@ -640,6 +641,7 @@ def implicit_differential_davidson_lowest_tdhf(
         initial_guess_count=initial_guess_count,
         workload_callback=workload,
         reuse_linear_action=reuse_linear_action,
+        _early_exit=True,
     )
     x_vecs = jax.lax.stop_gradient(x_vecs)
     y_vecs = jax.lax.stop_gradient(y_vecs)

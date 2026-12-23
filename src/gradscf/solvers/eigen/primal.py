@@ -139,6 +139,7 @@ def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
             return_basis=config.value_min is not None,
             workload_callback=workload,
             _progress=_progress,
+            _early_exit=True,
         )
         if config.value_min is None:
             _, x, _ = numerical

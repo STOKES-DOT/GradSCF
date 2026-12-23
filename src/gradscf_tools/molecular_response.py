@@ -161,6 +161,7 @@ class MolecularEnergy:
                 self.scf_inverse = tuple(int(i) for i in np.argsort(self.scf_order))
         if self.kind != "HF" or forward == "scf":
             self.scf_config = replace(mf._config(), jk_backend=jk_backend,
+                                      _numerical_seed=forward == "scf",
                                       direct_scf_tol=self.direct_scf_tol)
             if self.restricted_open and forward == "scf":
                 # The RO seed must satisfy the downstream stationarity gate.
@@ -184,6 +185,46 @@ class MolecularEnergy:
         if np.max(distances[np.arange(len(owners)), owners]) > 1e-12:
             raise ValueError("Every basis center must belong to a molecular atom.")
         return owners
+
+    _cache_tile = False
+
+    def _with_integral_cache(self, policy):
+        """Return a private plan for one small, unscreened CUDA tile per geometry."""
+        if policy not in ("none", "auto"):
+            raise ValueError("integral_cache must be 'none' or 'auto'")
+        if (policy == "none" or self.integral_device != "gpu" or self.forward != "scf"
+                or self.jk_backend != "direct" or self.direct_scf_tol != 0.
+                or self.kind != "HF" or self.rsh is not None or self.restricted_open):
+            return self
+        from copy import copy
+        from gradscf.integrals._native import register_integrals
+        from gradscf.integrals.backends.native.autodiff.libintx_slab import supports_slab
+        top = self.plan.topology
+        n = top.nao
+        # One FP64 tile and four copies' worth of AD/scratch headroom.
+        size = 8*n**4
+        if (size > 128*1024 or not top.cart or max(top.angular_momenta) > 4
+                or not supports_slab(n, (n,)*4)
+                or not hasattr(register_integrals(), "GradSCFLibintXSlabCUDA")):
+            return self
+        if self.max_memory is not None:
+            resident = self.reserved_bytes + tree_storage_bytes(self._memory_inputs())
+            if 5*size > workspace_bytes(self.max_memory, resident_bytes=resident)//8:
+                return self
+        model = copy(self)
+        model._cache_tile = True
+        model.scf_config = replace(self.scf_config, jk_backend="full")
+        return model
+
+    def _geometry_tile(self, moving):
+        """The fixed primitive environment and the live coordinates stay separate."""
+        from gradscf.integrals.backends.native.autodiff.geometry import evaluate_eri_slab
+        plan = self.plan
+        coords = jnp.concatenate((moving.nuclear_coords, moving.centers))
+        bounds = jnp.asarray([0, len(plan.bas)]*4, dtype=jnp.int32)
+        return evaluate_eri_slab(plan.atm, plan.bas, plan.pack(self.parameters)[2],
+                                 coords, bounds, (plan.topology.nao,)*4,
+                                 cart=plan.topology.cart, integral_device=self.integral_device)
 
     def _position_integrals(self, moving):
         origin = jnp.zeros(3, dtype=moving.nuclear_coords.dtype)
@@ -230,7 +271,9 @@ class MolecularEnergy:
             required = 8*(6*nao**2+(3*nao**2 if has_field else 0)
                           +(nao**4 if self.jk_backend == 'full' else 0))
             required += self.parameters.centers.size*8
-            if self.jk_backend == 'direct':
+            if self._cache_tile:
+                required += 5*8*nao**4
+            elif self.jk_backend == 'direct':
                 from gradscf.integrals.backends.native.jk import NativeDirectBasis
                 from gradscf.scf.orbital_optimization import _native_workspace
                 required += _native_workspace(NativeDirectBasis(self.plan, None),
@@ -253,7 +296,9 @@ class MolecularEnergy:
             else:
                 overlap = self.plan.evaluate("overlap", moving)
                 hcore = self.plan.evaluate("kinetic", moving) + self.plan.evaluate("nuclear", moving)
-            if self.jk_backend == "direct":
+            if self._cache_tile:
+                eri = self._geometry_tile(moving)
+            elif self.jk_backend == "direct":
                 from gradscf.integrals.backends.native.jk import NativeDirectBasis
                 eri = None
                 extra = dict(direct_basis=NativeDirectBasis(self.plan, moving, integral_device=self.integral_device))
@@ -360,6 +405,8 @@ class MolecularEnergy:
                 reserved_bytes=self.reserved_bytes+tree_storage_bytes(
                     self._memory_inputs(), coordinates, field, potential, solution, seed,
                     exclude=(inputs, coefficients, self.occupations)))
+        if self.forward == "scf" and self.integral_device == "gpu" and self.jk_backend == "direct":
+            options["_moving_scf"] = True
         if orbital_cholesky is not None:
             if self.unrestricted or self.forward != "reference":
                 raise ValueError("An orbital factor requires a restricted stationary reference.")
