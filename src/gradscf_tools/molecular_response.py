@@ -27,6 +27,7 @@ class _ElectronicSeed(NamedTuple):
     valid: jax.Array
     qp_energy: jax.Array | None = None
     mf_energy: jax.Array | None = None
+    screening: tuple[jax.Array, jax.Array] | None = None
 
     @classmethod
     def capture(cls, coordinates, coefficients, valid, qp_energy=None, mf_energy=None):

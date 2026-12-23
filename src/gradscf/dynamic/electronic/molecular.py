@@ -164,7 +164,8 @@ class MolecularModel:
 
 
 def molecular(source, *, states, solver=None, gap_tol=1.e-8, batch_size=None,
-              config=None, occupied=None, virtual=None, warm_start=True, response="active"):
+              config=None, occupied=None, virtual=None, warm_start=True, response="active",
+              reuse_screening=None):
     """Bind a converged CIS, TD or molecular GW source to a moving geometry.
 
     State 0 denotes the SCF reference, allowed for singles. Positive labels
@@ -177,17 +178,24 @@ def molecular(source, *, states, solver=None, gap_tol=1.e-8, batch_size=None,
     response="active" contracts only the gradients needed by each step.
     Use response="full" for the complete gradient tensor at every point.
     Standalone evaluate always returns all entries, batched by batch_size.
+    For direct RI-BSE, reuse_screening=None chooses narrow windows by size.
+    False disables the auxiliary predictor independently of orbital reuse.
     """
     from gradscf_tools.gw_response import MolecularGW
 
+    if reuse_screening is not None and not isinstance(reuse_screening, bool):
+        raise ValueError("reuse_screening must be a boolean or None")
+    if reuse_screening and not warm_start:
+        raise ValueError("reuse_screening requires warm_start")
     if isinstance(source, MolecularGW):
         if source.reference.forward == "reference":
             raise ValueError("Use forward='scf' or 'minimize' to relax each GW reference")
         if config is None:
             raise ValueError("MolecularGW requires an explicit BSEConfig")
-        problem = source.nac_problem(config=config, occupied=occupied, virtual=virtual)
+        problem = source.nac_problem(config=config, occupied=occupied, virtual=virtual,
+                                     reuse_screening=reuse_screening if warm_start else False)
     else:
-        if any(x is not None for x in (config, occupied, virtual)):
+        if reuse_screening or any(x is not None for x in (config, occupied, virtual)):
             raise ValueError("BSE settings require a moving MolecularGW source")
         problem = nac.prepare(source, forward="scf")
     labels = nac._selection(states, problem, gap_tol)

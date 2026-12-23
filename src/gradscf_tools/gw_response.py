@@ -64,6 +64,28 @@ def _qp_guess(seed, levels, overlap, nocc, windows):
     return jax.lax.stop_gradient(jnp.where(ok & (occupation_gap(guess, nocc) > 0), guess, levels))
 
 
+def _screening_anchor(state, coordinates, previous):
+    """Stop the numerical inverse and refresh it after accumulated nuclear motion."""
+    from jax.scipy.linalg import cho_solve
+    coords = jax.lax.stop_gradient(coordinates)
+
+    def build():
+        lower = state.numerical_factor()
+        eye = jnp.eye(state.naux, dtype=lower.dtype)
+        return coords, cho_solve((lower, True), eye)
+
+    if previous is None:
+        return build()
+    origin, inverse = previous
+    # This threshold (bohr) controls cost only. Each solve independently
+    # checks the current dielectric, including the differentiated RHS.
+    displacement = jnp.max(jnp.linalg.norm(coords-origin, axis=-1))
+    refresh = ~(displacement <= .025) | ~jnp.all(jnp.isfinite(inverse))
+    # Do not speculatively rebuild every anchor when vmap batches the paths.
+    return jax.lax.while_loop(lambda s: s[0], lambda _: (False, build()),
+                              (refresh, previous))[1]
+
+
 class MolecularGW:
     """Real RHF/RKS or UHF/UKS molecular GW, with moving native inputs.
 
@@ -332,6 +354,11 @@ class MolecularGW:
             raise ValueError("initial_guess requires evGW or evGW0")
         common, reference_valid, factors, e0 = self._prepare(coordinates, with_energy=True, seed=previous)
         previous_overlap = None
+        if (previous is not None and previous.screening is not None and
+                self.frequency != "poles" and self.method in {"evgw0", "evgw", "g0w0"}):
+            data = common["_preparation"]
+            if data["plan"].ri_panel_size:
+                common["_preparation"] = dict(data, ri_inverse=previous.screening[1])
         if self.continuation_steps:
             common.update(continuation_steps=self.continuation_steps,
                           continuation_method=self.continuation_method,
@@ -510,7 +537,7 @@ class MolecularGW:
         return result, response, dipole, space
 
     def nac_problem(self, *, config, occupied=None, virtual=None, initial_guess=None,
-                    _reference_qp=None):
+                    _reference_qp=None, reuse_screening=False):
         """Static BSE mode couplings in the moving GW orbital frame (bohr).
 
         The NAC solver controls root selection. The BSE config specifies the
@@ -518,6 +545,9 @@ class MolecularGW:
         spectra as in optical(). The bra frame is held fixed locally, so the
         orbital connection is first order and follows one smooth QP branch.
         Spin-conserving unrestricted calculations require RI and singlet=None.
+        For moving direct RI, reuse_screening carries only a numerical inverse.
+        Narrow optical windows use checked static refinement. Retarded CD can
+        also consume that inverse when its auxiliary panel route is selected.
         Only singlet TDA defines the reference-to-excited singles coupling.
         """
         from gradscf.bse.response import _build_operators
@@ -533,10 +563,30 @@ class MolecularGW:
 
         moving = self.reference.forward != "reference"
         reuse_qp = self._can_seed_qp(initial_guess)
+        narrow = False
+        recycle = moving and self.auxiliary is not None and (
+            config.screening_config is None or config.screening_config.method == "direct")
+        if recycle:
+            q = self.auxiliary[0].auxiliary.nao
+            blocks = space.channels if self.unrestricted else (space,)
+            cols = sum(len(s.occupied)**2 + (0 if config.tda else s.size) for s in blocks)
+            narrow = all(len(s.occupied) <= min(len(s.virtual), config.block_size) and
+                         (config.tda or s.size <= config.block_size) for s in blocks if s.size)
+            # Keep at most one stopped matrix per trajectory. Only narrow
+            # blocks can amortize refinement against a direct factorization.
+            fits = 8*q*q <= min(32 << 20, self.max_memory*1.e6/32)
+            minimum = 192 if self._cpu_reference else 384
+            recycle = fits and (reuse_screening if reuse_screening is not None
+                                else narrow and q >= max(minimum, 32*cols))
+        if reuse_screening and not recycle:
+            raise ValueError("Screening reuse requires moving direct RI within the memory budget")
 
         def build(coordinates, seed=None):
             result, e0, frame, inputs = self._bse_inputs(coordinates, initial_guess, seed)
-            a, b, valid, _, _ = _build_operators(space=space, config=config, **inputs)
+            previous = seed.screening if recycle and seed is not None else None
+            predictor = previous[1] if previous is not None and narrow else None
+            a, b, valid, _, _, state = _build_operators(
+                space=space, config=config, numerical_inverse=predictor, **inputs)
             if _reference_qp is not None:
                 # Reject a different endpoint after rebuilding a live facade.
                 valid &= jnp.allclose(result.mo_energy, _reference_qp, atol=1.e-6, rtol=0.)
@@ -551,6 +601,9 @@ class MolecularGW:
             if moving:
                 next_seed = _ElectronicSeed.capture(coordinates, coeff, valid & result.converged,
                     result.mo_energy if reuse_qp else None, levels if reuse_qp else None)
+                if recycle:
+                    anchor = _screening_anchor(state, coordinates, previous)
+                    next_seed = next_seed._replace(screening=anchor)
             return Operators(a, b=b, transport=transport, valid=valid,
                              reference_energy=e0, orbitals=c, seed=next_seed,
                              previous_overlap=previous_overlap)

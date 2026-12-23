@@ -18,7 +18,7 @@ from .kernel import build_tda_operator, build_bse_operators
 
 def _build_operators(qp_energy, screening_energy, mo_factors, space, *, config,
                      mo_eri=None, screening_space=None, qp_computed_mask=None,
-                     qp_converged_mask=None):
+                     qp_converged_mask=None, numerical_inverse=None):
     """Build the checked static BSE actions independently of the spectral target."""
     cfg = config
     spin = isinstance(space, SpinBSESpace)
@@ -34,7 +34,7 @@ def _build_operators(qp_energy, screening_energy, mo_factors, space, *, config,
         raise NotImplementedError("Molecular BSE requires real collinear data")
     if not space.size:
         raise ValueError("Empty BSE excitation space")
-    b = None
+    b = state = None
     screen = (
         make_bse_space(space.nmo, space.nocc)
         if screening_space is None
@@ -70,7 +70,7 @@ def _build_operators(qp_energy, screening_energy, mo_factors, space, *, config,
         l = jnp.where(roundoff, (l + l.swapaxes(-1, -2)) * .5, l)
         state = build_static_screening(
             e, l, occupied=screen.occupied, virtual=screen.virtual, max_aux=cfg.max_aux,
-            config=cfg.screening_config
+            config=cfg.screening_config, numerical_inverse=numerical_inverse
         )
         screening_valid, min_gap = state.valid, state.min_gap
         if cfg.tda:
@@ -95,7 +95,7 @@ def _build_operators(qp_energy, screening_energy, mo_factors, space, *, config,
             for channel, entries in zip(channels, mask if spin else (mask,)):
                 selected = jnp.asarray(channel.occupied + channel.virtual, dtype=int)
                 valid &= jnp.all(entries[selected])
-    return op, b, valid, screening_valid, min_gap
+    return op, b, valid, screening_valid, min_gap, state
 
 
 def run_bse(
@@ -127,7 +127,7 @@ def run_bse(
         raise ValueError("Invalid BSE root count or empty excitation space")
     if cfg.solver == "dense" and space.size > cfg.max_dense:
         raise ValueError("BSE dense oracle exceeds max_dense")
-    op, b, valid, screening_valid, min_gap = _build_operators(
+    op, b, valid, screening_valid, min_gap, _ = _build_operators(
         qp_energy, screening_energy, mo_factors, space, config=cfg, mo_eri=mo_eri,
         screening_space=screening_space, qp_computed_mask=qp_computed_mask,
         qp_converged_mask=qp_converged_mask,

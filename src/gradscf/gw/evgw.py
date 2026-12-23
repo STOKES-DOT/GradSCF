@@ -700,7 +700,8 @@ def evgw_cd_restricted(
             # reference frame. Preserve its parameter and geometry response.
             from ._ri_panel import choose_panel, prepare_ri_panel
             channels = ((pair, data["vertices"]["b_ov"], 2.),)
-            panel = prepare_ri_panel(channels, 0. if data["plan"].spectral_width else eta)
+            panel = prepare_ri_panel(channels, 0. if data["plan"].spectral_width else eta,
+                                     inverse=data.get("ri_inverse"))
             data["fixed_ri"] = choose_panel(panel, data["plan"], len(orbs)*len(gi))
     inverse = None
     response_bytes = 0
@@ -872,7 +873,8 @@ def evgw_cd_unrestricted(
             from ._ri_panel import choose_panel, prepare_ri_panel
             channels = tuple((e, v["b_ov"], 1.) for e, v in zip(
                 inputs["mo_energy"], preparation["vertices"]))
-            panel = prepare_ri_panel(channels, 0. if plan.spectral_width else eta)
+            panel = prepare_ri_panel(channels, 0. if plan.spectral_width else eta,
+                                     inverse=preparation.get("ri_inverse"))
             inputs["_preparation"]["fixed_ri"] = choose_panel(
                 panel, plan, 2*len(inputs["orbs"])*e0.shape[-1])
 
