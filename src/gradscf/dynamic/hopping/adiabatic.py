@@ -41,13 +41,18 @@ def propagate(model, q0, q1, left, right, c, dt, substeps, gap_tol):
     return a, ok & aligned
 
 
-def interpolate(left, right, overlap, velocity, c, dt, substeps, gap_tol, min_overlap):
+def interpolate(left, right, overlap, velocity, c, dt, substeps, gap_tol, min_overlap, *,
+                projected=None):
     """Reuse molecular endpoint derivatives, in the left electronic gauge."""
+    if projected is None:
+        projected = left.gradient @ velocity, right.gradient @ velocity
+    outgoing, incoming = projected
     dots = jnp.diag(overlap)
     signs = jnp.where(dots < 0, -1., 1.)
-    h0 = _generator(left.energies, left.gradient @ velocity, gap_tol)
-    h1 = _generator(right.energies, right.gradient @ velocity, gap_tol)
+    h0 = _generator(left.energies, outgoing, gap_tol)
+    h1 = _generator(right.energies, incoming, gap_tol)
     h1 = signs[:, None] * h1 * signs[None, :]
 
     final = interpolate_unitary(h0, h1, c, dt, substeps)
-    return _phase(signs, final), jnp.all(abs(dots) >= min_overlap)
+    valid = jnp.all(jnp.isfinite(outgoing)) & jnp.all(jnp.isfinite(incoming))
+    return _phase(signs, final), valid & jnp.all(abs(dots) >= min_overlap)

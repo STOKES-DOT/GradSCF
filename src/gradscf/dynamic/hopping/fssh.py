@@ -10,7 +10,8 @@ import numpy as np
 from jaxtyping import Array
 
 from ..models._arrays import real_array
-from ..electronic import Surface
+from ..electronic import MolecularModel, Surface
+from ..electronic.molecular import _Point
 from ..tracking import polar_overlap
 from ..sampling import sample_states
 from .decoherence import energy_decoherence
@@ -56,7 +57,9 @@ class _State(NamedTuple):
     active: Array
     c: Array
     frame: Frame | Surface
-    forces: Array
+    force: Array
+    seed: object
+    outgoing: Array | None
     energy: Array
     valid: Array
 
@@ -96,43 +99,57 @@ def rescale(momentum, mass, direction, delta):
     return jnp.where(possible, momentum + shift*n, momentum), possible
 
 
-def _surfaces(model, q):
+def _surfaces(model, q, previous=None):
+    if isinstance(model, MolecularModel):
+        return model._point(q, previous)
     if hasattr(model, "evaluate"):
         frame = model.evaluate(q)
-        ids = jnp.arange(frame.energies.size)
-        return frame, -frame.gradient[ids, ids]
+        overlap = None if previous is None else model.overlap(previous.q, previous.frame, q, frame)
+        return _Point(frame, None, overlap, lambda i, j: frame.gradient[i, j],
+                      lambda v: frame.gradient @ v)
     h, pull = jax.vjp(model.hamiltonian, q)
     frame = eigenframe(h)
-    # Hellmann-Feynman forces, reused on the next nuclear step.
-    forces = -jax.vmap(lambda u: pull(jnp.outer(u, u))[0])(frame.vectors.T)
-    return frame, forces
+    def pair(i, j):
+        return pull(jnp.outer(frame.vectors[:, i], frame.vectors[:, j]))[0]
+    return _Point(frame, None, None, pair, None)
 
 
-def _state(q, p, a, c, frame, forces, mass, gap_tol, valid):
+def _state(q, p, a, c, point, force, mass, dt, method, gap_tol, valid, more):
+    frame = point.frame
     energy = frame.energies[a] + .5*jnp.dot(p, p/mass)
+    outgoing = None
     if isinstance(frame, Surface):
         valid &= frame.valid
+        if method == "adiabatic" and frame.gradient is None:
+            # The next Verlet drift is fixed after the hop and second kick.
+            # Project now so that no electronic tape crosses the step boundary.
+            next_q = q + dt*(p + .5*dt*force)/mass
+            outgoing = jax.lax.cond(
+                more & valid, lambda: point.along((next_q-q)/dt),
+                lambda: jnp.full((c.size, c.size), jnp.nan, q.dtype))
     ok = (valid & jnp.all(jnp.diff(frame.energies) > gap_tol) & jnp.isfinite(energy)
-          & jnp.all(jnp.isfinite(c)) & jnp.all(jnp.isfinite(forces)))
-    return _State(q, p, a, c, frame, forces, energy, ok)
+          & jnp.all(jnp.isfinite(c)) & jnp.all(jnp.isfinite(force)))
+    return _State(q, p, a, c, frame, force, point.seed, outgoing, energy, ok)
 
 
-def _transition(model, state, q, frame, dt, method, substeps, gap_tol, min_overlap):
-    left, c = state.frame, state.c
+def _transition(model, state, q, point, dt, method, substeps, gap_tol, min_overlap):
+    left, frame, c = state.frame, point.frame, state.c
     n = c.size
     # A two-state net loss fixes the only target. Larger spaces need the
     # signed propagator to resolve simultaneous incoming and outgoing flow.
     initial = c if n == 2 else jnp.eye(n, dtype=c.dtype)
     minimum = jnp.asarray(1., q.dtype)
     if isinstance(frame, Surface):
-        overlap = model.overlap(state.q, left, q, frame)
+        overlap = point.overlap
         link = polar_overlap(overlap, min_overlap=min_overlap)
         minimum = link.minimum
         if method == "local":
             u, ok = local.transport(left, frame, link.rotation, initial, dt, substeps)
         else:
-            u, ok = adiabatic.interpolate(left, frame, overlap, (q-state.q)/dt,
-                                          initial, dt, substeps, gap_tol, min_overlap)
+            velocity = (q-state.q)/dt
+            projected = None if state.outgoing is None else (state.outgoing, point.along(velocity))
+            u, ok = adiabatic.interpolate(left, frame, overlap, velocity, initial, dt, substeps,
+                                          gap_tol, min_overlap, projected=projected)
         ok &= link.valid & frame.valid
     else:
         propagate = adiabatic.propagate if method == "adiabatic" else local.propagate
@@ -151,35 +168,62 @@ def _transition(model, state, q, frame, dt, method, substeps, gap_tol, min_overl
     return new, probabilities, minimum, ok
 
 
-def _step(model, mass, dt, method, substeps, gap_tol, min_overlap, decoherence, state, draw):
-    # Velocity Verlet on the original surface, switching at the endpoint.
+def _finish_step(point, half, mass, dt, active, target, attempt, more=True):
+    """One shared pullback site, executed once, twice or three times.
+
+    First finish Verlet on the old surface. Only a proposed hop needs its
+    coupling direction. Only an accepted hop needs the new surface force.
+    """
+    def needed(data):
+        stage, _, _, switched, valid = data
+        return valid & ((stage == 0) | ((stage == 1) & attempt) | ((stage == 2) & switched & more))
+
+    def respond(data):
+        stage, p, force, switched, valid = data
+        # A batched while loop runs until the last live lane finishes. In
+        # dormant lanes repeat a known diagonal, never a speculative pair.
+        live = needed(data)
+        i = jnp.where((stage == 2) & live, target, active)
+        j = jnp.where((stage == 1) & live, target, i)
+        g = point.pair(i, j)
+
+        def adjust():
+            energies = point.frame.energies
+            return rescale(p, mass, g, energies[target]-energies[active])
+
+        p, switched = jax.lax.cond(stage == 1, adjust, lambda: (
+            jnp.where(stage == 0, half-.5*dt*g, p), switched))
+        force = jnp.where(stage == 1, force, -g)
+        return stage+1, p, force, switched, valid & jnp.all(jnp.isfinite(g))
+
+    initial = (0, half, jnp.zeros_like(half), False, True)
+    _, p, force, switched, valid = jax.lax.while_loop(needed, respond, initial)
+    return p, force, switched & valid, valid
+
+
+def _step(model, mass, dt, method, substeps, gap_tol, min_overlap, decoherence, state, draw, more):
+    # The propagator uses the drift velocity, independent of the second kick.
     a = state.active
-    half = state.p + .5*dt*state.forces[a]
+    half = state.p + .5*dt*state.force
     q = state.q + dt*half/mass
-    frame, forces = _surfaces(model, q)
-    p = half + .5*dt*forces[a]
+    point = _surfaces(model, q, state)
+    frame = point.frame
     c, probs, minimum, ok = _transition(
-        model, state, q, frame, dt, method, substeps, gap_tol, min_overlap)
+        model, state, q, point, dt, method, substeps, gap_tol, min_overlap)
     ok &= state.valid & jnp.all(jnp.diff(frame.energies) > gap_tol)
     passed = draw < jnp.cumsum(probs)
     attempt = ok & jnp.any(passed)
     target = jnp.argmax(passed).astype(a.dtype)
 
-    def adjust(_):
-        # The gap-weighted coupling is parallel to d_ab at resolved levels.
-        if isinstance(frame, Surface):
-            direction = frame.gradient[a, target]
-        else:
-            u = frame.vectors
-            direction = jax.grad(lambda r: u[:, a] @ model.hamiltonian(r) @ u[:, target])(q)
-        return rescale(p, mass, direction, frame.energies[target]-frame.energies[a])
-
-    p, switched = jax.lax.cond(attempt, adjust, lambda _: (p, jnp.asarray(False)), None)
+    p, force, switched, finite = _finish_step(point, half, mass, dt, a, target, attempt, more)
+    ok &= finite
+    attempt &= finite
+    probs = jnp.where(finite, probs, jnp.nan)
     a = jnp.where(switched, target, a)
     if decoherence is not None:
         c = energy_decoherence(c, frame.energies, a, .5*jnp.dot(p, p/mass), dt,
                                constant=decoherence)
-    new = _state(q, p, a, c, frame, forces, mass, gap_tol, ok)
+    new = _state(q, p, a, c, point, force, mass, dt, method, gap_tol, ok, more)
     return new, (probs, switched, attempt & ~switched, jnp.where(attempt, target, -1), minimum)
 
 
@@ -194,7 +238,7 @@ def _no_pathwise_gradient(primals, tangents):
 
 
 def _run(model, q, p, *, key, mass, dt, steps, initial_state, method, electronic_substeps,
-         gap_tol, min_overlap, decoherence, ensemble):
+         gap_tol, min_overlap, decoherence, ensemble, trajectory_batch_size=None, devices=None):
     if method not in ("adiabatic", "local"):
         raise ValueError("method must be 'adiabatic' or 'local'")
     if decoherence is not None and (isinstance(decoherence, bool) or not isfinite(decoherence)
@@ -227,68 +271,161 @@ def _run(model, q, p, *, key, mass, dt, steps, initial_state, method, electronic
         raise ValueError("mass must be positive")
 
     def start(position, momentum, label):
-        frame, forces = _surfaces(model, position)
-        n = frame.energies.size
+        point = _surfaces(model, position)
+        n = point.frame.energies.size
         if required > n or (mixed and required != n):
             raise ValueError("initial_state does not match the electronic window")
         a = jnp.maximum(label, 0)
         c = jax.nn.one_hot(a, n, dtype=jnp.complex128)
         valid = (label >= 0) & jnp.all((mass > 0) & jnp.isfinite(mass))
-        return _state(position, momentum, a, c, frame, forces, mass, gap_tol, valid)
-
-    # Avoid vmapping an entire molecular SCF or GW calculation.
-    def batch(fn, *args):
-        if not ensemble:
-            return fn(*args)
-        if hasattr(model, "evaluate"):
-            return jax.lax.map(lambda xs: fn(*xs), args)
-        return jax.vmap(fn)(*args)
-
-    initial = batch(start, q, p, labels)
-    n = initial.c.shape[-1]
-
-    def observe(state, events):
-        probabilities, switched, frustrated, target, minimum = events
-        if not ensemble:
-            return (state.q, state.p, state.active, state.c, state.energy,
-                    probabilities.sum(), switched, frustrated, state.valid,
-                    state.frame.energies, probabilities, target, minimum)
-        error = state.energy - initial.energy
-        pops = abs(state.c)**2
-        counts = jnp.mean(jax.nn.one_hot(state.active, n, dtype=q.dtype), axis=0)
-        valid = jnp.all(state.valid)
-        # An unresolved trajectory invalidates the whole ensemble estimate.
-        means = (counts, jnp.mean(pops, axis=0), jnp.mean(state.energy),
-                 jnp.sqrt(jnp.mean(error**2)), jnp.max(abs(error)),
-                 jnp.max(abs(jnp.sum(pops, axis=1)-1.)))
-        return (*[jnp.where(valid, x, jnp.nan) for x in means],
-                jnp.sum(switched), jnp.sum(frustrated), valid)
+        return _state(position, momentum, a, c, point, -point.pair(a, a),
+                      mass, dt, method, gap_tol, valid, steps > 0)
 
     propagate = partial(_step, model, mass, dt, method, electronic_substeps,
                         gap_tol, min_overlap, decoherence)
 
-    def one(s, draw):
+    def one(s, draw, more):
         if not isinstance(s.frame, Surface):
-            return propagate(s, draw)
+            return propagate(s, draw, more)
         # Never submit a geometry from a failed step to the next SCF solve.
-        def stopped(x, _):
+        def stopped(x, _, _more):
             events = (jnp.full_like(x.c.real, jnp.nan), False, False,
                       jnp.full_like(x.active, -1), jnp.full_like(x.energy, jnp.nan))
             return x, events
-        return jax.lax.cond(s.valid, propagate, stopped, s, draw)
+        return jax.lax.cond(s.valid, propagate, stopped, s, draw, more)
 
-    def advance(state, i):
-        draws = jax.random.uniform(jax.random.fold_in(key, i), initial.active.shape, dtype=q.dtype)
-        state, events = batch(one, state, draws)
-        return state, observe(state, events)
+    def history(qs, ps, states, offset):
+        molecular = hasattr(model, "evaluate")
+        parallel = ensemble and (not molecular or
+                                 (trajectory_batch_size is not None and len(qs) > 1))
+        if not ensemble:
+            initial = start(qs, ps, states)
+        elif parallel:
+            initial = jax.vmap(start)(qs, ps, states)
+        else:
+            initial = jax.lax.map(lambda xs: start(*xs), (qs, ps, states))
+        n = initial.c.shape[-1]
 
-    zeros = jnp.zeros_like(initial.active, dtype=bool)
-    first = observe(initial, (jnp.zeros_like(initial.c.real), zeros, zeros,
-                              jnp.full_like(initial.active, -1), jnp.ones_like(initial.energy)))
-    _, series = jax.lax.scan(advance, initial, jnp.arange(steps))
-    history = jax.tree.map(lambda x, xs: jnp.concatenate((x[None], xs)), first, series)
-    result = Ensemble if ensemble else Trajectory
-    return _sampled(result(dt*jnp.arange(steps+1), *history))
+        def observe(state, events):
+            probabilities, switched, frustrated, target, minimum = events
+            if not ensemble:
+                return (state.q, state.p, state.active, state.c, state.energy,
+                        probabilities.sum(), switched, frustrated, state.valid,
+                        state.frame.energies, probabilities, target, minimum)
+            # Partial sums can be combined without bias from a short final block.
+            error = state.energy - initial.energy
+            pops = abs(state.c)**2
+            counts = jnp.sum(jax.nn.one_hot(state.active, n, dtype=q.dtype), axis=0)
+            sums = (counts, pops.sum(axis=0), state.energy.sum(), jnp.sum(error**2),
+                    jnp.sum(switched), jnp.sum(frustrated))
+            maxima = (jnp.max(abs(error)), jnp.max(abs(pops.sum(axis=1)-1.)))
+            return sums, maxima, jnp.all(state.valid)
+
+        def advance(state, i):
+            # Keep the original global random stream, including mixed-state labels.
+            draws = jax.random.uniform(jax.random.fold_in(key, i), labels.shape, dtype=q.dtype)
+            if ensemble and len(qs) < len(q):
+                draws = jax.lax.dynamic_slice_in_dim(draws, offset, len(qs))
+            step = partial(one, more=i+1 < steps)
+            if not ensemble:
+                result = step(state, draws)
+            elif not molecular:
+                result = jax.vmap(step)(state, draws)
+            else:
+                def serial():
+                    return jax.lax.map(lambda xs: step(*xs), (state, draws))
+                if parallel:
+                    # vmap turns a mapped cond into select, which would run an
+                    # SCF on invalid lanes. Use scalar guards after a failure.
+                    fast = jax.vmap(partial(propagate, more=i+1 < steps))
+                    result = jax.lax.cond(jnp.all(state.valid), lambda: fast(state, draws), serial)
+                else:
+                    result = serial()
+            state, events = result
+            return state, observe(state, events)
+
+        zeros = jnp.zeros_like(initial.active, dtype=bool)
+        first = observe(initial, (jnp.zeros_like(initial.c.real), zeros, zeros,
+                                  jnp.full_like(initial.active, -1), jnp.ones_like(initial.energy)))
+        _, series = jax.lax.scan(advance, initial, jnp.arange(steps))
+        return jax.tree.map(lambda x, xs: jnp.concatenate((x[None], xs)), first, series)
+
+    time = dt*jnp.arange(steps+1)
+    if not ensemble:
+        return _sampled(Trajectory(time, *history(q, p, labels, 0)))
+    def local(qs, ps, states, offset):
+        if trajectory_batch_size is None or trajectory_batch_size >= len(qs):
+            return history(qs, ps, states, offset)
+        return _blocked(history, qs, ps, states, trajectory_batch_size, offset)
+
+    totals = (local(q, p, labels, 0) if devices is None else
+              _distributed(local, q, p, labels, devices))
+    (counts, pops, energy, square, hops, failed), (maximum, norm), valid = totals
+    means = (counts/len(q), pops/len(q), energy/len(q), jnp.sqrt(square/len(q)), maximum, norm)
+    # An unresolved trajectory invalidates the whole ensemble estimate.
+    masked = [jnp.where(valid[:, None] if x.ndim == 2 else valid, x, jnp.nan) for x in means]
+    return _sampled(Ensemble(time, *masked, hops, failed, valid))
+
+
+def _combine(left, right):
+    sums, maxima, valid = left
+    add, peak, ok = right
+    return jax.tree.map(jnp.add, sums, add), jax.tree.map(jnp.maximum, maxima, peak), valid & ok
+
+
+def _distributed(local, q, p, labels, devices):
+    """Partition entire paths on one host. Reduce only the final time series."""
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    devices = devices[:len(q)]
+    name = "trajectories"
+    mesh = Mesh(np.asarray(devices), (name,))
+    per_device, tail = divmod(len(q), len(devices))
+    split = per_device*len(devices)
+    inputs = (q, p, labels)
+    leftover = tuple(x[split:] for x in inputs)
+
+    def run(qs, ps, states):
+        rank = jax.lax.axis_index(name)
+        totals = local(qs, ps, states, rank*per_device)
+        if tail:
+            # A single real extra trajectory on each of the first tail devices.
+            # No padding, dummy SCF solves or collective inside a conditional.
+            def extra(value):
+                xs = (jax.lax.dynamic_slice_in_dim(x, rank, 1) for x in leftover)
+                return _combine(value, local(*xs, split+rank))
+            totals = jax.lax.cond(rank < tail, extra, lambda x: x, totals)
+
+        sums, maxima, valid = totals
+        return (jax.lax.psum(sums, name), jax.lax.pmax(maxima, name),
+                jax.lax.pmin(valid.astype(jnp.int32), name).astype(bool))
+
+    mapped = jax.shard_map(run, mesh=mesh, in_specs=(P(name),)*3, out_specs=P(),
+                           check_vma=False)
+    return mapped(*(x[:split] for x in inputs))
+
+
+def _blocked(history, q, p, labels, width, start):
+    """Only one block's electronic states and two reduced time series stay live."""
+    blocks, remainder = divmod(len(q), width)
+
+    def run(i):
+        offset = i*width
+        args = (jax.lax.dynamic_slice_in_dim(x, offset, width) for x in (q, p, labels))
+        return history(*args, start+offset)
+
+    def accumulate(i, totals):
+        return _combine(totals, run(i))
+
+    if remainder:
+        # No padding or dummy SCF evaluations.
+        offset = blocks*width
+        initial = history(q[offset:], p[offset:], labels[offset:], start+offset)
+    else:
+        sums, maxima, valid = jax.eval_shape(run, 0)
+        initial = (jax.tree.map(jnp.zeros_like, sums), jax.tree.map(jnp.zeros_like, maxima),
+                   jnp.ones_like(valid))
+    return jax.lax.fori_loop(0, blocks, accumulate, initial)
 
 
 def trajectory(model, position, momentum, *, key, mass, dt, steps, initial_state=1,
@@ -313,7 +450,8 @@ def trajectory(model, position, momentum, *, key, mass, dt, steps, initial_state
 
 
 def fssh(model, packet, *, key, ntraj, mass, dt, steps, initial_state=1,
-         method="adiabatic", electronic_substeps=1, gap_tol=1.e-10, min_overlap=.5, decoherence=None):
+         method="adiabatic", electronic_substeps=1, gap_tol=1.e-10, min_overlap=.5,
+         decoherence=None, trajectory_batch_size=None, devices=None):
     """Sample a nuclear packet and accumulate time series on device.
 
     An integer initial_state selects one energy index. A vector of normalized
@@ -322,9 +460,27 @@ def fssh(model, packet, *, key, ntraj, mass, dt, steps, initial_state=1,
     A common key and ntraj select matching initial conditions for both methods.
     The inter-state probability currents give one hop opportunity per nuclear
     step. Electronic substeps refine the unitary only. Check dt convergence.
+
+    Set trajectory_batch_size to limit the number of simultaneous trajectories
+    and opt into vectorized molecular propagation. The default processes
+    molecular queries sequentially and vectorizes fixed-basis models.
+    Pass devices=jax.local_devices(backend="gpu") to distribute whole
+    trajectories over local GPUs. The batch limit then applies per device.
     """
+    if devices is not None:
+        devices = tuple(devices)
+        if (not devices or not all(isinstance(d, jax.Device) and
+                d.process_index == jax.process_index() for d in devices)
+                or len(set(devices)) != len(devices)
+                or len({d.platform for d in devices}) != 1):
+            raise ValueError("devices must be distinct local JAX devices on one platform")
+    if trajectory_batch_size is not None and (
+            not isinstance(trajectory_batch_size, Integral) or isinstance(trajectory_batch_size, bool)
+            or trajectory_batch_size < 1):
+        raise ValueError("trajectory_batch_size must be a positive integer")
     sample_key, hop_key = jax.random.split(key)
     q, p = packet.sample(sample_key, ntraj)
     return _run(model, q, p, key=hop_key, mass=mass, dt=dt, steps=steps,
                 initial_state=initial_state, method=method, electronic_substeps=electronic_substeps,
-                gap_tol=gap_tol, min_overlap=min_overlap, decoherence=decoherence, ensemble=True)
+                gap_tol=gap_tol, min_overlap=min_overlap, decoherence=decoherence, ensemble=True,
+                trajectory_batch_size=trajectory_batch_size, devices=devices)

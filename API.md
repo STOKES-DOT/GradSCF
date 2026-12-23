@@ -552,6 +552,12 @@ The lower and upper surfaces use indices 0 and 1 within the pair. Choose
 FSSH is forward-only. The quantum reference supports smooth parameter AD.
 See the [H₃⁺ comparison](examples/dynamic/h3_hopping.py).
 
+Pass `devices=jax.local_devices(backend="gpu")` to `dynamic.fssh` to distribute
+a fixed total `ntraj` across the GPUs on one host. For molecular trajectories,
+start with `trajectory_batch_size=None` so each GPU evaluates one geometry
+at a time. See [multi-device ensembles](src/gradscf/dynamic/README.md#multi-device-ensembles)
+for random streams, memory use and a paired comparison.
+
 For [on-the-fly dynamics](examples/dynamic/h3_on_the_fly.py), supply a converged
 reference. The state labels follow NAC numbering, but initial_state and
 path.active index this list from zero. The following example starts on S₂
@@ -565,6 +571,17 @@ path = dynamic.trajectory(live, position, momentum, mass=masses, key=jax.random.
                           dt=.25, steps=40, method="local", initial_state=2)
 assert path.valid.all()
 ~~~
+
+By default, `dynamic.molecular` reuses numerical guesses between steps and
+computes forces and coupling directions on demand. For a cold comparison
+pass `warm_start=False, response="full"`. Direct J/K is preserved by default.
+For small unscreened GPU HF trajectories, `integral_cache="auto"` permits
+one full CUDA ERI tile per geometry. See [execution limits](src/gradscf/dynamic/README.md#small-gpu-systems).
+To isolate the effect of static RI
+screening reuse in GW/BSE, keep warm starts enabled and compare
+`reuse_screening=True` with `False`. Calling `live.evaluate(q)` directly
+always returns every gradient. See the [continuation and response
+rules](src/gradscf/dynamic/README.md#electronic-reuse-and-response).
 
 The module also includes `dynamic.tracking`, `dynamic.ThermalWigner` and
 `dynamic.ehrenfest` for differentiable mean-field dynamics on fixed-basis models.

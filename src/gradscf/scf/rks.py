@@ -79,6 +79,7 @@ class RKSConfig:
     max_memory: float = field(default=DEFAULT_MAX_MEMORY_MB, kw_only=True)
     execution_plan: ExecutionPlan | None = field(default=None, kw_only=True)
     record_history: bool = field(default=False, kw_only=True)
+    _numerical_seed: bool = field(default=False, kw_only=True, repr=False)
     cycle_observer: Callable | None = field(default=None, kw_only=True, repr=False)
     convergence_metric: Literal["energy_and_residual", "energy"] = "energy_and_residual"
 
@@ -692,6 +693,7 @@ def _run_rks_iterations(
         refresh_on_convergence=(direct_basis is not None and eri is None
                                 and eri_pair_matrix is None),
         store_iterates=False, prepare=prepare_xc, record_history=cfg.record_history,
+        _numerical_seed=cfg._numerical_seed,
     )
     return (*values[:8], values[-1] if cfg.record_history else {})
 

@@ -39,6 +39,9 @@ class Operators:
     # Optional live reference data, available from moving molecular adapters.
     reference_energy: object = None
     orbitals: object = None
+    # Numerical continuation only. The overlap is <MO(previous)|MO(current)>.
+    seed: object = None
+    previous_overlap: object = None
 
     def apply(self, z):
         if self.b is None:
@@ -82,6 +85,7 @@ class Problem:
     ground: bool = False
     first_order: bool = True
     basis: OrbitalBasis | None = None
+    build_seeded: Callable | None = None
 
     def __post_init__(self):
         if self.kind not in ("cis", "tda", "rpa"):
@@ -127,12 +131,14 @@ class ProjectorResponse(NamedTuple):
     valid: object
 
 
-def prepare(source, *, forward="reference"):
+def prepare(source, *, forward="reference", integral_cache="none"):
     """Bind the physical model of a molecular CIS, TD or BSE calculation.
 
     The default uses a local SCF anchor. For CIS and TD sources,
     forward="scf" reconverges SCF at each input geometry.
     """
+    if integral_cache != "none" and forward != "scf":
+        raise ValueError("The integral cache requires a moving SCF reference")
     if isinstance(source, Problem):
         if forward != "reference":
             raise ValueError("An existing Problem owns its forward settings")
@@ -155,7 +161,7 @@ def prepare(source, *, forward="reference"):
         raise TypeError("Expected a NAC Problem, CIS, UCIS, TDA, TDDFT or BSE")
     from gradscf_tools.tddft_response import nac_problem
     problem = nac_problem(source.mf, tda=not isinstance(source, tdscf.TDDFT),
-                          max_memory=source.max_memory, forward=forward)
+                          max_memory=source.max_memory, forward=forward, integral_cache=integral_cache)
     if cis and problem.kind != "cis":
         raise ValueError("CIS requires an HF reference")
     return problem
@@ -207,7 +213,7 @@ def _metric(z, full):
     return rpa_metric(z) if full else z
 
 
-def _solve(ops, nroots, solver, full, live):
+def _solve(ops, nroots, solver, full, live, *, initial_vectors=None):
     cfg = solver or EigenSolverConfig()
     if cfg.value_min is not None:
         raise ValueError("NAC state labels count from the lowest root")
@@ -222,11 +228,15 @@ def _solve(ops, nroots, solver, full, live):
     k = min(nroots+int(full), n)
     cfg = replace(cfg, nroots=k, gradient_mode=mode)
     if full:
-        out = solve_rpa(ops.a, ops.b, config=cfg, h_operator=ops.h)
+        out = solve_rpa(ops.a, ops.b, config=cfg, h_operator=ops.h,
+                        initial_vectors=initial_vectors)
         z = jnp.concatenate((out.x, out.y))[:, :nroots]
         e, residual = out.values, out.residual_norms
     else:
-        out = solve_hermitian(ops.a, config=cfg)
+        if initial_vectors is not None:
+            from ..solvers.eigen.primal import davidson_start
+            initial_vectors = davidson_start(as_operator(ops.a).diagonal, cfg, initial_vectors)
+        out = solve_hermitian(ops.a, config=cfg, initial_vectors=initial_vectors)
         z = out.vectors
         e, residual = out.raw_values, out.raw_residual_norms
     omega = out.values[:nroots]
@@ -311,7 +321,21 @@ def _reject_nested(primals, tangents):
     raise NotImplementedError("Nested NAC derivatives require a live frame (first_order=False)")
 
 
-def _derivative(problem, states, solver, direction, diagonal, batch_size, *, total=False):
+def _pull_rows(pullback, y, batch_size):
+    """Contract distinct entries against one shared electronic linearization."""
+    def one(index):
+        return pullback(jax.nn.one_hot(index, y.size, dtype=y.dtype))[0]
+    if y.size == 1:
+        return one(0)[None]
+    return jax.lax.map(one, jnp.arange(y.size), batch_size=batch_size)
+
+
+def _symmetric(size, rows, cols, values):
+    result = jnp.zeros((size, size) + values.shape[1:], dtype=values.dtype)
+    return result.at[rows, cols].set(values).at[cols, rows].set(values)
+
+
+def _derivative(problem, states, solver, direction, diagonal, batch_size):
     if batch_size is not None and (type(batch_size) is not int or batch_size < 1):
         raise ValueError("batch_size must be a positive integer")
     coords = jnp.asarray(problem.coordinates)
@@ -327,36 +351,19 @@ def _derivative(problem, states, solver, direction, diagonal, batch_size, *, tot
         if frame is None:
             frame = jax.tree.map(jax.lax.stop_gradient, _solve(ops, nroots, solver, full, False))
         h, valid = _project(ops, frame, states, full, diagonal=diagonal)
-        reference = None
-        if total:
-            # One linearization captures total energy gradients and weighted
-            # couplings in the same Ritz frame. Off-diagonal entries lose the
-            # scalar reference shift by orthogonality.
-            if ops.orbitals is None or ops.reference_energy is None or jnp.ndim(ops.reference_energy):
-                raise ValueError("Moving surfaces need orbitals and a scalar reference energy")
-            h += ops.reference_energy * jnp.eye(len(states), dtype=h.dtype)
-            reference = (ops.reference_energy, ops.orbitals)
-        return h[rows, cols], (frame, valid, reference)
+        return h[rows, cols], (frame, valid)
 
     if direction is not None:
         v = jnp.asarray(direction, dtype=coords.dtype)
         if v.shape != coords.shape:
             raise ValueError("direction must match coordinates")
-        _, values, (frame, valid, reference) = jax.jvp(elements, (coords,), (v,), has_aux=True)
+        _, values, (frame, valid) = jax.jvp(elements, (coords,), (v,), has_aux=True)
     else:
-        y, pullback, (frame, valid, reference) = jax.vjp(elements, coords, has_aux=True)
-        def one(index):
-            return pullback(jax.nn.one_hot(index, y.size, dtype=y.dtype))[0]
-        if y.size == 1:
-            values = one(0)[None]
-        else:
-            values = jax.lax.map(one, jnp.arange(y.size), batch_size=batch_size)
+        y, pullback, (frame, valid) = jax.vjp(elements, coords, has_aux=True)
+        values = _pull_rows(pullback, y, batch_size)
     if not live:
         values = _first_order(values)
-    shape = (len(states),)*2 + values.shape[1:]
-    result = jnp.zeros(shape, dtype=values.dtype)
-    result = result.at[rows, cols].set(values).at[cols, rows].set(values)
-    return result, frame, valid & frame.valid, reference
+    return _symmetric(len(states), rows, cols, values), frame, valid & frame.valid
 
 
 def _separation(frame, states, cluster, gap_tol):
@@ -385,7 +392,7 @@ def couplings(problem, *, states, solver=None, gap_tol=1e-8, direction=None, bat
     states = _selection(states, problem, gap_tol)
     if len(states) < 2:
         raise ValueError("Need at least two states")
-    weighted, frame, ok, _ = _derivative(problem, states, solver, direction, False, batch_size)
+    weighted, frame, ok = _derivative(problem, states, solver, direction, False, batch_size)
     e, isolated, _ = _separation(frame, states, False, gap_tol)
     gaps = e[None, :] - e[:, None]
     finite = jnp.all(jnp.isfinite(weighted), axis=tuple(range(2, weighted.ndim)))
@@ -419,7 +426,7 @@ def subspace(problem, *, states, solver=None, gap_tol=1e-8, direction=None, batc
     states = _selection(states, problem, gap_tol)
     if 0 in states or not problem.first_order:
         raise ValueError("Subspace derivatives require first-order excitation blocks")
-    matrix, frame, ok, _ = _derivative(problem, states, solver, direction, True, batch_size)
+    matrix, frame, ok = _derivative(problem, states, solver, direction, True, batch_size)
     _, isolated, gap = _separation(frame, states, True, gap_tol)
     valid = ok & jnp.all(isolated) & jnp.all(jnp.isfinite(matrix))
     return Subspace(jnp.where(valid, matrix, jnp.nan), gap,

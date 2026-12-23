@@ -243,12 +243,36 @@ def _brillouin_gradient(method, occupation_rows, coeff, density_from, evaluate, 
     return jnp.concatenate([block[pair] for block, pair in zip(gradient, pairs)])
 
 
+def _small_response_memory(residual, origin, inputs, memory):
+    """Budget both batched orbital actions before replacing a Krylov solve."""
+    if not memory:
+        return memory
+    from ..solvers.memory import plan_linear
+    from ..solvers.types import LinearSolverConfig
+
+    n = origin.size
+    # Trace shapes only. The direct solve applies the live orbital Jacobian
+    # (or its transpose) to n columns, with the same AO inputs in every lane.
+    action = lambda x: residual(x, inputs)
+    scratch = sum(jaxpr_temporary_bytes(jax.make_jaxpr(derivative(action))(origin))
+                  for derivative in (jax.jacfwd, jax.jacrev))
+    reserved = memory['reserved_bytes'] + tree_storage_bytes(inputs, origin) + origin.nbytes
+    scratch += memory['operator_min_bytes']
+    try:
+        plan_linear(n, origin.dtype, LinearSolverConfig(method='direct', max_dense=n),
+                    memory['max_memory'], resident_bytes=reserved + origin.nbytes,
+                    operator_min_bytes=scratch)
+    except ValueError:
+        return None  # Keep the original, independently budgeted GMRES route.
+    return dict(memory, reserved_bytes=reserved, operator_min_bytes=scratch)
+
+
 def _minimize(*, method, overlap, hcore, eri, nuclear_repulsion, ao, ao_deriv1,
               grid_weights, mo_coeff, mo_occ, xc_spec, collinear, max_iterations,
               gradient_tolerance, gradient_mode, differentiation, orthonormalize_initial,
               eri_lr=None, dispersion_energy=None, grid_ao=None,
               direct_basis=None, direct_scf_tol=0.0, direct_scf_workers=1,
-              max_memory=None, reserved_bytes=0, orbital_cholesky=None):
+              max_memory=None, reserved_bytes=0, orbital_cholesky=None, _moving_scf=False):
     maximum = None if max_memory is None else validate_memory_mb(max_memory)
     reserved = validate_reserved_bytes(reserved_bytes)
     sources = (overlap, hcore, eri, nuclear_repulsion, ao, ao_deriv1, grid_weights,
@@ -407,7 +431,14 @@ def _minimize(*, method, overlap, hcore, eri, nuclear_repulsion, ao, ao_deriv1,
         memory = ({} if maximum is None else dict(max_memory=maximum,
             reserved_bytes=reserved+tree_storage_bytes(sources, coeff, metric, initial, initial_energy, forward,
                 exclude=(args, anchor, origin, reference_metric)), operator_min_bytes=native))
-        if orbital_cholesky is None:
+        # Moving GPU HF models can batch a tiny angle Jacobian in one
+        # geometry. A user-supplied factor retains its own checked solve.
+        direct_memory = memory if orbital_cholesky is not None else None
+        if (_moving_scf and preserve_seed and orbital_cholesky is None and dimension <= 8
+                and direct_scf_tol == 0. and rsh is None and xc_type(xc_spec) == 'HF'
+                and (known_variational or (direct_basis is None and jnp.ndim(eri) == 4))):
+            direct_memory = _small_response_memory(residual, origin, root_inputs, memory)
+        if direct_memory is None:
             angles = attach_scf_backward(root_inputs, solution=origin, residual=residual,
                                          config=config, converged=stationary, **memory)
         else:
@@ -415,14 +446,14 @@ def _minimize(*, method, overlap, hcore, eri, nuclear_repulsion, ao, ao_deriv1,
             from ..solvers.linear.implicit import checked_linear_solve
             from ..solvers.types import LinearSolverConfig
 
-            # A stopped factor only accelerates numerical solves. The live
-            # Jacobian remains responsible for residual checks and higher AD.
+            # Without a factor the shared direct solver builds the current
+            # angle Jacobian. Both cases check the live action and retain AD.
             linear = LinearSolverConfig(method="direct", rtol=config.tolerance,
                                         max_dense=dimension)
 
             def solve(operator, rhs):
                 return checked_linear_solve(operator, rhs, config=linear,
-                    cholesky=orbital_cholesky, converged=stationary, **memory)[0]
+                    cholesky=orbital_cholesky, converged=stationary, **direct_memory)[0]
 
             angles = attach_root(lambda x: residual(x, root_inputs), origin, tangent_solve=solve)
         final = rotate(angles, _orthonormalize(anchor, metric, reference_metric=reference_metric))
@@ -459,7 +490,7 @@ def minimize_uks_from_integrals(*, overlap, hcore, eri, nuclear_repulsion, ao, a
     gradient_mode=None, differentiation=None, orthonormalize_initial=False,
     eri_lr=None, dispersion_energy=None, grid_ao=None,
     direct_basis=None, direct_scf_tol=0.0, direct_scf_workers=1,
-    max_memory=None, reserved_bytes=0):
+    max_memory=None, reserved_bytes=0, _moving_scf=False):
     """UHF/UKS fixed occupations; backward mode is ``implicit`` or ``explicit``.
 
     Supply static ``mo_occ`` of shape (2,nao), and float64 coefficients of shape
@@ -488,7 +519,7 @@ def minimize_roks_from_integrals(*, overlap, hcore, eri, nuclear_repulsion, ao, 
     gradient_mode=None, differentiation=None, orthonormalize_initial=False,
     eri_lr=None, dispersion_energy=None, grid_ao=None,
     direct_basis=None, direct_scf_tol=0.0, direct_scf_workers=1,
-    max_memory=None, reserved_bytes=0, orbital_cholesky=None):
+    max_memory=None, reserved_bytes=0, orbital_cholesky=None, _moving_scf=False):
     """ROHF/ROKS shared spatial orbitals; see ``minimize_uks_from_integrals``.
 
     A lower Cholesky factor of the energy-angle Hessian may be supplied

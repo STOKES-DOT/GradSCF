@@ -263,7 +263,7 @@ def _qp_loop(
     prepared=None,
     execution_plan=None,
     spin_frame=None,
-    fixed_ri=None,
+    fixed_ri=None, ri_inverse=None,
     wac=None, wac_frame=None, prediction=None,
     drpa_rank=None,
     transition=None,
@@ -347,7 +347,7 @@ def _qp_loop(
         if isinstance(drpa_rank, tuple):
             targets = ((shared["mo_energy"], shared["occupation_sign"], e_base, e_base+dv),)
         shared, stacked = prepare_cd(shared, stacked, qp_scan,
-                                     graphical=qp_solver == "graphical", fixed=fixed_ri,
+                                     graphical=qp_solver == "graphical", fixed=fixed_ri, ri_inverse=ri_inverse,
                                      drpa_rank=drpa_rank, targets=targets)
     elif drpa_rank is not None:
         raise ValueError("drpa_rank requires direct real-axis screening")
@@ -833,6 +833,7 @@ def g0w0_cd_restricted(
         prepared=prepared,
         execution_plan=plan if selected else None,
         fixed_ri=data.get("fixed_ri") if selected else None,
+        ri_inverse=data.get("ri_inverse") if selected else None,
         wac=wac, wac_frame=frame,
         drpa_rank=drpa_rank,
     )
@@ -1240,6 +1241,7 @@ def _ugw_numerics(*, mo_energy, mo_coeff, nocc, nw, orbs, _preparation, eta,
             context, prepared = prepare_cd(
                 dict(channels=channels, eta=eta, execution_plan=joint, transition=transition),
                 rows, qp_scan, graphical=qp_solver == "graphical", fixed=_preparation.get("fixed_ri"),
+                ri_inverse=_preparation.get("ri_inverse"),
                 drpa_rank=drpa_rank, targets=targets)
             keys = ("execution_plan", "shifted", "ri_panel", "anchor_frame", "reduced")
             frame = {key: context[key] for key in keys if key in context}

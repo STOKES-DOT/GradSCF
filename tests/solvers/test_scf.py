@@ -289,3 +289,20 @@ def test_invalid_density_steps_do_not_poison_later_finite_best_selection(bad_den
     np.testing.assert_allclose(result.history.density_rms[jnp.array([0, 3, 4])],
                                [2., .5, .1], atol=1e-14, rtol=0)
     assert not bool(jnp.any(jnp.isfinite(result.history.density_rms[1:3])))
+
+
+@pytest.mark.parametrize("layout", ["restricted", "unrestricted"])
+@pytest.mark.parametrize("limit", [1, 2, 3, 64])
+def test_stopped_seed_preserves_final_best_and_history(layout, limit):
+    Config, *_ = api()
+    cfg = Config(max_cycle=limit, refresh_on_convergence=True)
+
+    def run(t, stopped):
+        return constant_problem(t, layout, config=cfg, _numerical_seed=stopped)[0]
+
+    compiled = jax.jit(run, static_argnums=1)
+    expected, actual = compiled(.27, False), compiled(.27, True)
+    assert int(actual.cycles) == min(2, limit)
+    assert bool(actual.converged) == (limit >= 2)
+    for x, y in zip(jax.tree.leaves(expected), jax.tree.leaves(actual), strict=True):
+        np.testing.assert_allclose(x, y, atol=2.e-13, rtol=0.)

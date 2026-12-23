@@ -77,6 +77,7 @@ class UKSConfig:
     max_memory: float = field(default=DEFAULT_MAX_MEMORY_MB, kw_only=True)
     execution_plan: ExecutionPlan | None = field(default=None, kw_only=True)
     record_history: bool = field(default=False, kw_only=True)
+    _numerical_seed: bool = field(default=False, kw_only=True, repr=False)
     cycle_observer: Callable | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self):
@@ -943,6 +944,7 @@ def _run_uks_iterations(
         prepare=prepare_xc if incremental and bound_xc is None else None,
         initial_aux=seed[2], refresh_on_convergence=incremental, return_state=True,
         record_history=cfg.record_history, cycle_observer=cfg.cycle_observer,
+        _numerical_seed=cfg._numerical_seed,
     )
     density_a, density_b = density_spin[0], density_spin[1]
     mo_coeff_a, mo_coeff_b = mo_coeff_spin[0], mo_coeff_spin[1]

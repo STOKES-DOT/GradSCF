@@ -139,6 +139,14 @@ def test_molecular_trajectory_recomputes_surfaces_and_handles_hop():
     from examples.dynamic.h3_on_the_fly import run
 
     states, path = run()
+    _, reference = run(baseline=True)
+    for name in ("valid", "target", "active", "hopped", "frustrated"):
+        np.testing.assert_array_equal(getattr(path, name), getattr(reference, name))
+    for name in ("position", "momentum", "surface_energies", "probabilities", "energy"):
+        np.testing.assert_allclose(getattr(path, name), getattr(reference, name), atol=1.e-8, rtol=0.)
+    # Different Ritz guesses may flip signs of isolated real eigenvectors.
+    np.testing.assert_allclose(abs(path.amplitudes)**2, abs(reference.amplitudes)**2,
+                               atol=1.e-8, rtol=0.)
     assert states == (0, 1, 2)
     assert path.position.shape == (41, 3, 3)
     assert np.max(abs(path.position[-1]-path.position[0])) > .01

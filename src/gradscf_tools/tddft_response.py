@@ -19,7 +19,7 @@ from gradscf.tddft.unrestricted import (
 )
 
 from .molecular_ep import _cross_overlap_fn
-from .molecular_response import MolecularEnergy, _restricted_reference
+from .molecular_response import MolecularEnergy, _ElectronicSeed, _restricted_reference
 
 
 def _td_model(mf, gradient_tolerance, max_memory, *, forward="reference"):
@@ -47,13 +47,15 @@ def _unrestricted_reference(state, inputs, nocc):
     return UnrestrictedMolecule(
         ao=inputs["ao"], ao_deriv1=inputs["ao_deriv1"], grid_ao=inputs.get("grid_ao"),
         grid=QuadratureGrid(inputs["grid_weights"]), dipole_integrals=None,
-        rep_tensor=jnp.zeros(0, dtype=c.dtype), direct_basis=inputs["direct_basis"],
+        rep_tensor=inputs["eri"] if inputs["eri"] is not None else jnp.zeros(0, dtype=c.dtype),
+        direct_basis=inputs.get("direct_basis"),
         mo_coeff=c, mo_occ=state.mo_occ, mo_energy=jnp.einsum("spi,spi->si", c, f @ c),
         rdm1=state.density_matrix, h1e=inputs["hcore"], nuclear_repulsion=inputs["nuclear_repulsion"],
         overlap_matrix=inputs["overlap"], nocc_alpha=nocc[0], nocc_beta=nocc[1], fock_matrix=f)
 
 
-def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forward="reference"):
+def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forward="reference",
+                integral_cache="none"):
     """Local spin-conserving singles or RPA coupling at a stationary HF/KS geometry.
 
     Supply a real RHF/RKS (singlet) or UHF/UKS reference with full or
@@ -68,21 +70,25 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forwa
     if forward not in ("reference", "scf"):
         raise ValueError("NAC requires forward='reference' or 'scf'")
     model, nocc, functional, options = _td_model(mf, gradient_tolerance, max_memory, forward=forward)
-    cross = _cross_overlap_fn(model.plan.topology, model.parameters, model.owners)
+    model = model._with_integral_cache(integral_cache)
+    cross = _cross_overlap_fn(model.plan.topology, model.parameters, model.owners, integral_device=model.integral_device)
     unrestricted = model.unrestricted
     basis = OrbitalBasis(cross, nocc, singlet=None if unrestricted else True)
 
-    def build(coords):
-        state, inputs = model.solve_with_inputs(coords)
+    def build(coords, seed=None):
+        state, inputs = model.solve_with_inputs(coords, seed=seed)
         ref = (_unrestricted_reference(state, inputs, nocc) if unrestricted else
                _restricted_reference(model, state, inputs, nocc))
         # Only the ket moves. The derivative of the same-geometry AO
         # overlap would include the bra and lose the antisymmetric part.
         left, bra = model.coordinates, model.coefficients
+        next_seed = None
         if forward == "scf":
-            left, bra = jax.tree.map(jax.lax.stop_gradient, (coords, state.mo_coeff))
+            next_seed = _ElectronicSeed.capture(coords, state.mo_coeff, state.stationary)
+            left, bra = next_seed.coordinates, next_seed.coefficients
         common = dict(transport=basis.transport(left, bra, coords, state.mo_coeff),
-                      valid=state.stationary, reference_energy=state.total_energy, orbitals=state.mo_coeff)
+                      valid=state.stationary, reference_energy=state.total_energy, orbitals=state.mo_coeff,
+                      seed=next_seed)
         if tda:
             builder = build_unrestricted_tda_operator if unrestricted else build_restricted_tda_operator
             action, diagonal, *_ = builder(ref, functional, response_kernel_options=options)
@@ -101,7 +107,8 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forwa
         return Operators(a, b, h=h, **common)
 
     kind = ("cis" if model.kind == "HF" else "tda") if tda else "rpa"
-    return Problem(coordinates=model.coordinates, build=build, kind=kind, ground=tda, basis=basis)
+    return Problem(coordinates=model.coordinates, build=build, kind=kind, ground=tda, basis=basis,
+                   build_seeded=build if forward == "scf" else None)
 
 
 class TDDFTGeometry:

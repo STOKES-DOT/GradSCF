@@ -58,6 +58,7 @@ from jaxtyping import Array
 
 from .._memory import DEFAULT_MAX_MEMORY_MB
 from ._qp_anchor import QPAnchor, secular_anchor
+from .outer_response import _on_failure
 from ._graphical import GraphicalRoots, grid_options, upward_crossings
 from .self_energy import _batched_molecular_cd, sigma_cd
 from ..solvers.nonlinear import ScalarRootConfig, solve_scalar_roots
@@ -485,8 +486,7 @@ def _checked_trajectory(root, valid):
 @_checked_trajectory.defjvp
 def _checked_trajectory_jvp(primals, tangents):
     root, valid = primals
-    jax.lax.cond(jnp.all(valid), lambda: None, lambda: jax.debug.callback(
-        _raise_invalid_implicit_gradient, valid, jnp.ones_like(root)))
+    _on_failure(jnp.all(valid), _raise_invalid_implicit_gradient, valid, jnp.ones_like(root))
     return root, tangents[0]
 
 
@@ -726,11 +726,7 @@ def _qp_solve_implicit_jvp(conjugate, tol, maxiter, method, continuation, policy
     df_dw = point[1] if point is not None else _df_dw_batch(root, e_mf, delta_v, context, stacked)
     if isinstance(df_dw, jax.core.Tracer) or isinstance(done, jax.core.Tracer):
         valid = jnp.all(done & jnp.isfinite(df_dw) & (df_dw >= _DFDW_MIN))
-        jax.lax.cond(
-            valid,
-            lambda: None,
-            lambda: jax.debug.callback(_raise_invalid_implicit_gradient, done, df_dw),
-        )
+        _on_failure(valid, _raise_invalid_implicit_gradient, done, df_dw)
     else:
         _raise_invalid_implicit_gradient(done, df_dw)
     # Solve the differentiated Dyson equation with the frequency held

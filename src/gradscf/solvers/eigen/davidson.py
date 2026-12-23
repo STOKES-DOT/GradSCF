@@ -138,6 +138,35 @@ def _projected_eigh(matrix, active):
     return values, vectors, physical
 
 
+def _run_davidson(step, initial, max_iter, *, early_exit):
+    """Both numerical Davidson kernels end their state with a done flag.
+
+    Stop on convergence or exhaustion of correction directions. Raw callers
+    can differentiate the iterations in reverse and need the static bound.
+    """
+    limit = int(max_iter)
+    if not early_exit:
+        return jax.lax.fori_loop(0, limit, step, initial)
+
+    def running(carry):
+        i, state = carry
+        return (i < limit) & ~state[-1]
+
+    def advance(carry):
+        i, state = carry
+        return i + 1, step(i, state)
+
+    # A live preconditioner or captured operator can keep the loop on the
+    # transpose path, even with stopped outputs, e.g. under workload callbacks.
+    # Only the verified Ritz equations below are differentiated.
+    def run(state):
+        return jax.lax.while_loop(running, advance, (0, state))[1]
+
+    forward, parameters = jax.closure_convert(run, initial)
+    return forward(jax.tree.map(jax.lax.stop_gradient, initial),
+                   *jax.tree.map(jax.lax.stop_gradient, parameters))
+
+
 def _davidson_lowest_symmetric(
     matrix_or_matvec: Array | Callable[[Array], Array],
     *,
@@ -158,6 +187,7 @@ def _davidson_lowest_symmetric(
     return_basis: bool = False,
     workload_callback: Callable[[dict], None] | None = None,
     _progress=None,
+    _early_exit=False,
 ) -> tuple[Array, Array, Array]:
     """Approximate the lowest eigenpairs of a Hermitian matrix with Davidson.
 
@@ -679,7 +709,7 @@ def _davidson_lowest_symmetric(
         return jax.lax.cond(done_cur, lambda s: s, _do_iteration, state)
 
     if _progress is None:
-        final_state = jax.lax.fori_loop(0, int(max_iter), _step, _initial_state())
+        final_state = _run_davidson(_step, _initial_state(), max_iter, early_exit=_early_exit)
     else:
         final_state = _progress.run(_step, _initial_state, dim, max_subspace, nroots,
                                     dtype, index_dtype, int(max_iter), diag.device, workload)

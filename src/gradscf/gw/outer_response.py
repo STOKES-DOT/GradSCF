@@ -3,6 +3,7 @@ from functools import partial
 
 import jax
 import jax.numpy as jnp
+from jax.custom_batching import custom_vmap
 
 from ..solvers import LinearSolverConfig
 
@@ -21,16 +22,41 @@ def linear_config(config):
                               restart=20 if config.restart is None else config.restart)
 
 
+@custom_vmap
+def _first_failure(valid, details):
+    return valid, details
+
+
+@_first_failure.def_vmap
+def _first_failure_vmap(size, mapped, valid, details):
+    # A batched cond runs both branches. Reduce to one scalar predicate
+    # and one consistent diagnostic record before dispatching the callback.
+    # Re-enter the rule to cover nested trajectory and spin batches.
+    if size:
+        index = jnp.argmin(valid) if mapped[0] else 0
+        pick = lambda x: x[index]
+    else:
+        pick = lambda x: jnp.zeros(x.shape[1:], x.dtype)
+    record = jax.tree.map(lambda x, batched: pick(x) if batched else x, details, mapped[1])
+    result = _first_failure(jnp.all(valid) if size else jnp.asarray(True), record)
+    return result, jax.tree.map(lambda _: False, result)
+
+
+def _on_failure(valid, fail, *args, **kwargs):
+    """Keep diagnostic payloads off the physical AD path and the all-valid host path."""
+    valid, (args, kwargs) = _first_failure(*jax.tree.map(
+        jax.lax.stop_gradient, (valid, (args, kwargs))))
+    jax.lax.cond(valid, lambda: None, lambda: jax.debug.callback(fail, *args, **kwargs))
+
+
 @partial(jax.jit, static_argnames=("method",))
 def require_valid(valid, residual, method):
     # These are failure certificates, not physical observables. A live
     # callback payload can retain the eager-seed loop in reverse-mode AD
     # despite attaching the final root through its implicit rule.
-    valid = jax.lax.stop_gradient(jnp.asarray(valid))
-    residual = jax.lax.stop_gradient(jnp.asarray(residual))
     def fail(value):
         raise ArithmeticError(f'{method} outer solve failed convergence/response validity (residual {float(value):.3e}).')
-    jax.lax.cond(valid, lambda: None, lambda: jax.debug.callback(fail, residual))
+    _on_failure(valid, fail, residual)
 
 
 def occupation_gap(energy, nocc):

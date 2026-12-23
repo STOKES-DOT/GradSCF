@@ -49,13 +49,19 @@ def pack_channels(channels):
     return b, gap, spin
 
 
-def prepare_ri_panel(channels, eta, *, cholesky=None):
+def prepare_ri_panel(channels, eta, *, cholesky=None, inverse=None):
     """Pack all spin-conserving transitions and prepare the common static inverse.
 
     The optional factor is for the real zero-frequency *imaginary-axis*
     dielectric. The retarded operator at zero still depends on eta.
     """
     b, gap, spin = pack_channels(channels)
+    if inverse is not None:
+        # Recycle the numerical preconditioner only. The new panel owns
+        # both the primal operator and its derivative, including eta.
+        if cholesky is not None or inverse.shape != (b.shape[0],)*2:
+            raise ValueError("Expected one matching RI preconditioner")
+        return RIPanel(b, gap, spin, jnp.asarray(eta), jax.lax.stop_gradient(inverse))
     eye = jnp.eye(b.shape[0], dtype=b.dtype)
     if cholesky is None:
         static = eye + (b*(2*spin/gap)) @ b.T

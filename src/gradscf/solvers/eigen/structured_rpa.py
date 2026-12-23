@@ -14,6 +14,7 @@ from ..types import EigenSolverConfig, LinearSolverConfig, RPAResult
 from ..diagnostics import require_converged_derivative
 from ..linear import solve_linear
 from .api import solve_hermitian
+from .primal import _recycle
 from .rpa import _davidson_lowest_tdhf
 from .response import _spectral_inputs
 from .stable_rpa import solve_stable_rpa
@@ -124,7 +125,8 @@ def _attach_response(apply_h, values, vectors, diagonal, config, response_config
 
 
 def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
-              response_config=None, h_operator=None, matrix_eps=1e-10):
+              response_config=None, h_operator=None, matrix_eps=1e-10,
+              initial_vectors=None):
     """Real symmetric A/B RPA, matrix-free Davidson or bounded dense reference.
 
     Operator callers assert symmetry. Davidson screens A-B and A+B using
@@ -138,6 +140,9 @@ def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
     Its caller asserts equality for the complete parameter family, not merely
     at one numerical point. Stability, forward and AD then reuse this single
     fused product instead of separately applying A/B. No dense H is requested.
+    initial_vectors supplies previous positive modes as (2*n, m) columns
+    [X; Y] in the current excitation basis. Davidson reuses them only as
+    numerical guesses. The independent stability checks still start cold.
     matrix_eps controls the existing Davidson metric regularization only.
     response_config optionally configures the shared response linear solve.
     Its direct capacity is n for dense reduction and 2*n for the structured
@@ -172,6 +177,8 @@ def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
             raise ValueError("Coupled RPA operator shape must be (2*n, 2*n)")
     dtype = jnp.result_type(ao.dtype, bo.dtype, ao.dtype if hop is None else hop.dtype)
     if cfg.method == "dense":
+        if initial_vectors is not None:
+            raise ValueError("initial_vectors applies only to Davidson")
         if n > cfg.max_dense:
             raise ValueError("Dense RPA exceeds max_dense")
         eye = jnp.eye(n, dtype=dtype)
@@ -195,6 +202,13 @@ def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
     if width < min(n, nsolve + 2):
         raise ValueError(
             "max_subspace must include guard roots and two correction slots"
+        )
+    initial = _initial(ao.diagonal, width, nsolve, seed, cfg.initial_guess_count)
+    if initial_vectors is not None:
+        # Preserve all canonical guesses plus one full-support cold probe.
+        initial = _recycle(
+            jnp.concatenate((initial, jnp.zeros_like(initial))), initial_vectors,
+            nsolve, rpa=True, canonical=max(nsolve, cfg.initial_guess_count or 0),
         )
     structure = jnp.asarray(True)
     for original in (a, b):
@@ -254,7 +268,8 @@ def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
         max_subspace=width,
         orth_eps=min(1e-10, 0.01 * cfg.atol),
         matrix_eps=matrix_eps,
-        initial_vectors=_initial(ao.diagonal, width, nsolve, seed, cfg.initial_guess_count),
+        initial_vectors=initial,
+        _early_exit=True,
     )
     metric_norm = jnp.sum(x * x - y * y, axis=0)
     z = (
