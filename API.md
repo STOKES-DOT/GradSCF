@@ -57,6 +57,7 @@ removed root export and the additional facade relocations.
 | Prediction | `trainer.predict(mf)` |
 | Periodic spatial symmetry | `pbc.symmetry.space_group(cell)`, `pbc.symmetry.Operation.from_cell(cell, W, t)` |
 | Excited states | `tdscf.TDA(mf)`, `tdscf.TDDFT(mf)` |
+| Nonadiabatic dynamics | `dynamic.trajectory(...)`, `dynamic.fssh(...)`, `dynamic.wavepacket(...)` |
 | CI / CC / FCI | `ci.CIS(mf)`, `cc.CCSD(mf)`, `fci.FCI(mf)` |
 | Moller–Plesset correlation | `mp.MP2(mf)`, `mp.MP3(mf)`, `mp.MP(mf, order=6)`; see [reference restrictions](src/gradscf/mp/README.md) |
 | Configured workflow | `workflows.ExperimentPipeline(config)` |
@@ -506,6 +507,69 @@ differentiable metric evaluation. Custom response callbacks use fresh
 actions. At tight tolerances the default independence threshold for
 preconditioned corrections accounts for the orbital-gap scale. The
 requested physical residual tolerance still determines convergence.
+
+## Nonadiabatic couplings
+
+Use [nac](src/gradscf/tools/NAC.md) on a converged molecular reference.
+State 0 is the reference, and excited states start at 1.
+
+~~~python
+from gradscf import ci
+from gradscf.tools import nac
+
+pair = nac.coupling(ci.CIS(mf), states=(1, 2))  # converged RHF mf
+assert pair.valid
+print(pair.vector, pair.weighted)  # bohr^-1 and Ha/bohr
+~~~
+
+CIS returns lab-frame wavefunction couplings, TDA uses a singles model and
+full TDHF, TDDFT and static BSE give response-mode connections. For an
+isolated group use `nac.subspace` or `nac.projector_jvp`. See the
+[molecular example](examples/nac/molecular.py) for Cartesian and directional calls.
+
+## Multistate surface hopping and quantum propagation
+
+[gradscf.dynamic](src/gradscf/dynamic/README.md) accepts a real multistate
+LVC model, including one constructed from the Cartesian derivatives of
+a complete NAC cluster. Use atomic units and enable JAX float64.
+
+~~~python
+import jax
+from gradscf import dynamic
+
+jax.config.update("jax_enable_x64", True)
+model = dynamic.LVC.cone(.12525991306)
+packet = dynamic.Gaussian((-.36, .06), (16., 0.), (.075, .075))
+settings = dict(mass=1836.15267343, dt=.25, steps=256)
+hops = dynamic.fssh(model, packet, key=jax.random.key(31), ntraj=4096,
+                    method="local", **settings)
+assert hops.valid.all()
+reference = dynamic.wavepacket(model, packet, grid_size=160, half_width=2.5, **settings)
+~~~
+
+The lower and upper surfaces use indices 0 and 1 within the pair. Choose
+`method="adiabatic"` or `method="local"` for the two electronic propagators.
+FSSH is forward-only. The quantum reference supports smooth parameter AD.
+See the [H₃⁺ comparison](examples/dynamic/h3_hopping.py).
+
+For [on-the-fly dynamics](examples/dynamic/h3_on_the_fly.py), supply a converged
+reference. The state labels follow NAC numbering, but initial_state and
+path.active index this list from zero. The following example starts on S₂
+and recomputes energies and derivatives at each nuclear step.
+
+~~~python
+from gradscf import ci
+
+live = dynamic.molecular(ci.CIS(mf), states=(0, 1, 2))
+path = dynamic.trajectory(live, position, momentum, mass=masses, key=jax.random.key(31),
+                          dt=.25, steps=40, method="local", initial_state=2)
+assert path.valid.all()
+~~~
+
+The module also includes `dynamic.tracking`, `dynamic.ThermalWigner` and
+`dynamic.ehrenfest` for differentiable mean-field dynamics on fixed-basis models.
+Full TDDFT and BSE connections have the response-mode interpretation documented
+in [NAC](src/gradscf/tools/NAC.md).
 
 ## Local full TDDFT energy derivatives
 

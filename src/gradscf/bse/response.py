@@ -16,31 +16,12 @@ from .types import BSEConfig, BSEResult
 from .kernel import build_tda_operator, build_bse_operators
 
 
-def run_bse(
-    qp_energy,
-    screening_energy,
-    mo_factors,
-    space,
-    *,
-    mo_eri=None,
-    screening_space=None,
-    qp_computed_mask=None,
-    qp_converged_mask=None,
-    config=None,
-):
-    """Real static BSE with explicit QP and screening spectra.
-
-    For four-center restricted inputs pass mo_factors=None and supply
-    mo_eri[p,q,r,s]=(pq|rs) in the same real MO frame. The tensor is
-    bounded by max_factor_elements and uses independent OV screening.
-    Passing ConventionalSource instead streams optical row panels from
-    AO data. Its max_factor_elements cap applies to individual panels.
-    Unspecified QP masks mean explicitly supplied energies, not inferred GW
-    convergence. GW adapters must provide actual computed/converged masks.
-    Requested isolated roots include an extra guard root for response checks.
-    """
+def _build_operators(qp_energy, screening_energy, mo_factors, space, *, config,
+                     mo_eri=None, screening_space=None, qp_computed_mask=None,
+                     qp_converged_mask=None):
+    """Build the checked static BSE actions independently of the spectral target."""
+    cfg = config
     spin = isinstance(space, SpinBSESpace)
-    cfg = BSEConfig(singlet=None if spin else True) if config is None else config
     if (cfg.singlet is None) != spin:
         raise ValueError("Use singlet=None for unrestricted spin-conserving BSE only")
     if (mo_eri is None) == (mo_factors is None):
@@ -51,10 +32,9 @@ def run_bse(
         raise ValueError("BSE input shapes do not match the orbital space")
     if jnp.iscomplexobj(qp) or jnp.iscomplexobj(e):
         raise NotImplementedError("Molecular BSE requires real collinear data")
-    if not space.size or cfg.nroots > space.size:
-        raise ValueError("Invalid BSE root count or empty excitation space")
-    if cfg.solver == "dense" and space.size > cfg.max_dense:
-        raise ValueError("BSE dense oracle exceeds max_dense")
+    if not space.size:
+        raise ValueError("Empty BSE excitation space")
+    b = None
     screen = (
         make_bse_space(space.nmo, space.nocc)
         if screening_space is None
@@ -115,6 +95,44 @@ def run_bse(
             for channel, entries in zip(channels, mask if spin else (mask,)):
                 selected = jnp.asarray(channel.occupied + channel.virtual, dtype=int)
                 valid &= jnp.all(entries[selected])
+    return op, b, valid, screening_valid, min_gap
+
+
+def run_bse(
+    qp_energy,
+    screening_energy,
+    mo_factors,
+    space,
+    *,
+    mo_eri=None,
+    screening_space=None,
+    qp_computed_mask=None,
+    qp_converged_mask=None,
+    config=None,
+):
+    """Real static BSE with explicit QP and screening spectra.
+
+    For four-center restricted inputs pass mo_factors=None and supply
+    mo_eri[p,q,r,s]=(pq|rs) in the same real MO frame. The tensor is
+    bounded by max_factor_elements and uses independent OV screening.
+    Passing ConventionalSource instead streams optical row panels from
+    AO data. Its max_factor_elements cap applies to individual panels.
+    Unspecified QP masks mean explicitly supplied energies, not inferred GW
+    convergence. GW adapters must provide actual computed/converged masks.
+    Requested isolated roots include an extra guard root for response checks.
+    """
+    spin = isinstance(space, SpinBSESpace)
+    cfg = BSEConfig(singlet=None if spin else True) if config is None else config
+    if not space.size or cfg.nroots > space.size:
+        raise ValueError("Invalid BSE root count or empty excitation space")
+    if cfg.solver == "dense" and space.size > cfg.max_dense:
+        raise ValueError("BSE dense oracle exceeds max_dense")
+    op, b, valid, screening_valid, min_gap = _build_operators(
+        qp_energy, screening_energy, mo_factors, space, config=cfg, mo_eri=mo_eri,
+        screening_space=screening_space, qp_computed_mask=qp_computed_mask,
+        qp_converged_mask=qp_converged_mask,
+    )
+    channels = space.channels if spin else (space,)
 
     def amplitudes(vectors, response_valid):
         blocks, start = [], 0

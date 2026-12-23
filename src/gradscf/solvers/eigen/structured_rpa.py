@@ -41,23 +41,38 @@ def _metric(values):
     return jnp.concatenate([values[:n], -values[n:]], axis=0)
 
 
-def _response_vectors(apply_h, values, vectors, diagonal, config, response_config):
+def _response_vectors(apply_h, values, vectors, diagonal, config, response_config, joint):
     """Existing first-order metric-gauge expression, evaluated only under AD."""
     z0 = jax.lax.stop_gradient(vectors)
     w0 = jax.lax.stop_gradient(values)
 
+    # Expose the linear dependence on the trial vector to JAX's transpose.
+    # In particular the XC grid scan otherwise captures it as a residual.
+    _, linear_h = jax.linearize(apply_h, jnp.zeros_like(z0[:, 0]))
+
     def root(k):
         z = z0[:, k]
-        jz = _metric(z)
+        # U.T J dz=0 removes either a single root or an entire cluster.
+        # In a Ritz frame the projected Sylvester equation separates by
+        # column. Its complementary space includes negative-frequency modes.
+        u = z0 if joint else z[:, None]
+        ju = _metric(u)
 
-        # For z.T J z=1, K=H-omega J+(Jz)(Jz).T fixes the metric gauge.
+        def dual_complement(v):
+            return v - ju @ (u.T @ v)
+
         def augmented(v):
-            return apply_h(v) - w0[k] * _metric(v) + jz * jnp.vdot(jz, v)
+            component = ju.T @ v
+            if joint:
+                qv = v - u @ component
+                return dual_complement(linear_h(qv) - w0[k] * _metric(qv)) + ju @ component
+            return linear_h(v) - w0[k] * _metric(v) + ju @ component
 
         hz = apply_h(z)
         dhz = hz - jax.lax.stop_gradient(hz)
-        rhs = -dhz + jz * jnp.vdot(z, dhz)
-        shifted = jnp.concatenate([diagonal - w0[k], diagonal + w0[k]]) + jz * jz
+        rhs = -dual_complement(dhz)
+        shifted = (jnp.concatenate([diagonal - w0[k], diagonal + w0[k]])
+                   + jnp.sum(ju * ju, axis=1))
         floor = jnp.asarray(1e-8, dtype=z.dtype)
         denominator = jnp.where(
             jnp.abs(shifted) > floor, shifted, jnp.where(shifted < 0, -floor, floor)
@@ -80,24 +95,24 @@ def _response_vectors(apply_h, values, vectors, diagonal, config, response_confi
     return jax.lax.map(root, jnp.arange(values.size)).T
 
 
-@partial(jax.custom_jvp, nondiff_argnums=(0, 5, 6))
-def _lazy_response(operator, parameters, values, vectors, diagonal, config, response_config, valid):
+@partial(jax.custom_jvp, nondiff_argnums=(0, 5, 6, 8))
+def _lazy_response(operator, parameters, values, vectors, diagonal, config, response_config, valid, joint):
     return vectors
 
 
 @_lazy_response.defjvp
-def _lazy_response_jvp(operator, config, response_config, primals, tangents):
+def _lazy_response_jvp(operator, config, response_config, joint, primals, tangents):
     parameters, values, vectors, diagonal, valid = primals
     dparameters, _, _, _, _ = tangents
     attached = lambda physical: _response_vectors(
         lambda v: require_converged_derivative(operator(v, *physical), valid),
-        values, vectors, diagonal, config, response_config)
+        values, vectors, diagonal, config, response_config, joint)
     tangent = jax.jvp(attached, (parameters,), (dparameters,))[1]
     return _lazy_response(operator, parameters, values, vectors, diagonal,
-                          config, response_config, valid), tangent
+                          config, response_config, valid, joint), tangent
 
 
-def _attach_response(apply_h, values, vectors, diagonal, config, response_config, valid):
+def _attach_response(apply_h, values, vectors, diagonal, config, response_config, valid, *, joint=False):
     if (response_config is not None and response_config.method == "direct"
             and vectors.shape[0] > response_config.max_dense):
         raise ValueError("Direct response solve exceeds max_dense (requires 2*n)")
@@ -105,7 +120,7 @@ def _attach_response(apply_h, values, vectors, diagonal, config, response_config
     # Keep validity explicit: captured bool tracers do not lift through nested JIT.
     operator, parameters, _ = _spectral_inputs(apply_h, vectors[:, 0])
     return _lazy_response(operator, parameters, values, jax.lax.stop_gradient(vectors),
-                          diagonal, config, response_config, valid)
+                          diagonal, config, response_config, valid, joint)
 
 
 def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
