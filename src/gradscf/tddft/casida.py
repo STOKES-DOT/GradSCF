@@ -93,6 +93,48 @@ def _finalize_casida_result(
     )
 
 
+def _rpa_operators(delta_eps, tdhf_vind):
+    """Convert a batched TDHF row action into the A, B and fused H operators."""
+    dim = delta_eps.size
+    work_dtype = _solver_dtype(delta_eps.dtype)
+    diagonal = jnp.asarray(delta_eps, dtype=work_dtype).reshape(dim)
+
+    def h_columns(columns):
+        # TDHF returns JH [X,Y], with H=[[A,B],[B,A]].  Undo J without
+        # splitting X/Y, so one H application keeps one physical traversal.
+        applied = tdhf_vind(columns.T).T
+        return jnp.concatenate([applied[:dim], -applied[dim:]], axis=0)
+
+    def h_vector(vector):
+        return h_columns(vector[:, None])[:, 0]
+
+    # Lift the Fock, orbital, integral and bound-XC inputs at the vector
+    # signature used by implicit response.  Closure conversion specializes
+    # shapes; block columns therefore retain their own microbatched action.
+    converted, parameters, _ = _spectral_inputs(
+        h_vector, jnp.zeros(2 * dim, dtype=work_dtype))
+    h_operator = LinearOperator(
+        (2 * dim, 2 * dim), work_dtype,
+        lambda vector: converted(vector, *parameters), matmat=h_columns,
+    )
+
+    def component(values, *, bottom):
+        applied = h_operator.apply(jnp.concatenate([values, jnp.zeros_like(values)], axis=0))
+        return applied[dim:] if bottom else applied[:dim]
+
+    # The canonical gaps remain the established Davidson preconditioner;
+    # these are approximate diagonals, not an extra full-basis evaluation.
+    a_operator = LinearOperator(
+        (dim, dim), work_dtype, lambda v: component(v, bottom=False),
+        diagonal=diagonal, matmat=lambda v: component(v, bottom=False),
+    )
+    b_operator = LinearOperator(
+        (dim, dim), work_dtype, lambda v: component(v, bottom=True),
+        diagonal=jnp.zeros_like(diagonal), matmat=lambda v: component(v, bottom=True),
+    )
+    return a_operator, b_operator, h_operator
+
+
 def solve_casida_from_tdhf_operator(
     delta_eps,
     tdhf_vind_rows: Callable,
@@ -126,41 +168,7 @@ def solve_casida_from_tdhf_operator(
         return tdhf_vind_rows(values)
 
     if tda_gradient_mode == "implicit_eigenvector" and dim:
-        diagonal = jnp.asarray(delta_eps, dtype=work_dtype).reshape(dim)
-
-        def h_columns(columns):
-            # TDHF returns JH [X,Y], with H=[[A,B],[B,A]].  Undo J without
-            # splitting X/Y, so one H application keeps one physical traversal.
-            applied = tdhf_vind(columns.T).T
-            return jnp.concatenate([applied[:dim], -applied[dim:]], axis=0)
-
-        def h_vector(vector):
-            return h_columns(vector[:, None])[:, 0]
-
-        # Lift the Fock, orbital, integral and bound-XC inputs at the vector
-        # signature used by implicit response.  Closure conversion specializes
-        # shapes; block columns therefore retain their own microbatched action.
-        converted, parameters, _ = _spectral_inputs(
-            h_vector, jnp.zeros(2 * dim, dtype=work_dtype))
-        h_operator = LinearOperator(
-            (2 * dim, 2 * dim), work_dtype,
-            lambda vector: converted(vector, *parameters), matmat=h_columns,
-        )
-
-        def component(values, *, bottom):
-            applied = h_operator.apply(jnp.concatenate([values, jnp.zeros_like(values)], axis=0))
-            return applied[dim:] if bottom else applied[:dim]
-
-        # The canonical gaps remain the established Davidson preconditioner;
-        # these are approximate diagonals, not an extra full-basis evaluation.
-        a_operator = LinearOperator(
-            (dim, dim), work_dtype, lambda v: component(v, bottom=False),
-            diagonal=diagonal, matmat=lambda v: component(v, bottom=False),
-        )
-        b_operator = LinearOperator(
-            (dim, dim), work_dtype, lambda v: component(v, bottom=True),
-            diagonal=jnp.zeros_like(diagonal), matmat=lambda v: component(v, bottom=True),
-        )
+        a_operator, b_operator, h_operator = _rpa_operators(delta_eps, tdhf_vind)
         solved = solve_rpa(
             a_operator, b_operator, h_operator=h_operator, matrix_eps=matrix_eps,
             config=EigenSolverConfig(
