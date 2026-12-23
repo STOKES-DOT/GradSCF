@@ -57,6 +57,7 @@ removed root export and the additional facade relocations.
 | Prediction | `trainer.predict(mf)` |
 | Periodic spatial symmetry | `pbc.symmetry.space_group(cell)`, `pbc.symmetry.Operation.from_cell(cell, W, t)` |
 | Excited states | `tdscf.TDA(mf)`, `tdscf.TDDFT(mf)` |
+| Nonadiabatic dynamics | `dynamic.trajectory(...)`, `dynamic.fssh(...)`, `dynamic.wavepacket(...)` |
 | CI / CC / FCI | `ci.CIS(mf)`, `cc.CCSD(mf)`, `fci.FCI(mf)` |
 | Moller–Plesset correlation | `mp.MP2(mf)`, `mp.MP3(mf)`, `mp.MP(mf, order=6)`; see [reference restrictions](src/gradscf/mp/README.md) |
 | Configured workflow | `workflows.ExperimentPipeline(config)` |
@@ -525,6 +526,31 @@ CIS returns lab-frame wavefunction couplings, TDA uses a singles model and
 full TDHF, TDDFT and static BSE give response-mode connections. For an
 isolated group use `nac.subspace` or `nac.projector_jvp`. See the
 [molecular example](examples/nac/molecular.py) for Cartesian and directional calls.
+
+## Two-state surface hopping and quantum propagation
+
+[gradscf.dynamic](src/gradscf/dynamic/README.md) accepts a real two-state
+LVC model, including one constructed from the Cartesian derivatives of
+a complete NAC cluster. Use atomic units and enable JAX float64.
+
+~~~python
+import jax
+from gradscf import dynamic
+
+jax.config.update("jax_enable_x64", True)
+model = dynamic.LVC.cone(.12525991306)
+packet = dynamic.Gaussian((-.36, .06), (16., 0.), (.075, .075))
+settings = dict(mass=1836.15267343, dt=.25, steps=256)
+hops = dynamic.fssh(model, packet, key=jax.random.key(31), ntraj=4096,
+                    method="local", **settings)
+assert hops.valid.all()
+reference = dynamic.wavepacket(model, packet, grid_size=160, half_width=2.5, **settings)
+~~~
+
+The lower and upper surfaces use indices 0 and 1 within the pair. Choose
+`method="adiabatic"` or `method="local"` for the two electronic propagators.
+FSSH is forward-only. The quantum reference supports smooth parameter AD.
+See the [H₃⁺ comparison](examples/dynamic/h3_hopping.py).
 
 ## Local full TDDFT energy derivatives
 

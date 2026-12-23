@@ -27,6 +27,7 @@ _NAMESPACE_EXPORTS = {
     "scf",
     "dft",
     "dfpt",
+    "dynamic",
     "ofdft",
     "tdscf",
     "tddft",
