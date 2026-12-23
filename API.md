@@ -507,6 +507,25 @@ actions. At tight tolerances the default independence threshold for
 preconditioned corrections accounts for the orbital-gap scale. The
 requested physical residual tolerance still determines convergence.
 
+## Nonadiabatic couplings
+
+Use [nac](src/gradscf/tools/NAC.md) on a converged molecular reference.
+State 0 is the reference, and excited states start at 1.
+
+~~~python
+from gradscf import ci
+from gradscf.tools import nac
+
+pair = nac.coupling(ci.CIS(mf), states=(1, 2))  # converged RHF mf
+assert pair.valid
+print(pair.vector, pair.weighted)  # bohr^-1 and Ha/bohr
+~~~
+
+CIS returns lab-frame wavefunction couplings, TDA uses a singles model and
+full TDHF, TDDFT and static BSE give response-mode connections. For an
+isolated group use `nac.subspace` or `nac.projector_jvp`. See the
+[molecular example](examples/nac/molecular.py) for Cartesian and directional calls.
+
 ## Local full TDDFT energy derivatives
 
 For a converged, real, closed-shell RHF or RKS calculation, use the bounded

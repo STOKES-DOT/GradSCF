@@ -4,6 +4,7 @@ Hosts the former top-level helper modules:
 
 - ``api``: simplified strict-JAX public API entry points
 - ``device``: JAX device placement helpers
+- ``nac``: nonadiabatic and response-mode couplings
 - ``features``: grid-based XC feature computation
 - ``jax_runtime``: JAX runtime configuration (persistent compile cache)
 - ``protocols``: typing Protocols for XC functionals and models
@@ -19,6 +20,7 @@ from importlib import import_module
 _SUBMODULES = (
     "api",
     "device",
+    "nac",
     "features",
     "jax_runtime",
     "protocols",

@@ -23,7 +23,7 @@ from gradscf.solvers import EigenResponseConfig, EigenSolverConfig, solve_hermit
 from .molecular_response import MolecularEnergy
 from ._ro_gw_response import MolecularROGW
 
-__all__ = ["MolecularGW", "MolecularROGW"]
+__all__ = ["MolecularGW", "MolecularROGW", "bse_nac_problem"]
 
 
 def _canonical(c, f, density, metric, nocc, occupancy):
@@ -386,15 +386,13 @@ class MolecularGW:
         """Evaluate the live endpoint. An evGW seed overrides the constructor default."""
         return self._solve(coordinates, initial_guess=initial_guess)[0]
 
-    def optical(self, coordinates, *, config=None, occupied=None, virtual=None, initial_guess=None):
-        """Return (GW result, BSE result, moving MO position, excitation space).
-
-        This is a complete dOmega/dR or optical-property geometry map, not a
-        definition of a variational GW+BSE total excited-state energy.
-        Full BSE and TDA have their separate shared response contracts.
-        """
+    def _optical_space(self, occupied, virtual):
         if self.method == "scgw":
             raise NotImplementedError("Matsubara scGW has no QP poles for a static optical/BSE reference.")
+        return bse.make_bse_space(self.nmo, self.nocc, occupied=occupied, virtual=virtual)
+
+    def _bse_inputs(self, coordinates, initial_guess):
+        """Share moving GW, optical vertices and screening windows across properties."""
         result, (inputs, packed) = (self._solve(coordinates) if initial_guess is None else
                                     self._solve(coordinates, initial_guess=initial_guess))
         full = tuple(range(self.nmo))
@@ -434,17 +432,69 @@ class MolecularGW:
             # qsGW changes the orbital frame. Partial windows may also
             # require optical columns absent from the original QP request.
             factors = _mo_factors(packed, result.mo_coeff, max_memory=self.max_memory)
-        space = bse.make_bse_space(self.nmo, self.nocc, occupied=occupied, virtual=virtual)
         screening = bse.make_bse_space(self.nmo, self.nocc,
             occupied=result.screening_occupied, virtual=result.screening_virtual)
-        response = bse.run_bse(result.mo_energy, result.screening_energy, factors, space,
-            mo_eri=mo_eri, screening_space=screening, qp_computed_mask=result.qp_computed_mask,
-            qp_converged_mask=result.converged_mask, config=config)
+        return result, dict(
+            qp_energy=result.mo_energy, screening_energy=result.screening_energy,
+            mo_factors=factors, mo_eri=mo_eri, screening_space=screening,
+            qp_computed_mask=result.qp_computed_mask, qp_converged_mask=result.converged_mask,
+        )
+
+    def optical(self, coordinates, *, config=None, occupied=None, virtual=None, initial_guess=None):
+        """Return (GW result, BSE result, moving MO position, excitation space).
+
+        This is a complete dOmega/dR or optical-property geometry map, not a
+        definition of a variational GW+BSE total excited-state energy.
+        Full BSE and TDA have their separate shared response contracts.
+        """
+        space = self._optical_space(occupied, virtual)
+        result, inputs = self._bse_inputs(coordinates, initial_guess)
+        response = bse.run_bse(space=space, config=config, **inputs)
         moving = replace(self.reference.parameters, centers=coordinates[self.reference.owners],
                          nuclear_coords=coordinates)
         position = self.reference._position_integrals(moving)
         dipole = jnp.einsum("xpq,...pi,...qj->...xij", position, result.mo_coeff, result.mo_coeff)
         return result, response, dipole, space
+
+    def nac_problem(self, *, config, occupied=None, virtual=None, initial_guess=None,
+                    _reference_qp=None):
+        """Static BSE mode couplings in the moving GW orbital frame (bohr).
+
+        The NAC solver controls root selection. The BSE config specifies the
+        kernel, spin and screening. Coordinates move the QP and screening
+        spectra as in optical(). The bra frame is held fixed locally, so the
+        orbital connection is first order and follows one smooth QP branch.
+        Spin-conserving unrestricted calculations require RI and singlet=None.
+        Only singlet TDA defines the reference-to-excited singles coupling.
+        """
+        from gradscf.bse.response import _build_operators
+        from gradscf.tools.nac import Operators, Problem, orbital_transport
+
+        space = self._optical_space(occupied, virtual)
+        if self.unrestricted and self.auxiliary is None:
+            raise NotImplementedError("Matrix-free spin BSE couplings require an auxiliary basis")
+        if (config.singlet is None) != self.unrestricted:
+            raise ValueError("Use singlet=None for unrestricted spin-conserving BSE only")
+
+        def build(coordinates):
+            result, inputs = self._bse_inputs(coordinates, initial_guess)
+            a, b, valid, _, _ = _build_operators(space=space, config=config, **inputs)
+            if _reference_qp is not None:
+                # Reject a different endpoint after rebuilding a live facade.
+                valid &= jnp.allclose(result.mo_energy, _reference_qp, atol=1.e-6, rtol=0.)
+            # Differentiate the ket only, sharing the reference solve for both sides.
+            cross = self._cross_overlap(jax.lax.stop_gradient(coordinates), coordinates)
+            c = result.mo_coeff
+            overlap = jax.lax.stop_gradient(c).swapaxes(-1, -2) @ cross @ c
+            transport = orbital_transport(
+                overlap, nocc=self.nocc, occupied=space.occupied, virtual=space.virtual,
+                singlet=config.singlet,
+            )
+            return Operators(a, b=b, transport=transport, valid=valid)
+
+        return Problem(coordinates=self.coordinates, build=build,
+                       kind="tda" if config.tda else "rpa",
+                       ground=bool(config.tda and config.singlet), first_order=True)
 
     def transition_dipole_response(self, coordinates, *, config=None, state=0,
                                    cotangents=None, batch_size=None, initial_guess=None):
@@ -475,3 +525,52 @@ class MolecularGW:
         mu, (gradient,), (qp, excited) = bse.transition_dipole_response(
             moments, coordinates, cotangents=cotangents, batch_size=batch_size, has_aux=True)
         return qp, excited, mu, gradient
+
+
+def bse_nac_problem(bs):
+    """Local NAC adapter for a molecular BSE backed by a converged GW facade.
+
+    Use explicit GW density fitting or restricted conventional integrals, a
+    complete QP spectrum and the GW screening window. A fresh evGW solve is
+    seeded at the original solution. Rebuilt QP levels must agree to 1e-6 Ha.
+    For independent branch control construct MolecularGW.nac_problem directly.
+    """
+    if not isinstance(bs, bse.BSE) or not isinstance(bs.source, (gw.GW, gw.UGW)):
+        raise TypeError("BSE couplings require a live molecular GW or UGW source")
+    source = bs.source
+    if source.method not in ("g0w0", "evgw0", "evgw"):
+        raise NotImplementedError("The BSE facade adapter supports G0W0, evGW0 and evGW")
+    if bs.result is None:
+        source.state_signature()
+    elif bs._key() != bs._state_key or not np.all(bs.result.converged & bs.result.stable):
+        raise RuntimeError("BSE source or settings changed or roots are unstable; rerun BSE")
+    result = source.result
+    if not result.converged or not np.all(result.qp_computed_mask):
+        raise ValueError("BSE couplings require a converged full QP spectrum")
+    if source.auxbasis is None and not source._conventional:
+        raise NotImplementedError("Select an explicit GW density_fit(auxbasis) or conventional()")
+    if bs.matrix_free is not None and not (
+            bs.matrix_free is True and source._conventional and bs.solver == "davidson"):
+        raise NotImplementedError("Explicit matrix_free must be True with conventional GW and Davidson")
+    if (source.screening_config is not None or source.drpa_rank is not None
+            or getattr(source, "iw_time_grid", None) is not None
+            or getattr(source, "continuation_steps", 0) or getattr(source, "_streamed_ri", False)
+            or bs.screening_occupied is not None or bs.screening_virtual is not None):
+        raise NotImplementedError("Use standard GW screening and its default BSE screening window")
+
+    options = dict(method=source.method, nw=source.nw, eta=source.eta, auxbasis=source.auxbasis,
+                   max_memory=source.max_memory, retarded_config=source.retarded_config,
+                   frequency=source.frequency, wac=source.wac)
+    if isinstance(source, gw.GW):
+        options.update(g_orbitals=source.g_orbitals, screening_occupied=source.screening_occupied,
+                       screening_virtual=source.screening_virtual)
+    if source.method == "g0w0":
+        options.update(qp_solver=source.qp_solver, qp_policy=source.qp_policy,
+                       qp_scan=source.qp_scan, qp_tol=1.e-6)  # Match the facade G0W0 tolerance.
+    else:
+        options.update(qp_initial=result.mo_energy, ev_solver=source.ev_solver,
+                       max_cycle=source.max_cycle, conv_tol=source.conv_tol, damp=source.damp,
+                       diis_space=source.diis_space, broadening=source.broadening)
+    return MolecularGW(source._scf, **options).nac_problem(
+        config=bs._config(), occupied=bs.occupied, virtual=bs.virtual, _reference_qp=result.mo_energy,
+    )
