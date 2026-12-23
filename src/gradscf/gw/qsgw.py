@@ -49,7 +49,7 @@ from ..solvers import LinearSolverConfig, solve_linear
 from ..solvers.memory import plan_nonlinear
 from ..solvers.nonlinear import NonlinearConfig, attach_root
 from ..solvers.nonlinear.diis import diis_extrapolate
-from .outer_response import linear_config, require_occupation_gap, require_valid
+from .outer_response import _on_failure, linear_config, require_occupation_gap, require_valid
 from ._continuation import check_steps, continuation_seed, path_width, stopped_trajectory
 from gradscf.integrals.molecular.jk import build_j_from_df, build_jk_from_df
 from .freq import scaled_legendre_grid
@@ -808,10 +808,8 @@ def _fixed_frame_qsgw(*, mo_energy, coeff, nocc, df_factors, source, hcore, nw, 
     valid = done & gap_ok
     # The final candidate can be a mixed update if the iteration limit was
     # reached. Its isolation check is independent of the undamped residuals.
-    def fail():
-        jax.debug.callback(_raise_qsgw_failure, iterations, residuals, min_gap, tol,
-                           tol_density, converged=done, gap_ok=gap_ok, gap_threshold=gap_threshold)
-    jax.lax.cond(valid, lambda: None, fail)
+    _on_failure(valid, _raise_qsgw_failure, iterations, residuals, min_gap, tol, tol_density,
+                converged=done, gap_ok=gap_ok, gap_threshold=gap_threshold)
     preconditioner = None
     if response_preconditioner:
         preconditioner = pole_inverse(energies, rotation, 1.)

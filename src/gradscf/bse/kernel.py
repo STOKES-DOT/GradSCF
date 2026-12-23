@@ -37,7 +37,7 @@ def build_tda_operator(
         diagonal = diagonal + 2.0 * jnp.sum(lov**2, axis=0)
     # With a small occupied space, move the symmetric inverse dielectric
     # to the occupied side once. Keep one Qoo panel and no screened Qvv.
-    screen_occupied = screening.cholesky is not None and no <= min(nv, block_size)
+    screen_occupied = screening.direct and no <= min(nv, block_size)
     if screen_occupied:
         loo = apply_static_screening(screening, loo)
     diag_oo = jnp.diagonal(loo, axis1=1, axis2=2)
@@ -99,8 +99,8 @@ def build_bse_operators(
 ):
     """Return A/B actions with bounded occupied-side screening.
 
-    B[ia,jb] = kappa (ia|jb) - W[ib,aj]. Screening is applied after
-    contraction with the trial vectors, in bounded occupied-index blocks.
+    B[ia,jb] = kappa (ia|jb) - W[ib,aj]. Reuse the screened diagonal
+    panel when all occupied-virtual pairs fit. Otherwise stream blocks.
     """
     if isinstance(space, SpinBSESpace):
         return _spin_operators(qp_energy, mo_factors, space, screening,
@@ -119,9 +119,15 @@ def _build_b_operator(a, lov, space, screening, singlet, block_size):
     vertex = lov.reshape(naux, space.size)
     diagonal = (2.0 * jnp.sum(vertex**2, axis=0) if singlet
                 else jnp.zeros(space.size, dtype=lov.dtype))
+    # The diagonal already needs epsilon^-1 L_ov. Retain at most one
+    # direct-solve panel for W[ib,aj]. Bare exchange still uses lov.
+    cache = screening.direct and space.size <= block_size
+    direct_vertex = lov
     for start in range(0, space.size, block_size):
         pairs = vertex[:, start : start + block_size]
         screened = apply_static_screening(screening, pairs)
+        if cache:
+            direct_vertex = screened.reshape(lov.shape)
         diagonal = diagonal.at[start : start + block_size].add(
             -jnp.sum(pairs * screened, axis=0)
         )
@@ -133,9 +139,11 @@ def _build_b_operator(a, lov, space, screening, singlet, block_size):
         state = replace(screening, valid=screening.valid != 0)
         if no * x.shape[-1] <= nv:
             rhs = jnp.einsum("Pib,jbk->Pijk", occupied_virtual_pairs, x)
-            screened = solve_static_screening(state, rhs).solution
-            return jnp.einsum("Pja,Pijk->iak", lov, screened)
-        screened = apply_static_screening(state, occupied_virtual_pairs)
+            if not cache:
+                rhs = solve_static_screening(state, rhs).solution
+            return jnp.einsum("Pja,Pijk->iak", lov, rhs)
+        screened = (occupied_virtual_pairs if cache else
+                    apply_static_screening(state, occupied_virtual_pairs))
         out = jnp.zeros((occupied_virtual_pairs.shape[1], nv, x.shape[-1]), dtype=x.dtype)
         for start in range(0, naux, block_size):
             partial = jnp.einsum("Pib,jbk->Pijk", screened[start:start+block_size], x)
@@ -151,7 +159,7 @@ def _build_b_operator(a, lov, space, screening, singlet, block_size):
             y = jnp.zeros_like(x, dtype=jnp.result_type(lov, x))
         for start in range(0, no, block_size):
             y = y.at[start : start + block_size].add(
-                -direct_block(x, lov[:, start : start + block_size])
+                -direct_block(x, direct_vertex[:, start : start + block_size])
             )
         return require_converged_derivative(y.reshape(space.size, -1), screening.valid != 0)
 

@@ -74,7 +74,7 @@ def run_restricted_scf(
     skip_first_fock_damping, density, mo_coeff, mo_occ, mo_energy, raw_fock,
     j_mat, k_mat, force_density_damping=False, density_convergence_tol=None,
     eigenvalue_jitter=0., refresh_on_convergence=False, store_iterates=True, prepare=None,
-    record_history=False,
+    record_history=False, _numerical_seed=False,
 ):
     """Adapt restricted Fock data and optional iterate histories to solve_scf."""
     use_fock_damping = jnp.finfo(h.dtype).bits >= 64 and not force_density_damping
@@ -106,7 +106,7 @@ def run_restricted_scf(
         diis_error=lambda f, state: orthonormal_diis_error(f, state.density, s, diis_basis),
         orbital_gradient=lambda state: orbital_gradient_norm(state.fock, state.mo_coeff, mo_occ_fixed),
         shift_fock=lambda f, state: apply_level_shift(f, s, state.density, cfg.level_shift),
-        config=config, initial_last_fock=h)
+        config=config, initial_last_fock=h, _numerical_seed=_numerical_seed)
     state = result.state
     histories = result.history.iterates if store_iterates else ((), (), ())
     legacy = (result.converged, result.cycles, state.density, state.mo_coeff,
@@ -121,7 +121,7 @@ def run_unrestricted_scf(
     conv_tol_grad=1e-7, orthogonalization_eps, convergence_metric="energy_and_residual",
     level_shift=0., eigenvalue_jitter=0., iterate_selection="final", orthogonalizer=None,
     state_evaluator=None, initial_aux=(), refresh_on_convergence=False, return_state=False, prepare=None,
-    record_history=False, cycle_observer=None,
+    record_history=False, cycle_observer=None, _numerical_seed=False,
 ):
     """Adapt fixed spin occupations; retain the historical eleven-value result.
 
@@ -160,7 +160,7 @@ def run_unrestricted_scf(
         orbital_gradient=lambda state: orbital_gradient_norm(state.fock, state.mo_coeff, occupations),
         shift_fock=lambda f, state: jax.vmap(
             lambda fs, dm: apply_level_shift(fs, overlap, 2*dm, level_shift))(f, state.density),
-        config=config, initial_last_fock=effective)
+        config=config, initial_last_fock=effective, _numerical_seed=_numerical_seed)
     rms = result.history.density_rms
     finite = jnp.isfinite(rms)
     best_index = jnp.where(jnp.any(finite), jnp.argmin(jnp.where(finite, rms, jnp.inf)),

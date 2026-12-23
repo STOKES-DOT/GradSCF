@@ -57,6 +57,48 @@ cumulative validity flag. The energy uses the active surface. The two
 population estimators can differ, particularly after frustrated hops.
 Ensembles store reduced quantities as they advance.
 
+## Multi-device ensembles
+
+Use the same model, packet and random key for a paired single-device and
+multi-device run. This example uses the LVC setup above. For on-the-fly
+dynamics replace the model with a `dynamic.molecular` instance and supply a
+packet in flattened Cartesian coordinates.
+
+~~~python
+gpus = jax.local_devices(backend="gpu")
+
+def propagate(key, devices):
+    return dynamic.fssh(model, packet, key=key, ntraj=4096, method="local",
+                        devices=devices, **settings)
+
+single = jax.jit(lambda k: propagate(k, None))
+distributed = jax.jit(lambda k: propagate(k, gpus))
+reference = jax.block_until_ready(single(key))
+result = jax.block_until_ready(distributed(key))
+assert result.valid.all()
+print(result.energy.sharding, result.hops.sum())
+~~~
+
+- `devices=None` preserves single-device execution. A sequence selects
+  distinct devices on one host and one platform. `ntraj` is the global count.
+  Each device receives complete trajectories, including their SCF, GW and
+  Davidson guesses. Individual electronic solves stay on one device.
+- Starting coordinates, labels and random draws use the original global
+  indexing. The first few devices take one extra trajectory for an uneven
+  split. There are no padded SCF evaluations. Collective sums, maxima and
+  validity checks combine the time series after propagation. The result is
+  replicated. Floating-point reductions can differ in the last few bits.
+- `trajectory_batch_size` independently bounds the number of trajectories
+  carried in each local block. With the default `None`, molecular evaluations
+  run sequentially within each device and fixed-basis models use vectorization.
+  Explicit blocks of width greater than one also vectorize molecular
+  evaluations. Some native integrals still run serially over different
+  geometries, so this can be slower. Width one minimizes live electronic
+  storage. Initial samples and random draws still use the global count.
+- For timings, compile each configuration once, synchronize each repetition
+  and compare at fixed total trajectory count. Check event counts, active
+  populations, energy drift and validity before interpreting speedups.
+
 ## On-the-fly molecular trajectories
 
 Start with a converged real mean-field object. This example starts on S₂
@@ -126,6 +168,105 @@ accepted and frustrated flags, and minimum overlap. Discard samples starting
 at the first false validity flag. Molecular trajectories stop evaluating
 new electronic geometries there. At a degeneracy use the complete projected
 cluster in a local model instead of assigning an individual force.
+
+### Electronic reuse and response
+
+`dynamic.molecular(..., warm_start=True, response="active")` is the default.
+Each trajectory owns its previous numerical guesses. The solver recomputes
+the integrals, SCF stationary point and excitation spectrum at the new
+geometry. Gradients refer to that point alone. No differentiation passes
+through the guess or the random hop decision.
+
+- The SCF solver reorthonormalizes the previous orbitals in the new AO metric.
+- Standard evGW₀ and evGW (CD or poles) add the previous QP corrections to
+  the new mean-field levels after matching orbitals by absolute MO overlap.
+  Each row and column must have one match of at least 0.9. An ambiguous match,
+  a change of occupation or orbital window, or an invalid predicted gap
+  restores the mean-field guess. Explicit QP seeds, continuation, adaptive
+  solvers and WAC retain their own initialization. G₀W₀ and qsGW keep
+  their original QP root selection and effective Hamiltonian initialization.
+- Davidson transports the previous amplitudes into the new occupied and
+  virtual spaces. Full RPA transports both X and Y. Only spare initial
+  columns are replaced. The independent search directions, boundary root,
+  stability tests and convergence tolerances remain in force. Dense solvers
+  ignore this optimization. Check difficult crossings against a cold solve.
+
+For a window of K states, `response="full"` differentiates K(K+1)/2 entries
+at every endpoint. `response="active"` uses one force pullback for the
+Verlet kick. A proposed hop needs one additional coupling vector. After a
+successful hop the new force seeds the next kick. All use the same electronic
+linearization. Local propagation uses signed overlaps. Adiabatic propagation
+also contracts the derivative matrix with the incoming and outgoing drift
+velocities by JVP. The next step carries the outgoing contraction, so the
+linearization can be released. A failed derivative invalidates the step.
+
+Use `warm_start=False` to disable continuation independently of the response
+setting. Pass `--baseline` to the H₃⁺ example for a cold, full comparison.
+Check the validity mask, energies, populations and hop records with the same
+random key. Eigenvector signs can differ. Standalone `live.evaluate(q)` always
+returns the complete gradient tensor and honors `batch_size`.
+
+### Small GPU systems
+
+For a fixed primitive basis and a moving geometry, the strict GPU path
+computes the ordered cross-geometry overlap directly from the two sets
+of shell centers. Its derivative moves the ket in the local connection.
+The numerical orbital guess and Davidson solve can stop when converged.
+Explicit differentiation through iterations retains the bounded scan.
+For up to eight real HF orbital rotations, the moving GPU reference uses
+a direct solve of the current orbital Jacobian when the memory budget
+permits. Both tangent and transpose solutions must pass the original
+linear residual check. Larger problems keep the iterative response.
+
+~~~python
+from gradscf import ci, dynamic, scf
+
+mf = scf.RHF(mol, execution_device="gpu", strict_gpu=True,
+             jk_backend="direct", direct_scf_tol=0., init_guess="hcore").run()
+live = dynamic.molecular(ci.CIS(mf), states=(0, 1, 2), integral_cache="auto")
+~~~
+
+The default `integral_cache="none"` retains direct J/K. With `"auto"`,
+eligible moving RHF/UHF references reuse a full, unscreened FP64 AO ERI
+tile across SCF, orbital response and excitation calculations at **one**
+geometry. The CUDA slab kernel recomputes it at each new geometry and
+provides its coordinate derivatives. No integral values cross time steps.
+The tile is limited to 128 KiB, with a separate workspace check. It requires
+a strict GPU reference, `forward="scf"`, zero screening and a supported
+Cartesian s–g shell layout (including equivalent spherical s/p bases).
+Unsupported layouts, larger windows, CPU and hybrid execution retain
+the original integral route. A moving GW model keeps its own post-SCF
+auxiliary basis and screening policy.
+
+### Screening in a moving RI basis
+
+For direct RI-BSE the trajectory can retain one numerical inverse of the
+static dielectric at a reference geometry. For a new geometry R and RHS B,
+the predictor M supplies an initial solution and corrections
+
+$$
+X_0=MB,\qquad X_{j+1}=X_j+M(B-\epsilon_R X_j).
+$$
+
+Every action uses the new gaps and RI vertices. After at most four corrections,
+an unresolved block falls back to a fresh Cholesky solve. The original
+residual tolerance still applies. Implicit differentiation uses the current
+operator for primal and transpose solves, so the response contains
+$\epsilon_R^{-1}(dB-d\epsilon_R X)$. The predictor carries no gradient.
+The next step receives a refreshed inverse when any nucleus has moved more
+than 0.025 bohr from the last refresh. This distance controls cost only.
+
+`reuse_screening=None` selects narrow direct windows when the auxiliary
+dimension is at least 192 on CPU or 384 on GPU and at least 32 times the
+total number of occupied pair and required occupied–virtual columns. The inverse is limited to
+32 MiB and 1/32 of the molecular memory budget per trajectory. Use
+`reuse_screening=False` to disable it, or `True` to request reuse within the
+budget on a moving direct RI reference. Static refinement needs the occupied
+and, for full BSE, occupied–virtual panels to fit their block limits. The
+retarded auxiliary CD solver can also use the inverse as a preconditioner for
+G₀W₀, evGW₀ and evGW. Shifted and spectral solvers keep their own numerical
+frames. The code never carries a physical W between geometries. Four-center
+and matrix-free GMRES screening retain their existing storage policies.
 
 ## From a molecular crossing to the model
 

@@ -1,4 +1,6 @@
 """Real-axis dispatch, streaming and coupled molecular response."""
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -11,7 +13,8 @@ from test_shifted_cd import context
 from test_spin_shifted_cd import _solve
 
 
-def test_bodipy_real_axis_uses_auxiliary_panels_without_global_projection():
+@pytest.mark.parametrize("spectral", [False, True])
+def test_bodipy_real_axis_uses_auxiliary_panels_without_global_projection(spectral):
     q, n, no = 1184, 231, 49
     def shape(*dims):
         return jax.ShapeDtypeStruct(dims, jnp.float64)
@@ -22,6 +25,11 @@ def test_bodipy_real_axis_uses_auxiliary_panels_without_global_projection():
     assert 1 < plan.ri_panel_size <= 256
     assert plan.resident_bytes + plan.working_bytes <= .8 * 22500e6
 
+    # This budget can fit a full dRPA preconditioner. Explicitly cover
+    # both its default dispatch and the bounded auxiliary inverse.
+    if not spectral:
+        plan = replace(plan, allow_spectral_ri=False)
+
     def prepare(e, ov, b):
         shared = dict(channels=((e, ov, 2.),), eta=.001, execution_plan=plan)
         sh, rows = _shifted_cd.prepare_cd(shared, dict(b_pm=b, b_mp=b), None, graphical=True)
@@ -30,7 +38,12 @@ def test_bodipy_real_axis_uses_auxiliary_panels_without_global_projection():
 
     state = jax.eval_shape(prepare, shape(n), shape(q, no, n-no), shape(n, q, n))
     assert state.vertices.shape == (q, no*(n-no))
-    assert state.inverse.shape == (q, q)
+    if spectral:
+        omega, projection = state.inverse
+        assert omega.shape == (no*(n-no),)
+        assert projection.shape == (no*(n-no), q)
+    else:
+        assert state.inverse.shape == (q, q)
     assert _memory._ri_layout(q, no*(n-no), n*n, 1) == (0, 0)
 
     def predictor(x, ov, b):

@@ -29,9 +29,9 @@ from dataclasses import dataclass
 from math import isfinite
 from numbers import Integral
 from typing import NamedTuple
-from ..solvers import LinearOperator, LinearSolverConfig, solve_linear, solve_complex
+from ..solvers import LinearOperator, LinearResult, LinearSolverConfig, solve_linear, solve_complex
 from ..scf._pytree import pytree_dataclass
-from ..solvers.diagnostics import require_converged_derivative
+from ..solvers.diagnostics import linear_residual, require_converged_derivative
 
 
 @dataclass(frozen=True)
@@ -139,6 +139,21 @@ class StaticScreening:
     inverse_gaps: object = None
     config: object = None
     cholesky: object = None
+    preconditioner: object = None
+
+    @property
+    def direct(self):
+        return self.cholesky is not None or self.preconditioner is not None
+
+    def numerical_factor(self):
+        """A stopped direct factor for this geometry, also used for repairs."""
+        if self.cholesky is not None:
+            return jax.lax.stop_gradient(self.cholesky)
+        if self.preconditioner is None:
+            raise ValueError("A matrix-free GMRES state has no direct factor")
+        l = self.transition_factors
+        dielectric = jnp.eye(self.naux, dtype=l.dtype) + 4*(l*self.inverse_gaps) @ l.T
+        return jnp.linalg.cholesky(jax.lax.stop_gradient(dielectric))
 
     @property
     def naux(self):
@@ -161,7 +176,7 @@ class StaticScreening:
 
 def build_static_screening(
     mo_energy, mo_factors, *, occupied, virtual, gap_tol=1e-10, max_aux=1024,
-    config=None
+    config=None, numerical_inverse=None
 ):
     """Static RPA epsilon=I-Pi(0) for metric-whitened real factors.
 
@@ -175,6 +190,8 @@ def build_static_screening(
     inputs retain diagnostics with valid=False; there is no gap clipping model.
     A GMRES LinearSolverConfig stores only transition factors and gaps, never
     the dense dielectric. Direct screening is the default bounded reference.
+    A previous auxiliary inverse may precondition a narrow direct solve.
+    The current operator determines the solution and all derivatives.
     """
     e, l = jnp.asarray(mo_energy), jnp.asarray(mo_factors)
     unrestricted = e.ndim == 2
@@ -228,6 +245,13 @@ def build_static_screening(
                         jnp.where(gaps > gap_tol, gaps, 1.)).reshape(-1))
     lov = jnp.concatenate(vertices, axis=1)
     inverse_gaps = jnp.concatenate(weights)
+    if numerical_inverse is not None:
+        numerical_inverse = jnp.asarray(numerical_inverse)
+        if (cfg.method != "direct" or numerical_inverse.shape != (lov.shape[0],)*2
+                or numerical_inverse.dtype != dtype):
+            raise ValueError("A screening predictor requires a matching direct RI space")
+        return StaticScreening(None, valid, minimum, lov, inverse_gaps, cfg,
+                               preconditioner=jax.lax.stop_gradient(numerical_inverse))
     if cfg.method == "gmres":
         return StaticScreening(None, valid, minimum, lov, inverse_gaps, cfg)
     dielectric = jnp.eye(lov.shape[0], dtype=dtype) + 4 * (lov * inverse_gaps) @ lov.T
@@ -235,11 +259,54 @@ def build_static_screening(
                            cholesky=jnp.linalg.cholesky(dielectric))
 
 
+def _refine_static(state, rhs):
+    """Correct a numerical inverse on current RHS, with a fresh SPD solve on failure.
+
+    The solve is opaque to AD. Primal, tangent and transposed RHS are each
+    checked against the live dielectric. No stopped matrix enters its action.
+    """
+    from jax.scipy.linalg import cho_solve
+    cfg = state.config
+    predict = jax.lax.stop_gradient(state.preconditioner)
+    action = state.operator().apply
+
+    def solve(operator, b):
+        target = cfg.atol / (b.shape[1]**.5) + cfg.rtol*jnp.linalg.norm(b, axis=0)
+
+        def check(i, x):
+            residual = b-operator(x)
+            norm = jnp.linalg.norm(residual, axis=0)
+            return i, x, residual, norm
+
+        def correct(data):
+            i, x, residual, _ = data
+            return check(i+1, x + predict @ residual)
+
+        def pending(data):
+            i, _, _, norm = data
+            return (i < 4) & jnp.all(jnp.isfinite(norm)) & jnp.any(norm > .25*target)
+
+        result = jax.lax.while_loop(pending, correct, check(0, predict @ b))
+
+        def rebuild():
+            return cho_solve((state.numerical_factor(), True), b)
+
+        # A vmapped cond would factor the whole batch even on a clean hit.
+        _, x = jax.lax.while_loop(lambda s: s[0], lambda _: (False, rebuild()),
+                                  (~jnp.all(result[3] <= target), result[1]))
+        norm, valid = linear_residual(operator, x, b, rtol=cfg.rtol, atol=cfg.atol)
+        return jnp.where(valid, x, jnp.nan), (norm, valid)
+
+    x, (norm, valid) = jax.lax.custom_linear_solve(
+        action, rhs, solve=solve, symmetric=True, has_aux=True)
+    return LinearResult(x, norm, valid, jnp.where(valid, 0, 1))
+
+
 def solve_static_screening(state, values):
     """Return the checked full-W solve and residual diagnostics.
 
-    Direct mode reuses the state's dense Cholesky factor; GMRES processes
-    columns sequentially with the shared implicit primal/transpose rules.
+    Direct mode uses Cholesky or a residual-checked numerical predictor.
+    GMRES processes columns sequentially with implicit primal and transpose solves.
     The solution alone remains a linear action in RHS for kernel transposes.
     Input validity and true solve residuals are included in converged/status.
     """
@@ -254,10 +321,10 @@ def solve_static_screening(state, values):
     cfg = state.config or LinearSolverConfig(
         method="direct", rtol=1e-11, atol=1e-13, max_dense=max(1, naux)
     )
-    op = state.operator()
     # Use the physical residual metric. Left diagonal preconditioning can
     # satisfy JAX's stopping test before the unpreconditioned residual passes.
-    out = solve_linear(op, rhs, config=cfg, cholesky=state.cholesky)
+    out = (_refine_static(state, rhs) if state.preconditioner is not None and rhs.size else
+           solve_linear(state.operator(), rhs, config=cfg, cholesky=state.cholesky))
     valid = state.valid & out.converged
     solution = require_converged_derivative(out.solution, state.valid)
     solution = jnp.where(state.valid, solution, jnp.nan).reshape(values.shape)

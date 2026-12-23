@@ -79,7 +79,8 @@ def _shift_layout(n, q, p, g, spins, available, search, *, ri, auxiliary):
     return None
 
 
-def prepare_cd(shared, stacked, scan, *, graphical, fixed=None, drpa_rank=None, targets=None):
+def prepare_cd(shared, stacked, scan, *, graphical, fixed=None, drpa_rank=None, targets=None,
+               ri_inverse=None):
     """Select once per W spectrum. Retries only slice external orbital data."""
     rows = stacked if isinstance(stacked, tuple) else (stacked,)
     if drpa_rank is not None and graphical and shared.get("transition") is None:
@@ -108,7 +109,9 @@ def prepare_cd(shared, stacked, scan, *, graphical, fixed=None, drpa_rank=None, 
 
     width = 0. if plan.spectral_width else shared["eta"]
     if fixed is None:
-        panel = choose_panel(prepare_ri_panel(shared["channels"], width), plan, p*g*len(rows))
+        options = {} if ri_inverse is None else dict(inverse=ri_inverse)
+        base = prepare_ri_panel(shared["channels"], width, **options)
+        panel = choose_panel(base, plan, p*g*len(rows))
     else:
         panel = fixed
     if graphical:
