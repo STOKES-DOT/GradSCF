@@ -1,19 +1,29 @@
-"""Adiabatic propagation using the velocity contraction of a derivative coupling."""
+"""Adiabatic propagation using velocity-projected derivative couplings."""
 import jax
 import jax.numpy as jnp
 
-from ._electronic import eigenframe, unitary
+from ._electronic import eigenframe, interpolate_unitary, unitary
 
 
-def _align(source, target, coefficients):
-    # The frame may flip either real eigenvector independently. Preserve
-    # energy labels. A zero same-root overlap cannot fix the relative sign.
+def _phase(signs, c):
+    return signs*c if c.ndim == 1 else signs[:, None]*c
+
+
+def _align(source, target, c):
+    # Keep energy labels. Zero same-root overlap cannot fix a phase.
     dots = jnp.sum(source * target, axis=0)
-    return coefficients*jnp.where(dots < 0, -1., 1.), jnp.all(abs(dots) > 1.e-12)
+    return _phase(jnp.where(dots < 0, -1., 1.), c), jnp.all(abs(dots) > 1.e-12)
+
+
+def _generator(energies, derivative, gap_tol):
+    gaps = energies[None, :] - energies[:, None]
+    mask = abs(gaps) > gap_tol
+    tau = jnp.where(mask, derivative / jnp.where(mask, gaps, 1.), 0.)
+    return jnp.diag(energies) - 1j*tau
 
 
 def propagate(model, q0, q1, left, right, c, dt, substeps, gap_tol):
-    """Exponential midpoint rule on a straight nuclear segment."""
+    """Evaluate the adiabatic generator at each electronic midpoint."""
     velocity = (q1-q0)/dt
 
     def step(i, state):
@@ -21,14 +31,23 @@ def propagate(model, q0, q1, left, right, c, dt, substeps, gap_tol):
         q = q0 + ((i+.5)/substeps)*(q1-q0)
         h, dh = jax.jvp(model.hamiltonian, (q,), (velocity,))
         mid = eigenframe(h)
-        u, energies = mid.vectors, mid.energies
+        u = mid.vectors
         a, aligned = _align(frame, u, a)
-        resolved = mid.resolved(gap_tol)
-        gap = jnp.where(resolved, energies[1]-energies[0], 1.)
-        tau = u[:, 0] @ dh @ u[:, 1] / gap
-        effective = jnp.diag(energies) - 1j*jnp.array([[0., tau], [-tau, 0.]])
-        return unitary(effective, dt/substeps) @ a, u, valid & aligned & resolved
+        effective = _generator(mid.energies, u.T @ dh @ u, gap_tol)
+        return unitary(effective, dt/substeps) @ a, u, valid & aligned & mid.resolved(gap_tol)
 
     a, frame, ok = jax.lax.fori_loop(0, substeps, step, (c, left.vectors, jnp.asarray(True)))
     a, aligned = _align(frame, right.vectors, a)
     return a, ok & aligned
+
+
+def interpolate(left, right, overlap, velocity, c, dt, substeps, gap_tol, min_overlap):
+    """Reuse molecular endpoint derivatives, in the left electronic gauge."""
+    dots = jnp.diag(overlap)
+    signs = jnp.where(dots < 0, -1., 1.)
+    h0 = _generator(left.energies, left.gradient @ velocity, gap_tol)
+    h1 = _generator(right.energies, right.gradient @ velocity, gap_tol)
+    h1 = signs[:, None] * h1 * signs[None, :]
+
+    final = interpolate_unitary(h0, h1, c, dt, substeps)
+    return _phase(signs, final), jnp.all(abs(dots) >= min_overlap)

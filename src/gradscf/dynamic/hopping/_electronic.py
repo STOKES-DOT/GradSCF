@@ -1,6 +1,7 @@
-"""Small two-state operations in atomic units."""
+"""Small electronic operations in atomic units."""
 from typing import NamedTuple
 
+import jax
 import jax.numpy as jnp
 from jaxtyping import Array
 
@@ -10,15 +11,18 @@ class Frame(NamedTuple):
     vectors: Array
 
     def resolved(self, tolerance):
-        return self.energies[1] - self.energies[0] > tolerance
+        return jnp.all(jnp.diff(self.energies) > tolerance)
 
 
 def eigenframe(h):
     """Ascending energies and orthonormal columns for real symmetric H."""
-    if h.shape != (2, 2) or jnp.iscomplexobj(h):
-        raise ValueError("Surface hopping requires a real two-state Hamiltonian")
+    if h.ndim != 2 or h.shape[0] != h.shape[1] or h.shape[0] < 2 or jnp.iscomplexobj(h):
+        raise ValueError("Surface hopping requires a real symmetric Hamiltonian with at least two states")
     tol = 64*jnp.finfo(h.dtype).eps*jnp.maximum(1., jnp.max(abs(h)))
-    valid = jnp.all(jnp.isfinite(h)) & (abs(h[0, 1]-h[1, 0]) <= tol)
+    valid = jnp.all(jnp.isfinite(h)) & jnp.all(abs(h-h.T) <= tol)
+    if h.shape[0] > 2:
+        e, u = jnp.linalg.eigh(h)
+        return Frame(jnp.where(valid, e, jnp.nan), u)
     mean = jnp.where(valid, .5*(h[0, 0]+h[1, 1]), jnp.nan)
     z, x = .5*(h[0, 0]-h[1, 1]), h[0, 1]
     r = jnp.hypot(z, x)
@@ -33,7 +37,10 @@ def eigenframe(h):
 
 
 def unitary(h, dt):
-    """exp(-i dt H) for a Hermitian 2x2 matrix, including repeated roots."""
+    """exp(-i dt H) for a small Hermitian matrix with a two-state fast path."""
+    if h.shape[0] > 2:
+        values, vectors = jnp.linalg.eigh(h)
+        return (vectors*jnp.exp(-1j*dt*values)) @ vectors.conj().T
     center = jnp.trace(h).real * .5
     eye = jnp.eye(2, dtype=h.dtype)
     k = (h - center*eye)*dt
@@ -44,3 +51,12 @@ def unitary(h, dt):
     cosine = jnp.where(small, 1.-.5*x+x*x/24., jnp.cos(angle))
     sinc = jnp.where(small, 1.-x/6.+x*x/120., jnp.sin(angle)/angle)
     return jnp.exp(-1j*center*dt)*(cosine*eye - 1j*sinc*k)
+
+
+def interpolate_unitary(h0, h1, c, dt, substeps):
+    """Exponential midpoint integration of a linear Hamiltonian interpolant."""
+    def step(i, a):
+        h = h0 + ((i+.5)/substeps)*(h1-h0)
+        return unitary(h, dt/substeps) @ a
+
+    return jax.lax.fori_loop(0, substeps, step, c)

@@ -1,4 +1,4 @@
-"""Local two-state linear vibronic coupling models."""
+"""Local multistate linear vibronic coupling models."""
 from dataclasses import dataclass
 
 import jax
@@ -22,11 +22,11 @@ def _symmetric(value, name, shape):
 @jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class LVC(ArrayTree):
-    """Two real states in a fixed electronic frame, with displacements in bohr.
+    """Real electronic states in a fixed electronic frame, with displacements in bohr.
 
-    The (2,2) offset is in Ha and gradients[k] is dH/dq_k in Ha/bohr.
+    The (n,n) offset is in Ha and gradients[k] is dH/dq_k in Ha/bohr.
     An optional common nuclear Hessian adds the same quadratic potential
-    to both states. Neither a reference force nor a curvature is inferred.
+    to all states. Neither a reference force nor a curvature is inferred.
     """
     offset: jax.Array
     gradients: jax.Array
@@ -34,11 +34,11 @@ class LVC(ArrayTree):
 
     def __post_init__(self):
         g = jnp.asarray(self.gradients)
-        if g.ndim != 3 or not g.shape[0]:
-            raise ValueError("gradients must have shape (d,2,2) with d positive")
-        d = g.shape[0]
-        object.__setattr__(self, "offset", _symmetric(self.offset, "offset", (2, 2)))
-        object.__setattr__(self, "gradients", _symmetric(g, "gradients", (d, 2, 2)))
+        if g.ndim != 3 or not g.shape[0] or g.shape[1] < 2 or g.shape[1] != g.shape[2]:
+            raise ValueError("gradients must have shape (d,n,n) with d positive and n >= 2")
+        d, n, _ = g.shape
+        object.__setattr__(self, "offset", _symmetric(self.offset, "offset", (n, n)))
+        object.__setattr__(self, "gradients", _symmetric(g, "gradients", (d, n, n)))
         if self.curvature is not None:
             c = _symmetric(self.curvature, "curvature", (d, d))
             object.__setattr__(self, "curvature", c)
@@ -59,17 +59,18 @@ class LVC(ArrayTree):
         The source axes are (state, state, *coordinates). Unit Cartesian
         directions have shape (d, *coordinates). Omit them to retain all
         Cartesian components in flat order. At a degeneracy the common
-        energy can be set to zero. Else provide the two-state offset in
+        energy can be set to zero. Else provide the full offset in
         the same Ritz frame as the derivative.
         """
         valid = jnp.asarray(block.valid)
         if valid.shape or valid.dtype != jnp.bool_ or (
                 not isinstance(valid, jax.core.Tracer) and not bool(valid)):
-            raise ValueError("A valid two-state subspace is required")
+            raise ValueError("A valid subspace is required")
         g = real_array(block.projected_derivative, "projected_derivative")
-        if g.shape[:2] != (2, 2):
-            raise ValueError("Expected two states in projected_derivative")
-        gradients = g.reshape(2, 2, -1).transpose(2, 0, 1)
+        if g.ndim < 3 or g.shape[0] < 2 or g.shape[0] != g.shape[1]:
+            raise ValueError("Expected a square projected_derivative with at least two states")
+        n = g.shape[0]
+        gradients = g.reshape(n, n, -1).transpose(2, 0, 1)
         if directions is not None:
             axes = real_array(directions, "directions")
             if axes.ndim != g.ndim-1 or axes.shape[1:] != g.shape[2:] or not len(axes):
@@ -81,7 +82,7 @@ class LVC(ArrayTree):
             valid = valid & unit
             gradients = jnp.einsum("ka,aij->kij", vectors, gradients)
         if offset is None:
-            offset = jnp.zeros((2, 2))
+            offset = jnp.zeros((n, n))
         return cls(offset, jnp.where(valid, gradients, jnp.nan), curvature)
 
     def hamiltonian(self, q):
@@ -92,5 +93,5 @@ class LVC(ArrayTree):
         h = self.offset + jnp.einsum("...k,kij->...ij", q, self.gradients)
         if self.curvature is not None:
             potential = .5*jnp.sum((q @ self.curvature)*q, axis=-1)
-            h = h + potential[..., None, None]*jnp.eye(2)
+            h = h + potential[..., None, None]*jnp.eye(self.offset.shape[0])
         return h

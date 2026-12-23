@@ -174,7 +174,7 @@ class MolecularGW:
                 screening_virtual=_window_indices(screening_virtual, range(self.nocc, self.nmo), "screening_virtual"))
         self.outer_response = scf.SCFDifferentiationConfig(tolerance=1e-10, max_iter=100, restart=40)
 
-    def _prepare(self, coordinates):
+    def _prepare(self, coordinates, *, with_energy=False):
         state, inputs = self.reference.solve_with_inputs(coordinates)
         metric = inputs["overlap"]
         density = state.density_matrix.sum(axis=0)
@@ -249,6 +249,8 @@ class MolecularGW:
                 common["_preparation"] = data
         if self.wac is not None:
             common["wac"] = self.wac
+        if with_energy:
+            return common, reference_valid, factors, state.total_energy
         return common, reference_valid, factors
 
     def _ev_settings(self):
@@ -287,7 +289,7 @@ class MolecularGW:
     def _solve(self, coordinates, *, initial_guess=None):
         if initial_guess is not None and self.method not in {"evgw", "evgw0"}:
             raise ValueError("initial_guess requires evGW or evGW0")
-        common, reference_valid, factors = self._prepare(coordinates)
+        common, reference_valid, factors, e0 = self._prepare(coordinates, with_energy=True)
         if self.continuation_steps:
             common.update(continuation_steps=self.continuation_steps,
                           continuation_method=self.continuation_method,
@@ -324,7 +326,7 @@ class MolecularGW:
         result = replace(result, mo_energy=jnp.where(reference_valid, result.mo_energy, jnp.nan),
                           converged=result.converged & reference_valid,
                           converged_mask=result.converged_mask & reference_valid)
-        return result, (common, factors)
+        return result, (common, factors, e0)
 
     def pole_seeds(self, coordinates=None, *, max_dense=2048, solver="dense"):
         """Host-only eta=0 largest-weight seeds for the full G0W0 orbital space.
@@ -393,8 +395,8 @@ class MolecularGW:
 
     def _bse_inputs(self, coordinates, initial_guess):
         """Share moving GW, optical vertices and screening windows across properties."""
-        result, (inputs, packed) = (self._solve(coordinates) if initial_guess is None else
-                                    self._solve(coordinates, initial_guess=initial_guess))
+        result, (inputs, packed, e0) = (self._solve(coordinates) if initial_guess is None else
+                                        self._solve(coordinates, initial_guess=initial_guess))
         full = tuple(range(self.nmo))
         complete = self.windows["orbs"] == self.windows.get("g_orbitals", full) == full
         data = inputs.get("_preparation")
@@ -434,7 +436,7 @@ class MolecularGW:
             factors = _mo_factors(packed, result.mo_coeff, max_memory=self.max_memory)
         screening = bse.make_bse_space(self.nmo, self.nocc,
             occupied=result.screening_occupied, virtual=result.screening_virtual)
-        return result, dict(
+        return result, e0, dict(
             qp_energy=result.mo_energy, screening_energy=result.screening_energy,
             mo_factors=factors, mo_eri=mo_eri, screening_space=screening,
             qp_computed_mask=result.qp_computed_mask, qp_converged_mask=result.converged_mask,
@@ -448,7 +450,7 @@ class MolecularGW:
         Full BSE and TDA have their separate shared response contracts.
         """
         space = self._optical_space(occupied, virtual)
-        result, inputs = self._bse_inputs(coordinates, initial_guess)
+        result, _, inputs = self._bse_inputs(coordinates, initial_guess)
         response = bse.run_bse(space=space, config=config, **inputs)
         moving = replace(self.reference.parameters, centers=coordinates[self.reference.owners],
                          nuclear_coords=coordinates)
@@ -468,7 +470,7 @@ class MolecularGW:
         Only singlet TDA defines the reference-to-excited singles coupling.
         """
         from gradscf.bse.response import _build_operators
-        from gradscf.tools.nac import Operators, Problem, orbital_transport
+        from gradscf.tools.nac import Operators, OrbitalBasis, Problem
 
         space = self._optical_space(occupied, virtual)
         if self.unrestricted and self.auxiliary is None:
@@ -476,25 +478,24 @@ class MolecularGW:
         if (config.singlet is None) != self.unrestricted:
             raise ValueError("Use singlet=None for unrestricted spin-conserving BSE only")
 
+        basis = OrbitalBasis(self._cross_overlap, self.nocc, space.occupied, space.virtual, config.singlet)
+
         def build(coordinates):
-            result, inputs = self._bse_inputs(coordinates, initial_guess)
+            result, e0, inputs = self._bse_inputs(coordinates, initial_guess)
             a, b, valid, _, _ = _build_operators(space=space, config=config, **inputs)
             if _reference_qp is not None:
                 # Reject a different endpoint after rebuilding a live facade.
                 valid &= jnp.allclose(result.mo_energy, _reference_qp, atol=1.e-6, rtol=0.)
             # Differentiate the ket only, sharing the reference solve for both sides.
-            cross = self._cross_overlap(jax.lax.stop_gradient(coordinates), coordinates)
             c = result.mo_coeff
-            overlap = jax.lax.stop_gradient(c).swapaxes(-1, -2) @ cross @ c
-            transport = orbital_transport(
-                overlap, nocc=self.nocc, occupied=space.occupied, virtual=space.virtual,
-                singlet=config.singlet,
-            )
-            return Operators(a, b=b, transport=transport, valid=valid)
+            left, bra = jax.tree.map(jax.lax.stop_gradient, (coordinates, c))
+            transport = basis.transport(left, bra, coordinates, c)
+            return Operators(a, b=b, transport=transport, valid=valid,
+                             reference_energy=e0, orbitals=c)
 
         return Problem(coordinates=self.coordinates, build=build,
                        kind="tda" if config.tda else "rpa",
-                       ground=bool(config.tda and config.singlet), first_order=True)
+                       ground=bool(config.tda and config.singlet), basis=basis)
 
     def transition_dipole_response(self, coordinates, *, config=None, state=0,
                                    cotangents=None, batch_size=None, initial_guess=None):

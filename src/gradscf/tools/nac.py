@@ -19,7 +19,7 @@ from ..solvers.eigen.structured_rpa import _attach_response, _metric as rpa_metr
 from ..solvers.eigen.response import attach_spectral_response
 
 
-__all__ = ["Operators", "Problem", "Spectrum", "Coupling", "Couplings", "Subspace",
+__all__ = ["Operators", "OrbitalBasis", "Problem", "Spectrum", "Coupling", "Couplings", "Subspace",
            "prepare", "solve", "orbital_transport", "coupling", "couplings",
            "directional", "subspace", "ProjectorResponse", "projector_jvp"]
 
@@ -36,6 +36,9 @@ class Operators:
     transport: Callable | None = None
     valid: object = True
     h: object = None
+    # Optional live reference data, available from moving molecular adapters.
+    reference_energy: object = None
+    orbitals: object = None
 
     def apply(self, z):
         if self.b is None:
@@ -45,6 +48,24 @@ class Operators:
         a, b = as_operator(self.a), as_operator(self.b)
         x, y = jnp.split(z, 2)
         return jnp.concatenate((a.apply(x) + b.apply(y), b.apply(x) + a.apply(y)))
+
+
+@dataclass(frozen=True)
+class OrbitalBasis:
+    """AO cross-overlap and orbital windows shared by local and finite transport."""
+    cross_overlap: Callable
+    nocc: int | tuple[int, int]
+    occupied: tuple | None = None
+    virtual: tuple | None = None
+    singlet: bool | None = True
+
+    def overlap(self, left, bra, right, ket):
+        return bra.swapaxes(-1, -2) @ self.cross_overlap(left, right) @ ket
+
+    def transport(self, left, bra, right, ket):
+        m = self.overlap(left, bra, right, ket)
+        return orbital_transport(m, nocc=self.nocc, occupied=self.occupied,
+                                 virtual=self.virtual, singlet=self.singlet)
 
 
 @dataclass(frozen=True)
@@ -60,6 +81,7 @@ class Problem:
     kind: str = "tda"
     ground: bool = False
     first_order: bool = True
+    basis: OrbitalBasis | None = None
 
     def __post_init__(self):
         if self.kind not in ("cis", "tda", "rpa"):
@@ -105,16 +127,20 @@ class ProjectorResponse(NamedTuple):
     valid: object
 
 
-def prepare(source):
+def prepare(source, *, forward="reference"):
     """Bind the physical model of a molecular CIS, TD or BSE calculation.
 
-    Reuse the converged SCF reference. Solve in the local moving basis
-    rather than differentiating stored amplitudes or reusing their phase.
+    The default uses a local SCF anchor. For CIS and TD sources,
+    forward="scf" reconverges SCF at each input geometry.
     """
     if isinstance(source, Problem):
+        if forward != "reference":
+            raise ValueError("An existing Problem owns its forward settings")
         return source
     from .. import bse, ci, tdscf
     if isinstance(source, bse.BSE):
+        if forward != "reference":
+            raise ValueError("Use MolecularGW and BSEConfig for a moving GW problem")
         from gradscf_tools.gw_response import bse_nac_problem
         return bse_nac_problem(source)
     cis = type(source) in (ci.CIS, ci.UCIS)
@@ -129,7 +155,7 @@ def prepare(source):
         raise TypeError("Expected a NAC Problem, CIS, UCIS, TDA, TDDFT or BSE")
     from gradscf_tools.tddft_response import nac_problem
     problem = nac_problem(source.mf, tda=not isinstance(source, tdscf.TDDFT),
-                          max_memory=source.max_memory)
+                          max_memory=source.max_memory, forward=forward)
     if cis and problem.kind != "cis":
         raise ValueError("CIS requires an HF reference")
     return problem
@@ -243,7 +269,7 @@ def _transport(ops, z, full):
     return moved, ground
 
 
-def _project(ops, roots, states, full):
+def _project(ops, roots, states, full, *, diagonal=False):
     """Small projected H plus the gap times the moving-basis overlap.
 
     The derivative holds the frame and energies fixed. Multiplying the
@@ -256,7 +282,7 @@ def _project(ops, roots, states, full):
     e = roots.energies[cols]
     # For 0 -> I the coefficient derivative vanishes. Only the occupied-
     # virtual orbital overlap contributes. Diagonal block entries are unused.
-    projected = (jnp.zeros((1, 1), dtype=z.dtype) if len(excited) == 1 and 0 in states
+    projected = (jnp.zeros((1, 1), dtype=z.dtype) if not diagonal and len(excited) == 1 and 0 in states
                  else z.T @ ops.apply(z))
     valid = jnp.all(ops.valid)
     if ops.transport is not None:
@@ -285,31 +311,40 @@ def _reject_nested(primals, tangents):
     raise NotImplementedError("Nested NAC derivatives require a live frame (first_order=False)")
 
 
-def _derivative(problem, states, solver, direction, cluster, batch_size):
+def _derivative(problem, states, solver, direction, diagonal, batch_size, *, total=False):
     if batch_size is not None and (type(batch_size) is not int or batch_size < 1):
         raise ValueError("batch_size must be a positive integer")
     coords = jnp.asarray(problem.coordinates)
     full = problem.kind == "rpa"
     nroots = max(states)
-    live = not problem.first_order and not cluster
+    live = not problem.first_order and not diagonal
     anchor = solve(problem, nroots=nroots, solver=solver) if live else None
-    rows, cols = np.triu_indices(len(states), k=0 if cluster else 1)
+    rows, cols = np.triu_indices(len(states), k=0 if diagonal else 1)
 
     def elements(r):
         ops = problem.build(r)
         frame = anchor
         if frame is None:
             frame = jax.tree.map(jax.lax.stop_gradient, _solve(ops, nroots, solver, full, False))
-        h, valid = _project(ops, frame, states, full)
-        return h[rows, cols], (frame, valid)
+        h, valid = _project(ops, frame, states, full, diagonal=diagonal)
+        reference = None
+        if total:
+            # One linearization captures total energy gradients and weighted
+            # couplings in the same Ritz frame. Off-diagonal entries lose the
+            # scalar reference shift by orthogonality.
+            if ops.orbitals is None or ops.reference_energy is None or jnp.ndim(ops.reference_energy):
+                raise ValueError("Moving surfaces need orbitals and a scalar reference energy")
+            h += ops.reference_energy * jnp.eye(len(states), dtype=h.dtype)
+            reference = (ops.reference_energy, ops.orbitals)
+        return h[rows, cols], (frame, valid, reference)
 
     if direction is not None:
         v = jnp.asarray(direction, dtype=coords.dtype)
         if v.shape != coords.shape:
             raise ValueError("direction must match coordinates")
-        _, values, (frame, valid) = jax.jvp(elements, (coords,), (v,), has_aux=True)
+        _, values, (frame, valid, reference) = jax.jvp(elements, (coords,), (v,), has_aux=True)
     else:
-        y, pullback, (frame, valid) = jax.vjp(elements, coords, has_aux=True)
+        y, pullback, (frame, valid, reference) = jax.vjp(elements, coords, has_aux=True)
         def one(index):
             return pullback(jax.nn.one_hot(index, y.size, dtype=y.dtype))[0]
         if y.size == 1:
@@ -321,7 +356,7 @@ def _derivative(problem, states, solver, direction, cluster, batch_size):
     shape = (len(states),)*2 + values.shape[1:]
     result = jnp.zeros(shape, dtype=values.dtype)
     result = result.at[rows, cols].set(values).at[cols, rows].set(values)
-    return result, frame, valid & frame.valid
+    return result, frame, valid & frame.valid, reference
 
 
 def _separation(frame, states, cluster, gap_tol):
@@ -350,7 +385,7 @@ def couplings(problem, *, states, solver=None, gap_tol=1e-8, direction=None, bat
     states = _selection(states, problem, gap_tol)
     if len(states) < 2:
         raise ValueError("Need at least two states")
-    weighted, frame, ok = _derivative(problem, states, solver, direction, False, batch_size)
+    weighted, frame, ok, _ = _derivative(problem, states, solver, direction, False, batch_size)
     e, isolated, _ = _separation(frame, states, False, gap_tol)
     gaps = e[None, :] - e[:, None]
     finite = jnp.all(jnp.isfinite(weighted), axis=tuple(range(2, weighted.ndim)))
@@ -384,7 +419,7 @@ def subspace(problem, *, states, solver=None, gap_tol=1e-8, direction=None, batc
     states = _selection(states, problem, gap_tol)
     if 0 in states or not problem.first_order:
         raise ValueError("Subspace derivatives require first-order excitation blocks")
-    matrix, frame, ok = _derivative(problem, states, solver, direction, True, batch_size)
+    matrix, frame, ok, _ = _derivative(problem, states, solver, direction, True, batch_size)
     _, isolated, gap = _separation(frame, states, True, gap_tol)
     valid = ok & jnp.all(isolated) & jnp.all(jnp.isfinite(matrix))
     return Subspace(jnp.where(valid, matrix, jnp.nan), gap,

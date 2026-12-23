@@ -527,9 +527,9 @@ full TDHF, TDDFT and static BSE give response-mode connections. For an
 isolated group use `nac.subspace` or `nac.projector_jvp`. See the
 [molecular example](examples/nac/molecular.py) for Cartesian and directional calls.
 
-## Two-state surface hopping and quantum propagation
+## Multistate surface hopping and quantum propagation
 
-[gradscf.dynamic](src/gradscf/dynamic/README.md) accepts a real two-state
+[gradscf.dynamic](src/gradscf/dynamic/README.md) accepts a real multistate
 LVC model, including one constructed from the Cartesian derivatives of
 a complete NAC cluster. Use atomic units and enable JAX float64.
 
@@ -551,6 +551,25 @@ The lower and upper surfaces use indices 0 and 1 within the pair. Choose
 `method="adiabatic"` or `method="local"` for the two electronic propagators.
 FSSH is forward-only. The quantum reference supports smooth parameter AD.
 See the [H₃⁺ comparison](examples/dynamic/h3_hopping.py).
+
+For [on-the-fly dynamics](examples/dynamic/h3_on_the_fly.py), supply a converged
+reference. The state labels follow NAC numbering, but initial_state and
+path.active index this list from zero. The following example starts on S₂
+and recomputes energies and derivatives at each nuclear step.
+
+~~~python
+from gradscf import ci
+
+live = dynamic.molecular(ci.CIS(mf), states=(0, 1, 2))
+path = dynamic.trajectory(live, position, momentum, mass=masses, key=jax.random.key(31),
+                          dt=.25, steps=40, method="local", initial_state=2)
+assert path.valid.all()
+~~~
+
+The module also includes `dynamic.tracking`, `dynamic.ThermalWigner` and
+`dynamic.ehrenfest` for differentiable mean-field dynamics on fixed-basis models.
+Full TDDFT and BSE connections have the response-mode interpretation documented
+in [NAC](src/gradscf/tools/NAC.md).
 
 ## Local full TDDFT energy derivatives
 

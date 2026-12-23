@@ -1,4 +1,4 @@
-"""Two-state quantum nuclear dynamics on a periodic grid."""
+"""Multistate quantum nuclear dynamics on a periodic grid."""
 
 from .split_operator import WavepacketResult, wavepacket
 

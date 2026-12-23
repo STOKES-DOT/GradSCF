@@ -63,13 +63,14 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forwa
     operators act on unit-normalized spin-adapted singles or concatenated
     alpha/beta transitions, in occupied-major order within each spin.
     """
-    from gradscf.tools.nac import Operators, Problem, orbital_transport
+    from gradscf.tools.nac import Operators, OrbitalBasis, Problem
 
     if forward not in ("reference", "scf"):
         raise ValueError("NAC requires forward='reference' or 'scf'")
     model, nocc, functional, options = _td_model(mf, gradient_tolerance, max_memory, forward=forward)
     cross = _cross_overlap_fn(model.plan.topology, model.parameters, model.owners)
     unrestricted = model.unrestricted
+    basis = OrbitalBasis(cross, nocc, singlet=None if unrestricted else True)
 
     def build(coords):
         state, inputs = model.solve_with_inputs(coords)
@@ -80,15 +81,15 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forwa
         left, bra = model.coordinates, model.coefficients
         if forward == "scf":
             left, bra = jax.tree.map(jax.lax.stop_gradient, (coords, state.mo_coeff))
-        overlap = bra.swapaxes(-1, -2) @ cross(left, coords) @ state.mo_coeff
-        transport = orbital_transport(overlap, nocc=nocc, singlet=not unrestricted)
+        common = dict(transport=basis.transport(left, bra, coords, state.mo_coeff),
+                      valid=state.stationary, reference_energy=state.total_energy, orbitals=state.mo_coeff)
         if tda:
             builder = build_unrestricted_tda_operator if unrestricted else build_restricted_tda_operator
             action, diagonal, *_ = builder(ref, functional, response_kernel_options=options)
             n = diagonal.size
             a = LinearOperator((n, n), diagonal.dtype, lambda v: action(v[None, :])[0],
                                diagonal=diagonal, matmat=lambda v: action(v.T).T)
-            return Operators(a, transport=transport, valid=state.stationary)
+            return Operators(a, **common)
 
         if unrestricted:
             action, da, db = build_unrestricted_tdhf_operator(ref, functional, response_kernel_options=options)
@@ -97,10 +98,10 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forwa
             action = gen_tdhf_vind(ref, functional, response_kernel_options=options)
             gaps = action.delta_eps
         a, b, h = _rpa_operators(gaps, action)
-        return Operators(a, b, transport=transport, valid=state.stationary, h=h)
+        return Operators(a, b, h=h, **common)
 
     kind = ("cis" if model.kind == "HF" else "tda") if tda else "rpa"
-    return Problem(coordinates=model.coordinates, build=build, kind=kind, ground=tda, first_order=True)
+    return Problem(coordinates=model.coordinates, build=build, kind=kind, ground=tda, basis=basis)
 
 
 class TDDFTGeometry:

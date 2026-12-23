@@ -6,6 +6,13 @@ import jax.numpy as jnp
 import numpy as np
 
 
+def check(condition, message):
+    """Validate eagerly and retain a validity mask for traced parameters."""
+    if not isinstance(condition, jax.core.Tracer) and not bool(condition):
+        raise ValueError(message)
+    return condition
+
+
 def real_array(value, name):
     if not jax.config.x64_enabled:
         raise ValueError("Dynamics requires JAX float64")

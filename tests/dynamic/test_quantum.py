@@ -1,4 +1,4 @@
-"""Two-dimensional split-operator propagation in atomic units, CPU FP64."""
+"""Multimode split-operator propagation in atomic units, CPU FP64."""
 from typing import NamedTuple
 
 import jax
@@ -101,3 +101,60 @@ def test_cone_population_parameter_derivative():
     finite = (lower(kappa + delta) - lower(kappa - delta))/(2*delta)
     assert abs(finite) > .1
     np.testing.assert_allclose(jax.jit(jax.grad(lower))(kappa), finite, atol=1.e-7, rtol=0.)
+
+
+@pytest.mark.parametrize("sizes,widths", [(64, 2.5), ((32, 40, 48), (2., 2.5, 3.))])
+def test_free_gaussian_multimode_and_multistate(sizes, widths):
+    from gradscf.dynamic.models import Gaussian, LVC
+
+    d = len(sizes) if isinstance(sizes, tuple) else 1
+    m = jnp.arange(d, dtype=float) + 3.
+    p = jnp.arange(d, dtype=float) - .7
+    sigma = .125*jnp.broadcast_to(jnp.asarray(widths), (d,))
+    model = LVC(jnp.diag(jnp.array([-.5, .1, .4])), jnp.zeros((d, 3, 3)))
+
+    @jax.jit
+    def run(momentum):
+        packet = Gaussian(jnp.zeros(d), momentum, sigma)
+        return wavepacket(model, packet, mass=m, dt=.05, steps=2,
+                          grid_size=sizes, half_width=widths, initial_state=2)
+
+    result = run(p)
+    exact = .4 + .5*np.sum((p*p + .25/sigma**2)/m)
+    np.testing.assert_allclose(result.norm, 1., atol=1.e-12, rtol=0.)
+    np.testing.assert_allclose(result.energy, exact, atol=1.e-10, rtol=0.)
+    np.testing.assert_allclose(result.populations[:, 2], 1., atol=1.e-12, rtol=0.)
+    if d == 1:
+        gradient = jax.grad(lambda p: run(p).energy[-1])(p)
+        np.testing.assert_allclose(gradient, p/m, atol=1.e-11, rtol=0.)
+
+
+def test_four_modes_match_one_dimensional_coupled_motion():
+    from gradscf.dynamic.models import Gaussian, LVC
+
+    # Only the fourth mode couples the two electronic states. Three spectator
+    # dimensions factor out of the population, even on a coarse discrete grid.
+    def run(d):
+        gradients = np.zeros((d, 2, 2))
+        gradients[-1, 0, 0] = .8
+        model = LVC([[.2, .3], [.3, -.2]], gradients)
+        packet = Gaussian(np.zeros(d), np.ones(d), np.full(d, .32))
+        return wavepacket(model, packet, mass=2., dt=.1, steps=6,
+                          grid_size=(4,)*(d-1)+(32,), half_width=1.5)
+    one, four = run(1), run(4)
+    assert one.populations[-1, 0] > 1.e-3
+    np.testing.assert_allclose(four.populations, one.populations, atol=1.e-12, rtol=0.)
+    np.testing.assert_allclose(four.norm, 1., atol=1.e-12, rtol=0.)
+
+
+def test_multimode_grid_limits_before_hamiltonian():
+    def run(**controls):
+        return wavepacket(None, Packet(), mass=2., dt=.1, steps=2, **controls)
+    with pytest.raises(ValueError, match="max_grid_points"):
+        run(grid_size=(2**32, 2**32))
+    with pytest.raises(ValueError, match="max_grid_points"):
+        run(grid_size=(16, 8), max_grid_points=127)
+    with pytest.raises(ValueError, match="even"):
+        run(grid_size=(10, 17))
+    with pytest.raises(ValueError, match="half_width"):
+        run(half_width=(2.,))
