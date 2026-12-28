@@ -66,19 +66,36 @@ def cuda_jk_workspace_bytes(top, cutoff=0.):
     pairs = n*(n+1)//2
     metadata = 32*n + 12*pairs
     if cutoff:
-        metadata += 16*len(sizes)**2 + 24*pairs
+        metadata += 16*len(sizes)**2 + 32*pairs + 12
     return metadata + 8*(words + 3*n*n + (0 if top.cart else n*top.nao))
 
 
-def _screened_order(groups, bounds):
+def _screened_order(groups, bounds, excluded=None):
     """Sort nonnegative Schwarz bounds within classes using one radix key."""
     # Only the ordering key discards low bits. The kernel still compares
     # the original FP64 bounds to the cutoff.
     bits = jax.lax.bitcast_convert_type(bounds, jnp.uint64)
     shift = max(1, int(groups[-1]).bit_length())
-    key = (jnp.asarray(groups, jnp.uint64) << (64-shift)) | (~bits >> shift)
+    tags = jnp.asarray(groups, jnp.uint64)
+    if excluded is not None:
+        tags = tags | (excluded.astype(jnp.uint64) << shift)
+        shift += 1
+    key = (tags << (64-shift)) | (~bits >> shift)
     _, order = jax.lax.sort_key_val(key, jnp.arange(len(groups), dtype=jnp.int32))
     return order
+
+
+def _screened_schedule(schedule, groups, bounds, cutoff, *, compact):
+    """Remove only pairs which fail Schwarz against every possible partner."""
+    if not compact:
+        return schedule[_screened_order(groups, bounds)]
+    # Keep equality, and use the original FP64 bounds for both tests.
+    # The kernel still checks every surviving quartet and density bound.
+    excluded = bounds * jnp.max(bounds) < cutoff
+    order = _screened_order(groups, bounds, excluded)
+    count = jnp.sum(~excluded, dtype=jnp.int32)
+    trailer = jnp.zeros((1, 3), dtype=jnp.int32).at[0, 0].set(count)
+    return jnp.concatenate((schedule[order], trailer))
 
 
 def _projection(transform, n):
@@ -163,7 +180,13 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k, *, strict=F
                  _cache_size(ends[-1], max_l, bool(vector.size), bool(tangent.size)))
 
         def device():
-            meta, schedule = jnp.asarray(ao), jnp.asarray(pairs)
+            meta = jnp.asarray(ao)
+            # Cache offsets must travel with the pairs when compacting across
+            # angular classes with different primitive counts.
+            starts = np.zeros(len(pairs), dtype=np.int32)
+            if words:
+                starts[1:] = ends[:-1]
+            schedule = jnp.asarray(np.column_stack((pairs, starts)))
             if cutoff:
                 shells = len(basis_key)
                 screen = jax.ffi.ffi_call("gradscf_libintx_schwarz_cuda_v1",
@@ -173,14 +196,11 @@ def cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k, *, strict=F
                 # Adjacent pairs with similar Schwarz bounds tend to take
                 # the same screening branch. Keep angular classes intact.
                 a, b = ao[pairs, 7].T
-                schedule = schedule[_screened_order(groups, bounds[a, b, 0])]
+                schedule = _screened_schedule(
+                    schedule, groups, bounds[a, b, 0], cutoff,
+                    compact=hasattr(handle, "GradSCFLibintXJKCompactCUDA"))
             else:
                 bounds = jnp.empty((0, 0, 2), dtype=env.dtype)
-            # Sorting inside a class preserves primitive counts at each slot.
-            starts = np.zeros(len(pairs), dtype=np.int32)
-            if words:
-                starts[1:] = ends[:-1]
-            schedule = jnp.column_stack((schedule, starts))
             # Screen in the physical basis before Cartesian embedding.
             t = None if transform is None else jnp.asarray(transform)
             dm = density if t is None else t @ density @ t.T

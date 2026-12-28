@@ -12,6 +12,7 @@ struct QuartetPlan {
   const double *env, *tangent;
   double* cache;
   int n, nenv, max_l, capacity;
+  const int32_t* active_pairs = nullptr;
 };
 
 struct Indices {
@@ -29,7 +30,7 @@ __device__ Indices pair_at(const int32_t* pairs, int index) {
 template<class Product>
 __global__ void prepare_pairs(QuartetPlan w, int pairs) {
   const int id=blockIdx.x*blockDim.x+threadIdx.x;
-  if (id>=pairs) return;
+  if (id>=pairs || (w.active_pairs && id>=*w.active_pairs)) return;
   const Indices ij=pair_at(w.pairs,id);
   if (unsigned(ij.hi)>=w.n || unsigned(ij.lo)>=w.n) return;
   const AO a=load_ao(w.ao,ij.hi), b=load_ao(w.ao,ij.lo);
@@ -50,6 +51,18 @@ struct Quartet {
 template<int MaxL, class Scalar, class Result, bool Cached, class Consumer>
 __global__ void quartet_kernel(BoysSeed boys, QuartetPlan w,
                                int pairs, int64_t tiles, Consumer consumer) {
+  // A screened schedule can have a shorter active prefix. Its length stays
+  // on device so the caller need not synchronize or specialize a new shape.
+  if (w.active_pairs) {
+    const int count=*w.active_pairs;
+    if (count<0 || count>pairs) {
+      if (!blockIdx.x && !threadIdx.x) consumer.invalid();
+      return;
+    }
+    if (!count) return;
+    pairs=count;
+    tiles=int64_t(count)*((int64_t(count)+blockDim.x-1)/blockDim.x);
+  }
   // One tile spans consecutive lower-triangle ket pairs for a fixed bra.
   // Grid strides handle large counts without narrowing a quartet index.
   for (int64_t tile=blockIdx.x; tile<tiles; tile+=gridDim.x) {

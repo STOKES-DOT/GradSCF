@@ -138,9 +138,12 @@ ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
     return ffi::Error::InvalidArgument("Invalid CUDA J/K flags or cutoff");
   const int64_t n=ao.dimensions()[0], nb=density.dimensions()[0], ne=env.dimensions()[0];
   const auto b=bounds.dimensions(), v=vector.dimensions(), out=output->dimensions();
+  // The optional last row holds the active pair count for screened calls.
+  const int64_t count=n*(n+1)/2;
+  const bool compact=cutoff>0. && pairs.dimensions()[0]==count+1;
   if (!valid_basis(ao,env,max_l) || nb<1 || nb>max_int ||
       density.dimensions()[1]!=n || density.dimensions()[2]!=n ||
-      pairs.dimensions()[0]!=n*(n+1)/2 || pairs.dimensions()[1]!=3 ||
+      (!compact && pairs.dimensions()[0]!=count) || pairs.dimensions()[1]!=3 ||
       (cutoff>0.)!=(b[0]>0) || b[0]>n || b[0]!=b[1] || b[2]!=2 ||
       (tangent.element_count()!=0 && tangent.element_count()!=env.element_count()))
     return ffi::Error::InvalidArgument("Invalid CUDA J/K operands");
@@ -167,7 +170,7 @@ ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
         tangent.element_count() ? tangent.typed_data():nullptr,
         vector.element_count() ? vector.typed_data():nullptr,mode,n,ne,density_pull ? nb/2:nb,
         pull ? v[0]:1,max_l,with_j,with_k,output->typed_data(),
-        cache->typed_data(),cache->size_bytes());
+        cache->typed_data(),cache->size_bytes(),compact ? pairs.typed_data()+3*count:nullptr);
   });
 }
 }  // namespace
