@@ -38,7 +38,7 @@ from ._utils import (
 )
 from .response import (
     _needs_exchange_terms, _raise_if_strict_local_hf_response,
-    _map_response_vectors, _restricted_fock_action,
+    _fixed_native_direct, _map_response_vectors, _restricted_fock_action,
     _jk_from_df_factors, _j_from_df_factors,
     _response_grid_view,
 )
@@ -104,6 +104,7 @@ class _UnrestrictedResponseOperatorData:
     fock_occupied: tuple[Array, Array] | None = None
     fock_virtual: tuple[Array, Array] | None = None
     memory_plan: Any | None = None
+    reuse_linear_action: bool = False
 
 
 def _unrestricted_orbital_data(
@@ -723,6 +724,10 @@ def _build_unrestricted_response_operator_data(
         fock_occupied=fock_occupied,
         fock_virtual=fock_virtual,
         memory_plan=memory_plan,
+        reuse_linear_action=(
+            _fixed_native_direct(molecule, response_options.two_electron_mode)
+            and (resolved_xc is None or type(resolved_xc) is UnrestrictedSemilocalResponseFunctional)
+        ),
     )
 
 
@@ -1012,6 +1017,7 @@ def build_unrestricted_tdhf_operator(
         return _map_response_vectors(block_action, rows, data.memory_plan.batch_size)
 
     vind.memory_plan = data.memory_plan
+    vind.reuse_linear_action = data.reuse_linear_action
 
     return (
         vind,
@@ -1211,6 +1217,7 @@ def solve_unrestricted_casida_from_tdhf_operator(
         max_subspace=davidson_max_subspace,
         initial_guess_count=davidson_initial_guess_count,
         matrix_eps=matrix_eps,
+        reuse_linear_action=getattr(tdhf_vind_rows, "reuse_linear_action", False),
     )
     return _finalize_unrestricted_casida_result(
         w,

@@ -12,7 +12,7 @@ from .davidson import (
     _symmetrize,
     _MATMUL_PRECISION, _DEFAULT_MATMUL_PRECISION, _solver_dtype,
     _davidson_search_nroots, _davidson_max_subspace,
-    _residual_tol_with_dtype_slack, _all_roots_converged, _matmul,
+    _residual_tol_with_dtype_slack, _all_roots_converged, _gram, _matmul,
     _safe_preconditioner_denominator, _resolve_symmetric_linear_operator,
     _davidson_lowest_symmetric, _run_davidson,
 )
@@ -22,15 +22,33 @@ DEFAULT_RPA_MAXITER = 512
 __all__ = ["implicit_differential_davidson_lowest_tdhf"]
 
 
+def _rpa_start(diagonal, count, tol, seed=0):
+    """Mix reproducible full-space probes into the low-gap guesses."""
+    n = diagonal.size
+    indices = jnp.argsort(diagonal)[:count]
+    guesses = jax.nn.one_hot(indices, n, dtype=diagonal.dtype).T
+    if count == n:
+        return guesses
+    # Appending random columns alone can leave the requested Ritz pairs
+    # exactly stationary in a higher invariant block. Mix every seed.
+    noise = jax.random.normal(jax.random.PRNGKey(seed), guesses.shape, dtype=diagonal.dtype)
+    # With a loose absolute tolerance a tiny admixture may already have
+    # a negligible residual. Scale the angle by the relative gap tolerance
+    # (the Rayleigh quotient changes quadratically in the angle).
+    scale = jnp.maximum(jnp.max(jnp.abs(diagonal[indices])), tol)
+    amplitude = jnp.clip(2 * jnp.sqrt(tol / scale), 1e-3, .1)
+    return guesses + (amplitude / n**.5) * noise
+
+
 def _projected_pencil(v, w, u1, u2):
     """Project H and J in the real paired basis without doubling the OV rows."""
     plus, minus = v + w, v - w
-    hp = _matmul(plus.T, u1 + u2)
-    hm = _matmul(minus.T, u1 - u2)
+    hp = _gram(plus, u1 + u2)
+    hm = _gram(minus, u1 - u2)
     a, b = _symmetrize(.5 * (hp + hm)), _symmetrize(.5 * (hp - hm))
     # The off-diagonal metric block is skew-symmetric, even when the
     # individual plus/minus frames are orthonormal.
-    cross = _matmul(minus.T, plus)
+    cross = _gram(minus, plus)
     c, d = _symmetrize(cross), .5 * (cross - cross.T)
     return jnp.block([[a, b], [b, a]]), jnp.block([[c, d], [-d, -c]])
 
@@ -39,6 +57,18 @@ def _pair_residual(x, y, hx, hy, omega):
     rx, ry = hx - x * omega[None, :], hy + y * omega[None, :]
     norm = jnp.sqrt(jnp.sum(jnp.abs(rx)**2, axis=0) + jnp.sum(jnp.abs(ry)**2, axis=0))
     return rx, ry, norm
+
+
+def _restart_projection(v, w, x, y):
+    """Recover the coordinates of reorthogonalized pairs in the old frame."""
+    # Both parity bases V +/- W have orthonormal active columns. A restart
+    # can change scales and mix columns, so the raw Ritz coefficients do
+    # not in general represent the new pairs.
+    plus, minus = v + w, v - w
+    cp, cm = _gram(plus, x + y), _gram(minus, x - y)
+    error = jnp.maximum(jnp.linalg.norm(_matmul(plus, cp) - (x + y)),
+                        jnp.linalg.norm(_matmul(minus, cm) - (x - y)))
+    return cp, cm, error
 
 
 def _davidson_lowest_tdhf(
@@ -92,6 +122,10 @@ def _davidson_lowest_tdhf(
         max_subspace = min(dim, max(8 * nroots, 128))
     else:
         max_subspace = _davidson_max_subspace(nroots, dim, max_subspace)
+    # As in PySCF tdscf._lr_eig.real_eig, refine more Ritz pairs than
+    # requested. Limit the extra work to two modes and leave room for
+    # one full correction block after a restart.
+    ntrial = max(nroots, min(nroots + 2, max_subspace // 2))
     tol_arr = _residual_tol_with_dtype_slack(tol, dtype)
     workload = _workload_reporter(
         workload_callback, solver="rpa_davidson", nroots=nroots,
@@ -117,25 +151,23 @@ def _davidson_lowest_tdhf(
 
     guess_w = None
     if initial_vectors is None:
-        guess_dim = nroots if initial_guess_count is None else max(nroots, int(initial_guess_count))
-        guess_dim = min(dim, max_subspace, guess_dim)
-        guess_idx = jnp.argsort(diag)[:guess_dim]
-        guess_v = jax.nn.one_hot(guess_idx, dim, dtype=dtype).T
+        guess_dim = min(max_subspace, max(ntrial, initial_guess_count or nroots))
+        initial_vectors = _rpa_start(diag, guess_dim, tol_arr)
+    guess_v = jax.lax.stop_gradient(jnp.asarray(initial_vectors, dtype=dtype))
+    if (guess_v.ndim != 2 or guess_v.shape[0] not in (dim, 2 * dim)
+            or not nroots <= guess_v.shape[1] <= max_subspace):
+        raise ValueError("initial_vectors must fit the requested RPA subspace")
+    guess_dim = guess_v.shape[1]
+    ntrial = min(ntrial, guess_dim)
+    if guess_v.shape[0] == dim:
+        guess_v, _ = jnp.linalg.qr(guess_v, mode="reduced")
     else:
-        guess_v = jax.lax.stop_gradient(jnp.asarray(initial_vectors, dtype=dtype))
-        if (guess_v.ndim != 2 or guess_v.shape[0] not in (dim, 2 * dim)
-                or not nroots <= guess_v.shape[1] <= max_subspace):
-            raise ValueError("initial_vectors must fit the requested RPA subspace")
-        guess_dim = guess_v.shape[1]
-        if guess_v.shape[0] == dim:
-            guess_v, _ = jnp.linalg.qr(guess_v, mode="reduced")
-        else:
-            # The paired basis also contains [Y; X]. Orthogonalize the
-            # two exchange-parity sectors separately, as in the corrections.
-            x, y = jnp.split(guess_v, 2)
-            plus, _ = jnp.linalg.qr(x + y, mode="reduced")
-            minus, _ = jnp.linalg.qr(x - y, mode="reduced")
-            guess_v, guess_w = (plus + minus) * .5, (plus - minus) * .5
+        # The paired basis also contains [Y; X]. Orthogonalize the
+        # two exchange-parity sectors separately, as in the corrections.
+        x, y = jnp.split(guess_v, 2)
+        plus, _ = jnp.linalg.qr(x + y, mode="reduced")
+        minus, _ = jnp.linalg.qr(x - y, mode="reduced")
+        guess_v, guess_w = (plus + minus) * .5, (plus - minus) * .5
     if guess_w is None:
         guess_w = jnp.zeros_like(guess_v)
     guess_u1, guess_u2 = _apply_pair_with_workload(
@@ -214,7 +246,7 @@ def _davidson_lowest_tdhf(
         root_valid = jnp.isfinite(inverse_values) & (inverse_values > 2.0 / inactive_shift)
         frequencies = 1.0 / jnp.where(root_valid, inverse_values, 1.0)
         order = jnp.argsort(jnp.where(root_valid, frequencies, jnp.inf))
-        selected = order[:nroots]
+        selected = order[:ntrial]
         selected_valid = root_valid[selected]
         omega = jnp.where(selected_valid, frequencies[selected], eps_arr)
         coefficients = solve_triangular(chol.T, vectors[:, selected], lower=False)
@@ -229,7 +261,7 @@ def _davidson_lowest_tdhf(
         def true_residual(_):
             if workload is not None:
                 workload.record(
-                    "apply_start", "residual", iteration=iteration, columns=nroots,
+                    "apply_start", "residual", iteration=iteration, columns=ntrial,
                     effective_columns=jnp.sum(selected_valid), subspace_dim=basis_dim_in,
                     residual_norms=missing_residuals, action_norm=_tree_norm((x_full, y_full)),
                 )
@@ -238,9 +270,9 @@ def _davidson_lowest_tdhf(
             residual_norms = jnp.where(selected_valid, residual_norms, jnp.inf)
             if workload is not None:
                 workload.record(
-                    "apply_end", "residual", iteration=iteration, columns=nroots,
+                    "apply_end", "residual", iteration=iteration, columns=ntrial,
                     effective_columns=jnp.sum(selected_valid), subspace_dim=basis_dim_in,
-                    residual_norms=residual_norms,
+                    residual_norms=residual_norms[:nroots],
                     action_norm=_tree_norm((applied_x, applied_y)),
                 )
             return r_x, r_y, residual_norms
@@ -253,7 +285,7 @@ def _davidson_lowest_tdhf(
             rx, ry, norms = _pair_residual(x_full, y_full, hx, hy, omega)
             norms = jnp.where(selected_valid, norms, jnp.inf)
             r_x, r_y, residual_norms = jax.lax.cond(
-                _all_roots_converged(norms, tol_arr), true_residual,
+                _all_roots_converged(norms[:nroots], tol_arr), true_residual,
                 lambda _: (rx, ry, norms), operand=None,
             )
         else:
@@ -272,7 +304,7 @@ def _davidson_lowest_tdhf(
         new_mask: Array,
         iteration: Array,
         residual_norms: Array | None,
-        purpose: str = "append",
+        restart_basis=None,
     ) -> tuple[Array, Array, Array, Array, Array, Array]:
         def orthogonalize_pair(
             x: Array,
@@ -337,11 +369,33 @@ def _davidson_lowest_tdhf(
             body_fun,
             (init_x, init_y, init_mask, jnp.asarray(0, dtype=index_dtype)),
         )
-        pair_u1, pair_u2 = _apply_pair_with_workload(
-            x_pairs, y_pairs, iteration=iteration, purpose=purpose,
-            effective_columns=pair_count, subspace_dim=basis_dim_in,
-            residual_norms=residual_norms,
-        )
+        def refresh():
+            return _apply_pair_with_workload(
+                x_pairs, y_pairs, iteration=iteration,
+                purpose="restart" if restart_basis is not None else "append",
+                effective_columns=pair_count, subspace_dim=basis_dim_in,
+                residual_norms=residual_norms,
+            )
+
+        if reuse_linear_action and restart_basis is not None:
+            v, w, u1, u2 = restart_basis
+            cp, cm, error = _restart_projection(v, w, x_pairs, y_pairs)
+
+            def reuse():
+                if workload is not None:
+                    workload.record("reuse", "restart", iteration=iteration, columns=0,
+                                    effective_columns=0, subspace_dim=max_subspace,
+                                    residual_norms=residual_norms)
+                hp = _matmul(u1 + u2, cp)
+                hm = _matmul(u1 - u2, cm)
+                return .5 * (hp + hm), .5 * (hp - hm)
+
+            scale = jnp.maximum(1., jnp.max(jnp.abs(diag)))
+            limit = jnp.minimum(128 * ntrial * jnp.finfo(dtype).eps, .01 * tol_arr / scale)
+            safe = (pair_count == ntrial) & (error <= limit)
+            pair_u1, pair_u2 = jax.lax.cond(safe, reuse, refresh)
+        else:
+            pair_u1, pair_u2 = refresh()
 
         def scatter_body(col_idx: int, carry):
             v_cur, w_cur, u1_cur, u2_cur, active_cur, offset = carry
@@ -396,7 +450,7 @@ def _davidson_lowest_tdhf(
         return v_out, w_out, u1_out, u2_out, active_out, basis_dim_in + accepted_count
 
     def _restart_from_roots(x_full: Array, y_full: Array, iteration: Array,
-                            residual_norms: Array | None):
+                            residual_norms: Array | None, restart_basis):
         return _append_new_pairs(
             jnp.zeros((dim, max_subspace), dtype=dtype),
             jnp.zeros((dim, max_subspace), dtype=dtype),
@@ -404,12 +458,12 @@ def _davidson_lowest_tdhf(
             jnp.zeros((dim, max_subspace), dtype=dtype),
             jnp.zeros((max_subspace,), dtype=bool),
             jnp.asarray(0, dtype=index_dtype),
-            x_full[:, :nroots],
-            y_full[:, :nroots],
-            jnp.ones((nroots,), dtype=bool),
+            x_full,
+            y_full,
+            jnp.ones((ntrial,), dtype=bool),
             iteration,
             residual_norms,
-            purpose="restart",
+            restart_basis=restart_basis,
         )
 
     def _step(
@@ -447,7 +501,7 @@ def _davidson_lowest_tdhf(
                 converged_it,
                 _done_it,
             ) = iter_state
-            omega, x_full, y_full, r_x, r_y, residual_norms = _solve_subspace(
+            omega, x_full, y_full, r_x, r_y, trial_residuals = _solve_subspace(
                 v_it,
                 w_it,
                 u1_it,
@@ -456,6 +510,7 @@ def _davidson_lowest_tdhf(
                 basis_dim_it,
                 iteration,
             )
+            residual_norms = trial_residuals[:nroots]
             max_residual = jnp.max(residual_norms)
             converged_now = _all_roots_converged(residual_norms, tol_arr)
             if workload is not None:
@@ -465,9 +520,9 @@ def _davidson_lowest_tdhf(
                     residual_norms=residual_norms,
                 )
             improve_best = (max_residual < best_residual_it) | converged_now
-            best_w_next = jnp.where(improve_best, omega, best_w_it)
-            best_x_next = jnp.where(improve_best, x_full, best_x_it)
-            best_y_next = jnp.where(improve_best, y_full, best_y_it)
+            best_w_next = jnp.where(improve_best, omega[:nroots], best_w_it)
+            best_x_next = jnp.where(improve_best, x_full[:, :nroots], best_x_it)
+            best_y_next = jnp.where(improve_best, y_full[:, :nroots], best_y_it)
             best_residual_next = jnp.where(improve_best, max_residual, best_residual_it)
 
             denom_base = full_diag[:, None] - (
@@ -481,9 +536,16 @@ def _davidson_lowest_tdhf(
             )
             residual_stacked = jnp.concatenate([r_x, -r_y], axis=0)
             correction = residual_stacked / denom
+            # For an exact diagonal preconditioner the correction may be
+            # parallel to the Ritz vector. Use its residual in that case.
+            ritz = jnp.concatenate([x_full, y_full], axis=0)
+            overlap = jnp.sum(ritz * correction, axis=0)
+            scale = jnp.sum(ritz**2, axis=0) * jnp.sum(correction**2, axis=0)
+            stalled = overlap**2 >= (1 - 64*jnp.finfo(dtype).eps) * scale
+            correction = jnp.where(stalled, residual_stacked, correction)
             new_x = correction[:dim, :]
             new_y = correction[dim:, :]
-            new_mask = ~jnp.isfinite(residual_norms) | (residual_norms > tol_arr)
+            new_mask = ~jnp.isfinite(trial_residuals) | (trial_residuals > tol_arr)
             no_new = ~jnp.any(new_mask)
             # Fill the remaining slots before restarting. Restarting whenever
             # a whole correction block does not fit wastes the tail of the
@@ -497,7 +559,8 @@ def _davidson_lowest_tdhf(
                 return jax.lax.cond(
                     overflow,
                     lambda __: _append_new_pairs(
-                        *_restart_from_roots(x_full, y_full, iteration, residual_norms),
+                        *_restart_from_roots(x_full, y_full, iteration, residual_norms,
+                                             (v_it, w_it, u1_it, u2_it)),
                         new_x,
                         new_y,
                         new_mask,
@@ -600,9 +663,9 @@ def implicit_differential_davidson_lowest_tdhf(
 ) -> tuple[Array, Array, Array, Array]:
     """Return TDHF Davidson roots with implicit eigenvalue differentiation.
 
-    An explicit initial count broadens the diagonal seed independently of the
-    requested root count. Residual convergence alone does not certify that the
-    initial space reaches every lower-energy symmetry sector.
+    The initial count is a lower bound within the available search space.
+    Full-support seeds and extra Ritz corrections reduce the risk of missing
+    disconnected low modes. Residual convergence is not a global certificate.
 
     Set reuse_linear_action only for a fixed real linear RPA map with
     exchangeable X/Y blocks. The final metric action stays differentiable.

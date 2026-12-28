@@ -64,6 +64,27 @@ def _matmul(lhs: Array, rhs: Array) -> Array:
     return jnp.matmul(lhs, rhs, precision=_MATMUL_PRECISION)
 
 
+def _gram(x: Array, y: Array) -> Array:
+    """Compute X†Y with parallel row reductions for tall real FP64 blocks.
+
+    One small output tile can leave a long reduction on one GPU block.
+    Split the contracted axis instead. The partial Grams take at most
+    half the storage of X, and the last incomplete tile needs no padding.
+    """
+    n, m = x.shape
+    k = y.shape[1]
+    if n < 1024 or not 2 <= k <= 64 or m > 64 or x.dtype != jnp.float64:
+        return _matmul(x.T.conj(), y)
+    size = 128
+    stop = n - n % size
+    left = x[:stop].reshape(-1, size, m)
+    right = y[:stop].reshape(-1, size, k)
+    gram = jnp.sum(_matmul(left.swapaxes(1, 2), right), axis=0)
+    if stop < n:
+        gram = gram + _matmul(x[stop:].T, y[stop:])
+    return gram
+
+
 def _restart_qr_is_stable(r: Array) -> Array:
     # A retained orthonormal Ritz frame has R close to a signed identity.
     # The off-diagonal Frobenius norm bounds its spectral norm, so subtracting
@@ -277,7 +298,7 @@ def _davidson_lowest_symmetric(
         abasis = jnp.zeros((dim, max_subspace), dtype=dtype)
         basis = jax.lax.dynamic_update_slice(basis, guess_basis, (0, 0))
         abasis = jax.lax.dynamic_update_slice(abasis, guess_abasis, (0, 0))
-        heff0 = _symmetrize(_matmul(basis.T.conj(), abasis))
+        heff0 = _symmetrize(_gram(basis, abasis))
 
         active_mask = jnp.zeros((max_subspace,), dtype=bool)
         active_mask = jax.lax.dynamic_update_slice(
@@ -405,7 +426,7 @@ def _davidson_lowest_symmetric(
             scatter_body,
             (basis_in, abasis_in, active_mask_in, jnp.asarray(0, dtype=index_dtype)),
         )
-        projected = _matmul(basis_out.T.conj(), appended_abasis)
+        projected = _gram(basis_out, appended_abasis)
 
         def heff_body(col_idx: int, carry):
             heff_cur, offset = carry
@@ -474,7 +495,7 @@ def _davidson_lowest_symmetric(
         abasis_out = jnp.zeros((dim, max_subspace), dtype=dtype)
         basis_out = jax.lax.dynamic_update_slice(basis_out, restarted_basis, (0, 0))
         abasis_out = jax.lax.dynamic_update_slice(abasis_out, restarted_abasis, (0, 0))
-        heff_out = _symmetrize(_matmul(basis_out.T.conj(), abasis_out))
+        heff_out = _symmetrize(_gram(basis_out, abasis_out))
 
         active_mask_out = jnp.zeros((max_subspace,), dtype=bool)
         active_mask_out = jax.lax.dynamic_update_slice(

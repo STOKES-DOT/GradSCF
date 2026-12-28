@@ -23,11 +23,11 @@ def test_full_td_initial_guess_reaches_disconnected_lowest_root(monkeypatch, gue
         return jnp.concatenate([a*x+b*y, -(b*x+a*y)], axis=1)
 
     monkeypatch.setattr("gradscf.tddft.casida.gen_tdhf_vind", lambda *args, **kwargs: operator)
-    narrow = tdscf.TDDFT(reference, nstates=1, davidson_tol=1e-11).kernel()
+    default = tdscf.TDDFT(reference, nstates=1, davidson_tol=1e-11).kernel()
     expanded = tdscf.TDDFT(reference, nstates=1, davidson_tol=1e-11,
                           davidson_initial_guess_count=guess_count).kernel()
-    assert bool(narrow.converged) and bool(expanded.converged)
-    np.testing.assert_allclose(narrow.excitation_energies, np.sqrt(1.4**2-.1**2), atol=1e-11)
+    assert bool(default.converged) and bool(expanded.converged)
+    np.testing.assert_allclose(default.excitation_energies, np.sqrt(.3**2-.05**2), atol=1e-11)
     np.testing.assert_allclose(expanded.excitation_energies, np.sqrt(.3**2-.05**2), atol=1e-11)
     norm = 2*jnp.sum(expanded.x_amplitudes**2-expanded.y_amplitudes**2)
     np.testing.assert_allclose(norm, 1., atol=1e-12)
@@ -65,10 +65,10 @@ def test_unrestricted_td_initial_guess_reaches_disconnected_beta_root(monkeypatc
 
     monkeypatch.setattr(unrestricted, "build_unrestricted_tdhf_operator",
                         lambda *args, **kwargs: (operator, de_a, de_b))
-    narrow = tdscf.TDDFT(ref, nstates=1, davidson_tol=1e-11).kernel()
+    default = tdscf.TDDFT(ref, nstates=1, davidson_tol=1e-11).kernel()
     expanded = tdscf.TDDFT(ref, nstates=1, davidson_tol=1e-11, davidson_initial_guess_count=4).kernel()
-    assert bool(narrow.converged) and bool(expanded.converged)
-    np.testing.assert_allclose(narrow.excitation_energies, np.sqrt(1.4**2-.1**2), atol=1e-11)
+    assert bool(default.converged) and bool(expanded.converged)
+    np.testing.assert_allclose(default.excitation_energies, np.sqrt(.3**2-.05**2), atol=1e-11)
     np.testing.assert_allclose(expanded.excitation_energies, np.sqrt(.3**2-.05**2), atol=1e-11)
     norm = jnp.sum(expanded.x_amplitudes_beta**2 - expanded.y_amplitudes_beta**2)
     np.testing.assert_allclose(norm, 1., atol=1e-12)

@@ -4,7 +4,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 from .dense import dense_vectors
-from .davidson import _davidson_lowest_symmetric, _davidson_max_subspace, _projected_eigh
+from .davidson import _davidson_lowest_symmetric, _davidson_max_subspace, _gram, _projected_eigh
 from ..memory import apply_columns
 from ._workload import _workload_reporter, _tree_norm
 
@@ -177,7 +177,7 @@ def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
         workload.record('apply_end', 'final_ritz_verify', iteration=None,
             columns=x.shape[1], effective_columns=jnp.sum(present), subspace_dim=None,
             residual_norms=jnp.where(present, residual, jnp.inf), action_norm=_tree_norm(ax))
-    orth = jnp.linalg.norm(x.T @ x - jnp.diag(present.astype(x.dtype)))
+    orth = jnp.linalg.norm(_gram(x, x) - jnp.diag(present.astype(x.dtype)))
     valid = (
         jnp.isfinite(values)
         & present

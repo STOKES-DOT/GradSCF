@@ -5,7 +5,6 @@ from dataclasses import replace
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
 from gradscf import gto, integrals, scf
 from gradscf.integrals.backends.native.jk import (
@@ -62,14 +61,25 @@ def test_direct_provider_is_dynamic_pytree_with_density_ad():
         actual_vjp(weights)[0], expected_vjp(weights)[0], atol=2e-12, rtol=0
     )
     assert len(jax.tree.leaves(provider)) == len(jax.tree.leaves(parameters))
-    with pytest.raises(NotImplementedError, match="density AD only"):
-        jax.jvp(
-            lambda centers: replace(
-                provider, parameters=replace(parameters, centers=centers)
-            ).get_jk(density)[0],
-            (parameters.centers,),
-            (jnp.ones_like(parameters.centers),),
-        )
+    # A rigid translation would give a zero ERI derivative. Move just
+    # one center and compare both J and non-symmetric K to fresh AO ERIs.
+    displacement = jnp.zeros_like(parameters.centers).at[-1, 2].set(1.)
+
+    def displaced(t, direct):
+        moved = replace(parameters, centers=parameters.centers + t * displacement)
+        if direct:
+            return apply(replace(provider, parameters=moved), density)
+        ao = plan.evaluate("eri", moved)
+        return (jnp.einsum("pqrs,rs->pq", ao, density),
+                jnp.einsum("prqs,rs->pq", ao, density))
+
+    tangent = jax.jvp(lambda t: displaced(t, True), (0.,), (1.,))[1]
+    step = 1.e-5
+    plus, minus = displaced(step, False), displaced(-step, False)
+    for observed, a, b in zip(tangent, plus, minus, strict=True):
+        fd = (a - b) / (2 * step)
+        assert jnp.linalg.norm(fd) > 1.e-6
+        np.testing.assert_allclose(observed, fd, rtol=1.e-8, atol=1.e-9)
 
 
 def test_explicit_local_pt2_keeps_its_existing_array_reference():

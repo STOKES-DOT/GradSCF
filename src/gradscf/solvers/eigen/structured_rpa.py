@@ -7,34 +7,17 @@ from numbers import Integral
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from ..operators import as_operator, validate_real_square, LinearOperator
 from ..types import EigenSolverConfig, LinearSolverConfig, RPAResult
 from ..diagnostics import require_converged_derivative
-from ..linear import solve_linear
+from ..linear.implicit import checked_linear_solve
+from ..memory import gmres_workspace_elements
 from .api import solve_hermitian
 from .primal import _recycle
-from .rpa import _davidson_lowest_tdhf
-from .response import _spectral_inputs
+from .rpa import _davidson_lowest_tdhf, _rpa_start
+from .response import _frame_action, _spectral_inputs
 from .stable_rpa import solve_stable_rpa
-
-
-def _initial(diagonal, width, count, seed, initial_guess_count=None):
-    roots = count
-    if initial_guess_count is not None:
-        # Retain a full-support random column unless the canonical frame
-        # already spans the complete problem.
-        count = max(count, min(initial_guess_count, max(1, width - 1)))
-    k = min(width, max(count + 1, 2 * roots))
-    canonical = jax.nn.one_hot(
-        jnp.argsort(diagonal)[:count], diagonal.size, dtype=diagonal.dtype
-    ).T
-    random = jnp.asarray(
-        np.random.default_rng(seed).normal(size=(diagonal.size, k - count)),
-        dtype=diagonal.dtype,
-    )
-    return jnp.concatenate([canonical, random], axis=1)
 
 
 def _metric(values):
@@ -42,7 +25,25 @@ def _metric(values):
     return jnp.concatenate([values[:n], -values[n:]], axis=0)
 
 
-def _response_vectors(apply_h, values, vectors, diagonal, config, response_config, joint):
+def _response_batch_limit(a, b, h):
+    # An outer vmap is invisible to the action's own row microbatching.
+    operators = (h,) if h is not None else (a, b)
+    return min((op.max_response_batch for op in operators
+                if isinstance(op, LinearOperator) and op.max_response_batch is not None),
+               default=None)
+
+
+def _response_width(vectors, linear, batch_limit=None):
+    """Bound parallel GMRES storage without changing the requested restart."""
+    if linear.method != "gmres":
+        return 1
+    n, count = vectors.shape
+    per_root = vectors.dtype.itemsize * gmres_workspace_elements(n, min(n, linear.restart))
+    # Apply the H action budget independently of the Krylov storage limit.
+    return max(1, min(count, batch_limit or count, 8, (64 << 20) // per_root))
+
+
+def _response_vectors(apply_h, values, vectors, diagonal, linear, width, joint):
     """Existing first-order metric-gauge expression, evaluated only under AD."""
     z0 = jax.lax.stop_gradient(vectors)
     w0 = jax.lax.stop_gradient(values)
@@ -60,14 +61,14 @@ def _response_vectors(apply_h, values, vectors, diagonal, config, response_confi
         ju = _metric(u)
 
         def dual_complement(v):
-            return v - ju @ (u.T @ v)
+            return v - _frame_action(ju, u, v[:, None])[:, 0]
 
         def augmented(v):
-            component = ju.T @ v
             if joint:
-                qv = v - u @ component
-                return dual_complement(linear_h(qv) - w0[k] * _metric(qv)) + ju @ component
-            return linear_h(v) - w0[k] * _metric(v) + ju @ component
+                projected = _frame_action(u, ju, v[:, None])[:, 0]
+                qv = v - projected
+                return dual_complement(linear_h(qv) - w0[k] * _metric(qv)) + _metric(projected)
+            return linear_h(v) - w0[k] * _metric(v) + ju @ (ju.T @ v)
 
         hz = apply_h(z)
         dhz = hz - jax.lax.stop_gradient(hz)
@@ -79,49 +80,56 @@ def _response_vectors(apply_h, values, vectors, diagonal, config, response_confi
             jnp.abs(shifted) > floor, shifted, jnp.where(shifted < 0, -floor, floor)
         )
         precondition = lambda v: v / denominator
-        op = LinearOperator((z.size, z.size), z.dtype, augmented)
-        dz = solve_linear(
-            op,
-            rhs,
-            config=response_config or LinearSolverConfig(
-                rtol=config.adjoint_tol,
-                maxiter=config.adjoint_maxiter,
-                restart=min(20, z.size),
-            ),
-            preconditioner=precondition,
-            transpose_preconditioner=precondition,
-        ).solution
+        # H is symmetric. In the joint gauge the operator is
+        # Q.T (H - omega J) Q + (J U)(J U).T, Q = I - U (J U).T.
+        # Reuse its action for the adjoint, including negative-frequency modes.
+        dz, _ = checked_linear_solve(
+            augmented, rhs, config=linear, symmetric=True,
+            preconditioner=precondition, transpose_preconditioner=precondition,
+        )
         return z + dz
 
-    return jax.lax.map(root, jnp.arange(values.size)).T
+    # Independent shifts, preconditioners and true residuals. Batching only
+    # shares execution of the actions, not a common Krylov polynomial.
+    indices = jnp.arange(values.size)
+    if width == 1:
+        return jax.lax.map(root, indices).T
+    if width == values.size:
+        return jax.vmap(root)(indices).T
+    return jax.lax.map(root, indices, batch_size=width).T
 
 
 @partial(jax.custom_jvp, nondiff_argnums=(0, 5, 6, 8))
-def _lazy_response(operator, parameters, values, vectors, diagonal, config, response_config, valid, joint):
+def _lazy_response(operator, parameters, values, vectors, diagonal, linear, width, valid, joint):
     return vectors
 
 
 @_lazy_response.defjvp
-def _lazy_response_jvp(operator, config, response_config, joint, primals, tangents):
+def _lazy_response_jvp(operator, linear, width, joint, primals, tangents):
     parameters, values, vectors, diagonal, valid = primals
     dparameters, _, _, _, _ = tangents
     attached = lambda physical: _response_vectors(
         lambda v: require_converged_derivative(operator(v, *physical), valid),
-        values, vectors, diagonal, config, response_config, joint)
+        values, vectors, diagonal, linear, width, joint)
     tangent = jax.jvp(attached, (parameters,), (dparameters,))[1]
     return _lazy_response(operator, parameters, values, vectors, diagonal,
-                          config, response_config, valid, joint), tangent
+                          linear, width, valid, joint), tangent
 
 
-def _attach_response(apply_h, values, vectors, diagonal, config, response_config, valid, *, joint=False):
+def _attach_response(apply_h, values, vectors, diagonal, config, response_config, valid, *,
+                     joint=False, batch_limit=None):
     if (response_config is not None and response_config.method == "direct"
             and vectors.shape[0] > response_config.max_dense):
         raise ValueError("Direct response solve exceeds max_dense (requires 2*n)")
+    linear = response_config or LinearSolverConfig(
+        rtol=config.adjoint_tol, maxiter=config.adjoint_maxiter, restart=min(20, vectors.shape[0])
+    )
+    width = _response_width(vectors, linear, batch_limit)
     # The metric-gauge solver acts on vectors, so convert that input signature.
     # Keep validity explicit: captured bool tracers do not lift through nested JIT.
     operator, parameters, _ = _spectral_inputs(apply_h, vectors[:, 0])
     return _lazy_response(operator, parameters, values, jax.lax.stop_gradient(vectors),
-                          diagonal, config, response_config, valid, joint)
+                          diagonal, linear, width, valid, joint)
 
 
 def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
@@ -203,9 +211,10 @@ def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
         raise ValueError(
             "max_subspace must include guard roots and two correction slots"
         )
-    initial = _initial(ao.diagonal, width, nsolve, seed, cfg.initial_guess_count)
+    guess_count = min(width, max(2 * nsolve, cfg.initial_guess_count or 0))
+    initial = _rpa_start(ao.diagonal, guess_count, cfg.atol, seed)
     if initial_vectors is not None:
-        # Preserve all canonical guesses plus one full-support cold probe.
+        # Keep the leading mixed guesses and the cold guard during recycling.
         initial = _recycle(
             jnp.concatenate((initial, jnp.zeros_like(initial))), initial_vectors,
             nsolve, rpa=True, canonical=max(nsolve, cfg.initial_guess_count or 0),
@@ -234,7 +243,7 @@ def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
             config=replace(
                 cfg, nroots=1, gradient_mode="eigenvalue_only", max_subspace=width
             ),
-            initial_vectors=_initial(diag, width, 1, seed),
+            initial_vectors=_rpa_start(diag, min(2, width), cfg.atol, seed),
         )
         state = jax.tree.map(jax.lax.stop_gradient, state)
         margins.append(state.values[0])
@@ -269,6 +278,7 @@ def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
         orth_eps=min(1e-10, 0.01 * cfg.atol),
         matrix_eps=matrix_eps,
         initial_vectors=initial,
+        reuse_linear_action=hop is not None and hop.reuse_linear_action,
         _early_exit=True,
     )
     metric_norm = jnp.sum(x * x - y * y, axis=0)
@@ -305,6 +315,7 @@ def solve_rpa(a, b, *, config=None, gap_tol=1e-8, stability_tol=1e-10, seed=0,
             cfg,
             response_config,
             response,
+            batch_limit=_response_batch_limit(ao, bo, hop),
         )
         z = require_converged_derivative(z, response)
     else:

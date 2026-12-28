@@ -170,7 +170,7 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=
     if ri_batch is not None:
         # Reserve the auxiliary tile independently of the Ritz basis and
         # cached orbital fields. A smaller runtime batch can use wider tiles.
-        from .lowrank_response import packed_response_layout
+        from .lowrank_response import dense_response_layout, packed_response_layout
 
         nocc, vectors = ri_batch
         peak_tile = 0
@@ -180,9 +180,14 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=
             if factors is None or id(factors) in seen:
                 continue
             seen.add(id(factors))
-            if getattr(factors, "ndim", 0) == 3 and getattr(molecule, "df_factors_lr", None) is not None:
-                # The two ordered dense MO projections can coexist.
-                resident += itemsize * factors.shape[0] * coefficients.shape[-1]**2
+            if getattr(factors, "ndim", 0) == 3 and factors.shape[0]:
+                # The original AO table and ordered OO, OV, VO and VV panels
+                # may coexist, including for a single full-range metric.
+                nmo = coefficients.shape[-1]
+                resident += itemsize * factors.shape[0] * nmo**2
+                _, scratch = dense_response_layout(
+                    factors.shape[0], nmo, nocc, vectors, itemsize)
+                peak_tile = max(peak_tile, scratch)
             if getattr(factors, "ndim", 0) == 2 and factors.shape[0]:
                 ri_half_bytes += itemsize * factors.shape[0] * coefficients.shape[-2] * nocc
                 # Different J and K sources are traversed sequentially.
@@ -194,9 +199,11 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=
     # Local restricted kernels can retain budgeted MO fields. Streamed AO
     # production remains block-local; global HVP callbacks retain their own
     # complete fields and are not converted to point-local kernels.
+    # A strict GPU direct action has no competing CPU s8 cache.
+    direct = getattr(molecule, "direct_basis", None)
     if (spin_channels == 1 and type(resolved_xc) is SemilocalResponseFunctional
             and not standard_hf and coefficients is not None
-            and getattr(molecule, 'direct_basis', None) is None):
+            and (direct is None or getattr(direct, "integral_device", None) == "gpu")):
         # The scan output can include one padded AO block before trimming.
         points = ngrids if provider is None else ngrids + provider.block_size - 1
         orbital_grid_bytes = itemsize * points * coefficients.shape[-1] * (1 if kind == 'LDA' else 4)
@@ -208,12 +215,20 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=
                 ao_point_bytes=ao_workspace, device=device)
 
 
+_MAX_RESPONSE_BATCH = 32
+
+
+def _grid_workspace_elements(nao):
+    """Block-local AO/MO and projection scratch per point and spin."""
+    return 96 * nao + 384
+
+
 def plan_response_memory(nao, dim, nroots, dtype, max_memory,
                          max_subspace=None, rpa=False, *, direct_basis=None,
                          integral_cache="auto", direct_workers=8, direct_tol=0.,
                          grid_block_size=0, spin_channels=1, resident_bytes=0,
                          grid_vector_bytes=0, ao_point_bytes=0, device=None,
-                         orbital_grid_bytes=0, packed_workspace_bytes=0, batch_limit=32,
+                         orbital_grid_bytes=0, packed_workspace_bytes=0, batch_limit=_MAX_RESPONSE_BATCH,
                          ri_half_bytes=0):
     """Bound primary solver/AO work arrays; max_memory is decimal MB.
 
@@ -239,7 +254,7 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
         raise ValueError("spin_channels must be 1 or 2.")
     if isinstance(batch_limit, bool) or not isinstance(batch_limit, Integral) or batch_limit < 1:
         raise ValueError("batch_limit must be a positive integer.")
-    batch_limit = min(32, int(batch_limit))
+    batch_limit = min(_MAX_RESPONSE_BATCH, int(batch_limit))
     if min(nao, dim, nroots) < 1 or nroots > dim:
         raise ValueError("Invalid response dimensions or requested root count.")
     if max_subspace is not None and (isinstance(max_subspace, bool)
@@ -293,7 +308,7 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
     # the requested roots. The remaining budget belongs to the Ritz basis.
     # Block-local AO/MO factors and both sides of the grid projection, with
     # room for the maximum 32-vector batch and its transpose/recomputation.
-    grid_point_bytes = (itemsize * spin_channels * (96*nao + 384) + ao_point_bytes
+    grid_point_bytes = (itemsize * spin_channels * _grid_workspace_elements(nao) + ao_point_bytes
                         if grid_block_size else 0)
     action_budget = max(native_fixed + per_vector + grid_point_bytes, budget // 2)
     action_available = action_budget - native_fixed
@@ -304,7 +319,7 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
     # A known small Davidson batch can leave more than half the action
     # budget free for MO fields. Keep room for its vectors and a grid tile.
     cache_limit = action_available // 2
-    if batch_limit < 32 and not native:
+    if batch_limit < _MAX_RESPONSE_BATCH and not native:
         cache_limit = max(cache_limit, action_available - batch_limit*per_vector - grid_point_bytes)
     orbital_cache = (int(orbital_grid_bytes) if grid_block_size
                      and 0 < orbital_grid_bytes <= cache_limit else 0)

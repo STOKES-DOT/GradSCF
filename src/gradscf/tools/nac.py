@@ -15,7 +15,7 @@ import numpy as np
 
 from ..solvers import EigenSolverConfig, LinearSolverConfig, solve_hermitian, solve_rpa
 from ..solvers.operators import as_operator
-from ..solvers.eigen.structured_rpa import _attach_response, _metric as rpa_metric
+from ..solvers.eigen.structured_rpa import _attach_response, _metric as rpa_metric, _response_batch_limit
 from ..solvers.eigen.response import attach_spectral_response
 
 
@@ -468,7 +468,8 @@ def projector_jvp(problem, *, states, probes, direction, solver=None, linear=Non
             if diag is None:
                 diag = jnp.zeros(ops.a.shape[0], dtype=u.dtype)
             frame = _attach_response(ops.apply, roots.energies[idx], u, diag, cfg,
-                                     linear, ok, joint=True)
+                                     linear, ok, joint=True,
+                                     batch_limit=_response_batch_limit(ops.a, ops.b, ops.h))
         else:
             frame = attach_spectral_response(ops.apply, u, config=linear, valid=ok)
         y, _ = _transport(ops, frame, full)

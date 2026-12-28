@@ -71,8 +71,10 @@ def test_rpa_workload_records_true_residual_actions_without_changing_result():
     a = _matrix()
     b = jnp.eye(a.shape[0], dtype=a.dtype) * 0.03
     vind = _rpa_operator(a, b)
+    # Pin the exact first mode to check partial convergence independently
+    # of the full-support cold-start policy.
     options = dict(nroots=2, size=8, diag=jnp.diag(a), tol=1e-8,
-                   max_iter=20, max_subspace=8)
+                   max_iter=20, max_subspace=8, initial_vectors=jnp.eye(8, 2))
     baseline = _ready(_davidson_lowest_tdhf(vind, **options))
     events = []
     observed = _ready(_davidson_lowest_tdhf(

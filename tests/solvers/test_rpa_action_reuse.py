@@ -2,21 +2,23 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from gradscf.solvers.eigen import rpa
 
 
-def test_paired_pencil_matches_explicit_projection_without_wide_basis():
-    v, w, u1, u2 = np.random.default_rng(911).normal(size=(4, 23, 5))
+@pytest.mark.parametrize("n", [23, 1024, 1031])
+def test_paired_pencil_matches_explicit_projection_without_wide_basis(n):
+    v, w, u1, u2 = np.random.default_rng(911).normal(size=(4, n, 5)) / np.sqrt(n)
     basis = np.block([[v, w], [w, v]])
     action = np.block([[u1, u2], [u2, u1]])
-    metric = np.diag(np.repeat([1., -1.], len(v)))
+    metric = np.repeat([1., -1.], n)
     h, j = rpa._projected_pencil(v, w, u1, u2)
     expected = basis.T @ action
     np.testing.assert_allclose(h, (expected+expected.T)*.5, atol=2e-13, rtol=0)
-    np.testing.assert_allclose(j, basis.T @ metric @ basis, atol=2e-13, rtol=0)
+    np.testing.assert_allclose(j, basis.T @ (metric[:, None] * basis), atol=2e-13, rtol=0)
     graph = jax.make_jaxpr(rpa._projected_pencil)(v, w, u1, u2).jaxpr
-    assert all(out.aval.shape not in ((46, 10), (10, 46))
+    assert all(out.aval.shape not in ((2*n, 10), (10, 2*n))
                for equation in graph.eqns for out in equation.outvars)
 
 
@@ -53,9 +55,27 @@ def test_linear_reuse_skips_repeated_actions_across_restarts():
     exact = np.linalg.eigvals(np.block([[a, b], [-b, -a]]))
     np.testing.assert_allclose(actual[0], np.sort(exact[exact > 0])[:2], atol=2e-11, rtol=0)
     actions = [e["purpose"] for e in events if e["event"] == "apply_end"]
-    assert "restart" in actions and actions[-1] == "implicit_metric"
+    assert any(e["event"] == "reuse" and e["purpose"] == "restart" for e in events)
+    assert "restart" not in actions and actions[-1] == "implicit_metric"
     assert actions.count("residual") < sum(e["event"] == "iteration" for e in events)
     assert max(events[-1]["residual_norms"]) <= 1e-10
+
+
+def test_out_of_span_restart_forces_fresh_actions(monkeypatch):
+    original = rpa._restart_projection
+    def invalid(*args):
+        cp, cm, _ = original(*args)
+        return cp * jnp.nan, cm, jnp.asarray(1.)
+
+    monkeypatch.setattr(rpa, "_restart_projection", invalid)
+    events = []
+    result = jax.jit(lambda t: _solve(t, True, events.append))(.2)
+    jax.block_until_ready(result)
+    jax.effects_barrier()
+    assert bool(result[3])
+    assert any(e["event"] == "apply_end" and e["purpose"] == "restart" for e in events)
+    assert not any(e["event"] == "reuse" for e in events)
+    np.testing.assert_allclose(result[0], _solve(.2, False)[0], atol=2e-11, rtol=0)
 
 
 def test_reused_actions_keep_weighted_jvp_and_vjp():
