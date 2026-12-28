@@ -1,5 +1,5 @@
 """Moving electronic surfaces for real CIS, TD and static BSE trajectories."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, NamedTuple
 
 import jax
@@ -20,13 +20,45 @@ class Surface(NamedTuple):
     valid: Array
 
 
+class _Guess(NamedTuple):
+    electronic: object
+    vectors: Array | None
+    search: Array | None
+
+
+class GeometrySeed(NamedTuple):
+    """Numerical guesses for the next point of the same molecular model."""
+    q: Array
+    orbitals: Array
+    valid: Array
+    seed: _Guess
+
+
 class _Point(NamedTuple):
     """Step-local response actions. Never carry their closures through a scan."""
     frame: Surface
-    seed: object
+    seed: _Guess | None
     overlap: Array | None
     pair: Callable
     along: Callable
+
+
+def _transport_guess(basis, m, seed, valid, rpa):
+    """Transport Ritz and search columns together. Recompute all images locally."""
+    move = nac.orbital_transport(jax.lax.stop_gradient(m).swapaxes(-1, -2), nocc=basis.nocc,
+                                 occupied=basis.occupied, virtual=basis.virtual,
+                                 singlet=basis.singlet)
+    z = seed.vectors
+    if seed.search is not None:
+        z = jnp.concatenate((z, seed.search), axis=1)
+    moved = jnp.concatenate([move(x)[0] for x in jnp.split(z, 2 if rpa else 1)])
+    # A large displacement or a changed orbital window can project most of a
+    # column away. Zero rejected guesses so the solver restores its cold slots.
+    norm = jnp.linalg.norm(moved, axis=0)
+    keep = valid & jnp.all(jnp.isfinite(m)) & jnp.isfinite(norm) & (norm >= .5*jnp.linalg.norm(z, axis=0))
+    moved = jnp.where(keep, moved, 0.)
+    k = seed.vectors.shape[1]
+    return moved[:, :k], moved[:, k:] if seed.search is not None else None
 
 
 @dataclass(frozen=True)
@@ -74,6 +106,21 @@ class MolecularModel:
         """
         return self._point(q, full=True).frame
 
+    def evaluate_step(self, q, previous: GeometrySeed | None = None) -> tuple[Surface, GeometrySeed | None]:
+        """Return (surface, seed) for a geometry scan or optimization in bohr.
+
+        Pass the seed only to the next evaluation of this same model. Use
+        None for a fresh start. The seed carries no response tape or old
+        Davidson products. Set solver.recycle_size to retain search columns
+        in addition to the Ritz amplitudes. warm_start=False returns no seed.
+        """
+        point = self._point(q, previous if self.warm_start else None, full=True)
+        frame = point.frame
+        if point.seed is None:
+            return frame, None
+        state = GeometrySeed(self._geometry(q).ravel(), frame.orbitals, frame.valid, point.seed)
+        return frame, jax.tree.map(jax.lax.stop_gradient, state)
+
     def _point(self, q, previous=None, *, full=False):
         """Build a single electronic tape and expose individual rows or a JVP."""
         coords = self._geometry(q)
@@ -81,36 +128,40 @@ class MolecularModel:
         rpa = problem.kind == "rpa"
         k = len(states)
         rows, cols = np.triu_indices(k)
-        recycle = self.warm_start and (self.solver is None or self.solver.method != "dense")
+        solver = self.solver or EigenSolverConfig()
+        recycle = self.warm_start and solver.method != "dense"
+        if not recycle and solver.recycle_size:
+            solver = replace(solver, recycle_size=0)
+        old = previous is not None and self.warm_start
+        track = previous is not None and not isinstance(previous, GeometrySeed)
 
         def elements(r):
-            old = previous is not None and self.warm_start
             if old and problem.build_seeded is not None:
-                ops = problem.build_seeded(r, previous.seed[0])
+                ops = problem.build_seeded(r, previous.seed.electronic)
             else:
                 ops = problem.build(r)
             if ops.orbitals is None or ops.reference_energy is None or jnp.ndim(ops.reference_energy):
                 raise ValueError("Moving surfaces need orbitals and a scalar reference energy")
             # One finite MO overlap serves trial-vector transport and state tracking.
             # Keep it separate from the local, differentiated basis connection.
-            m = guess = None
-            if previous is not None:
+            m = guess = search = None
+            if track or (old and recycle):
+                prior = previous.frame if track else previous
                 m = ops.previous_overlap
                 if m is None:
-                    m = problem.basis.overlap(self._geometry(previous.q), previous.frame.orbitals,
+                    m = problem.basis.overlap(self._geometry(previous.q), prior.orbitals,
                                               jax.lax.stop_gradient(r), jax.lax.stop_gradient(ops.orbitals))
                 if recycle:
-                    basis = problem.basis
-                    move = nac.orbital_transport(m.swapaxes(-1, -2), nocc=basis.nocc,
-                                                 occupied=basis.occupied, virtual=basis.virtual,
-                                                 singlet=basis.singlet)
-                    blocks = jnp.split(previous.seed[1], 2 if rpa else 1)
-                    guess = jnp.concatenate([move(x)[0] for x in blocks])
-            roots = nac._solve(ops, max(states), self.solver, rpa, False, initial_vectors=guess)
+                    guess, search = _transport_guess(problem.basis, m, previous.seed, prior.valid, rpa)
+            options = {} if search is None else dict(initial_search=search)
+            roots, space = nac._solve(ops, max(states), solver, rpa, False, initial_vectors=guess, **options)
             roots = jax.tree.map(jax.lax.stop_gradient, roots)
             h, valid = nac._project(ops, roots, states, rpa, diagonal=True)
             h += ops.reference_energy*jnp.eye(k, dtype=h.dtype)
-            seed = (ops.seed, roots.vectors if recycle else None) if self.warm_start else None
+            seed = None
+            if self.warm_start:
+                columns = None if space is None else jnp.where(space.active, space.vectors, 0.)
+                seed = _Guess(ops.seed, roots.vectors if recycle else None, columns)
             return h[rows, cols], (roots, valid, ops.reference_energy, ops.orbitals, seed, m)
 
         y, push, aux = jax.linearize(elements, coords, has_aux=True)
@@ -130,7 +181,7 @@ class MolecularModel:
             g = nac._symmetric(k, rows, cols, values.reshape(y.size, -1))
             g = jnp.where(ok, g, jnp.nan)
         frame = Surface(e, g, z, c, ok)
-        overlap = None if m is None else self._overlap(m, previous.frame, frame)
+        overlap = self._overlap(m, previous.frame, frame) if track else None
 
         def pair(i, j):
             if g is not None:

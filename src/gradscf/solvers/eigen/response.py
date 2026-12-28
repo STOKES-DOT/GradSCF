@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
 from .davidson import _gram
+from ._krylov import coarse_inverse, shifted_solve
 from ..nonlinear.root import attach_root
 from ..linear.implicit import checked_linear_solve
 from ..diagnostics import require_converged_derivative
@@ -44,15 +45,23 @@ def _normalize_frame(y, isolated):
     return solve_triangular(lower, y.T, lower=True).T
 
 
-def _response_plan(residual, seed, x, config, valid, isolated, budget):
+def _response_plan(residual, seed, x, config, valid, isolated, budget, search):
     """Plan the existing tangent solve, including its actual action batch."""
     m = x.shape[0] if isolated else seed.size
     # The joint RHS, response output and cotangent coexist with one numerical
     # column solve. The stopped frame and seed are explicit retained owners.
     resident = budget.reserved_bytes+array_storage_bytes(x, seed, valid)+3*seed.nbytes
+    if search is not None and config.method != "direct":
+        n, r = search.vectors.shape
+        copies = x.shape[1] if isolated and config.method == "gmres" else 1
+        resident += copies * x.dtype.itemsize * (6*n*r + 8*r*r)
+    block = config.method == "block_gmres"
+    size, nrhs = x.shape if block else (m, 1)
+    if block:
+        resident += 8*x.nbytes
     rhs_bytes = m*seed.dtype.itemsize
-    plan_linear(m, seed.dtype, config, budget.max_memory,
-                resident_bytes=resident+rhs_bytes)
+    plan_linear(size, seed.dtype, config, budget.max_memory, nrhs=nrhs,
+                shifted=block, resident_bytes=resident+rhs_bytes)
 
     def column(point, vector, index):
         tangent = jnp.zeros_like(point).at[:, index].set(vector) if isolated else vector
@@ -87,8 +96,8 @@ def _response_plan(residual, seed, x, config, valid, isolated, budget):
     # original budget. Its declared arrays do not overlap the action phase.
     scratch = max(scratch, jaxpr_temporary_bytes(jax.make_jaxpr(
         lambda y: _normalize_frame(y, isolated))(x)))
-    planned, _ = plan_linear(m, seed.dtype, config, budget.max_memory,
-        resident_bytes=resident+rhs_bytes, operator_min_bytes=scratch)
+    planned, _ = plan_linear(size, seed.dtype, config, budget.max_memory, nrhs=nrhs,
+        shifted=block, resident_bytes=resident+rhs_bytes, operator_min_bytes=scratch)
     # attach_root's default flat tangent solve adds its seed itself. The
     # isolated custom tangent solve owns that charge directly.
     reserved = resident if isolated else resident-seed.nbytes
@@ -96,7 +105,7 @@ def _response_plan(residual, seed, x, config, valid, isolated, budget):
         reserved_bytes=reserved, operator_min_bytes=scratch)
 
 
-def _implicit_frame(apply, basis, *, config, valid, isolated=False, budget=None):
+def _implicit_frame(apply, basis, *, config, valid, isolated=False, budget=None, search=None):
     """Attach the exact local invariant-space root, including higher response.
 
     Hold a numerical orthonormal frame X fixed and write Y=X+QZ, Q=I-XX.T.
@@ -136,8 +145,35 @@ def _implicit_frame(apply, basis, *, config, valid, isolated=False, budget=None)
     # state dependence under nested JVP/VJP without unrolling the Ritz solver.
     seed = jnp.zeros_like(x) if isolated else jnp.zeros(n*k, dtype=x.dtype)
     planned, memory = ((config, {}) if budget is None else
-        _response_plan(residual, seed, x, config, valid, isolated, budget))
-    if isolated:
+        _response_plan(residual, seed, x, config, valid, isolated, budget, search))
+    if planned.method == "block_gmres":
+        # Diagonalize only the small right factor of the joint Sylvester
+        # equation. This numerical basis never enters a physical derivative.
+        ax = jax.lax.stop_gradient(apply(x))
+        gauges = rotation = None
+        if isolated:
+            energies = jnp.sum(x * ax, axis=0)
+            defect = ax - x * energies
+            # Q_i(A-lambda_i)Q_i+P_i includes both finite Ritz defect terms.
+            gauges = (jnp.stack((x, -defect), -1), jnp.stack((x-defect, x), -1))
+            action = apply
+            metric = None
+        else:
+            energies, rotation = jnp.linalg.eigh(x.T @ ax)
+            action = lambda v: complement(apply(complement(v))) + project(v)
+            metric = complement
+        pre = coarse_inverse(lambda v: v, search, x, x, jnp.mean(energies))
+
+        def tangent_solve(operator, rhs):
+            def live(v):
+                return operator(v.reshape(rhs.shape)).reshape(n, k)
+            dz = shifted_solve(live, rhs.reshape(n, k), action, -energies, planned,
+                               metric=metric, gauges=gauges, rotation=rotation,
+                               preconditioner=pre, valid=valid)
+            return dz.reshape(rhs.shape)
+
+        correction = attach_root(residual, seed, config=planned, tangent_solve=tangent_solve)
+    elif isolated:
         def tangent_solve(operator, rhs):
             # The root's Jacobian has independent n-dimensional column blocks.
             # Keep the existing checked solve and max_dense bound per root.
@@ -145,8 +181,13 @@ def _implicit_frame(apply, basis, *, config, valid, isolated=False, budget=None)
                 def action(vector):
                     block = jnp.zeros_like(rhs).at[:, index].set(vector)
                     return operator(block)[:, index]
-                return checked_linear_solve(action, value, config=planned,
-                                            converged=valid, **memory)[0]
+                pre = None
+                if search is not None and planned.method == "gmres":
+                    u = x[:, index, None]
+                    shift = jax.lax.stop_gradient(jnp.sum(u * apply(u)))
+                    pre = coarse_inverse(lambda v: v, search, u, u, shift)
+                return checked_linear_solve(action, value, config=planned, converged=valid,
+                    preconditioner=pre, transpose_preconditioner=pre, **memory)[0]
             if budget is None:
                 return jax.vmap(partial(column, operator), in_axes=(0, 1), out_axes=1)(jnp.arange(k), rhs)
             # Keep the serial column loop inside the implicit solve. Reverse
@@ -158,44 +199,49 @@ def _implicit_frame(apply, basis, *, config, valid, isolated=False, budget=None)
         correction = attach_root(residual, seed, config=planned,
             tangent_solve=tangent_solve, converged=valid, **memory)
     else:
-        correction = attach_root(residual, seed,
-                                 config=planned, converged=valid, **memory)
+        pre = None
+        if search is not None and planned.method == "gmres":
+            shift = jax.lax.stop_gradient(jnp.sum(x * apply(x)) / k)
+            coarse = coarse_inverse(lambda v: v, search, x, x, shift)
+            pre = lambda v: coarse(v.reshape(n, k)).reshape(-1)
+        correction = attach_root(residual, seed, config=planned, converged=valid,
+                                 preconditioner=pre, **memory)
     y = x + complement(correction.reshape(n, k))
     return _normalize_frame(y, isolated)
 
 
 @partial(jax.custom_jvp, nondiff_argnums=(0, 3, 5, 6))
-def _frame(operator, parameters, reference, config, valid, isolated, budget):
+def _frame(operator, parameters, reference, config, valid, isolated, budget, search):
     return reference
 
 
 @_frame.defjvp
 def _frame_jvp(operator, config, isolated, budget, primals, tangents):
-    parameters, reference, valid = primals
-    dparameters, _, _ = tangents
+    parameters, reference, valid, search = primals
+    dparameters = tangents[0]
     attached = lambda p: _implicit_frame(
         # Apply the derivative guard after closure conversion. Keeping valid
         # explicit avoids a captured bool tracer, while this inner guard also
         # rejects VJPs through an invalid root whose physical tangent is zero.
         lambda z: require_converged_derivative(operator(z, *p), valid),
-        reference, config=config, valid=valid, isolated=isolated, budget=budget)
+        reference, config=config, valid=valid, isolated=isolated, budget=budget, search=search)
     tangent = jax.jvp(attached, (parameters,), (dparameters,))[1]
-    return _frame(operator, parameters, reference, config, valid, isolated, budget), tangent
+    return _frame(operator, parameters, reference, config, valid, isolated, budget, search), tangent
 
 
 @partial(jax.custom_jvp, nondiff_argnums=(0, 3, 5, 6))
-def _values(operator, parameters, reference, config, valid, isolated, budget):
+def _values(operator, parameters, reference, config, valid, isolated, budget, search):
     return jnp.sum(reference*operator(reference, *parameters), axis=0)
 
 
 @_values.defjvp
 def _values_jvp(operator, config, isolated, budget, primals, tangents):
-    parameters, reference, valid = primals
-    dparameters, _, _ = tangents
-    y = _frame(operator, parameters, reference, config, valid, isolated, budget)
+    parameters, reference, valid, search = primals
+    dparameters = tangents[0]
+    y = _frame(operator, parameters, reference, config, valid, isolated, budget, search)
     # Hold y fixed in this partial JVP; outer derivatives retain its response.
     day = jax.jvp(lambda p: operator(y, *p), (parameters,), (dparameters,))[1]
-    return _values(operator, parameters, reference, config, valid, isolated, budget), jnp.sum(y*day, axis=0)
+    return _values(operator, parameters, reference, config, valid, isolated, budget, search), jnp.sum(y*day, axis=0)
 
 
 def _spectral_inputs(apply, basis):
@@ -219,14 +265,14 @@ def _parameter_budget(budget, parameters):
 
 
 def attach_spectral_response(apply, basis, *, config, valid=True, isolated=False,
-                             _budget=None):
+                             _budget=None, search=None):
     """Normalize isolated columns or a complete invariant-subspace frame."""
     operator, parameters, x = _spectral_inputs(apply, basis)
     return _frame(operator, parameters, x, config, valid, isolated,
-                  _parameter_budget(_budget, parameters))
+                  _parameter_budget(_budget, parameters), search)
 
 
-def spectral_values(apply, basis, *, config, valid=True, isolated=False, _budget=None):
+def spectral_values(apply, basis, *, config, valid=True, isolated=False, _budget=None, search=None):
     """Stationary eigenvalue differential, with response retained at higher order.
 
     ``isolated=True`` supplies separate isolated-root energies. For a complete
@@ -234,4 +280,4 @@ def spectral_values(apply, basis, *, config, valid=True, isolated=False, _budget
     """
     operator, parameters, x = _spectral_inputs(apply, basis)
     return _values(operator, parameters, x, config, valid, isolated,
-                   _parameter_budget(_budget, parameters))
+                   _parameter_budget(_budget, parameters), search)

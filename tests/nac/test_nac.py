@@ -144,6 +144,41 @@ def test_projector_motion_includes_external_and_negative_modes(full, method):
     np.testing.assert_allclose(out.tangent, jax.jacfwd(reference)(t), atol=2.e-9)
 
 
+def test_recycle_lower_mode_without_projecting_it_out_of_the_response(monkeypatch):
+    """An exactly degenerate doublet can rotate into the lower state."""
+    observed = []
+    attach = nac._attach_response
+
+    def record(*args, **kwargs):
+        observed.append(kwargs["recycle"][0].size)
+        return attach(*args, **kwargs)
+
+    monkeypatch.setattr(nac, "_attach_response", record)
+    probe = jnp.arange(8.)[:, None] + .3
+    levels = jnp.array([.55, .96, .96, 1.5])
+    s = jnp.array([.12, .1, -.08, .13])
+
+    def axes(t):
+        return jnp.eye(4).at[:2, :2].set(rotation(t))
+
+    def model(t):
+        u = axes(t)
+        return nac.Operators((u * (levels * jnp.cosh(2*s))) @ u.T,
+                             (u * (levels * jnp.sinh(2*s))) @ u.T)
+
+    def reference(t):
+        u = axes(t)
+        z = jnp.vstack((u * jnp.cosh(s), -u * jnp.sinh(s)))[:, 1:3]
+        return z @ (z.T @ (probe * jnp.repeat(jnp.array([1., -1.]), 4)[:, None]))
+
+    t = jnp.asarray(.16)
+    out = nac.projector_jvp(nac.Problem(t, model, kind="rpa"), states=(2, 3),
+                            probes=probe, direction=1., solver=EigenSolverConfig(atol=1.e-11))
+    assert out.valid and observed == [1]
+    np.testing.assert_allclose(out.projection, reference(t), atol=1.e-10)
+    np.testing.assert_allclose(out.tangent, jax.jacfwd(reference)(t), atol=1.e-9)
+
+
 def test_reject_unstable_and_invalid_inputs():
     bad = nac.Problem(jnp.zeros(1), lambda x: nac.Operators(jnp.eye(2), jnp.eye(2)*2), kind="rpa")
     out = nac.coupling(bad, states=(1, 2), solver=DENSE)

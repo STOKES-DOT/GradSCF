@@ -10,7 +10,7 @@ from ..types import (
     LinearSolverConfig,
     EigenResult,
 )
-from .primal import solve_ritz
+from .primal import davidson_start, solve_ritz
 from .response import _ResponseBudget, _frame_action, attach_spectral_response, spectral_values
 from ..memory import apply_columns, plan_hermitian
 from gradscf._memory import array_storage_bytes, tree_storage_bytes, validate_reserved_bytes
@@ -18,6 +18,7 @@ from gradscf._memory import array_storage_bytes, tree_storage_bytes, validate_re
 
 def solve_hermitian(
     matrix_or_operator, *, config=None, response=None, probes=None, initial_vectors=None,
+    initial_search=None,
     max_memory=None, reserved_bytes=0, _batch_size=None,
     workload_callback=None, _return_residual_inf=False,
     resume=None, progress_file=None, checkpoint_interval=None, operator_id=None,
@@ -31,7 +32,12 @@ def solve_hermitian(
     used by RPA); combining nondefault legacy controls with response is an error.
     Optional max_memory budgets known primal and implicit-response arrays in
     decimal MB. The phases share the original budget, with one runtime reserve;
-    a response retains returned Ritz data, not the primal Krylov workspace.
+    a response retains returned Ritz data and optional search columns.
+    Set config.recycle_size to export up to that many recent Davidson
+    vectors and their same-operator images in result.search. Both are stopped.
+    At a new geometry pass transported search columns as initial_search.
+    In this mode initial_vectors holds transported Ritz roots. Independent
+    cold and guard probes are added and all images are recomputed.
     reserved_bytes declares caller data and opaque operator scratch. Compilation,
     library scratch and arbitrary outer derivative storage are not a cap.
 
@@ -68,7 +74,12 @@ def solve_hermitian(
     op = as_operator(matrix_or_operator if a is None else a)
     validate_real_square(op)
     n, k = op.shape[0], cfg.nroots
-    source_arrays = () if max_memory is None else (a, op.diagonal, probes, initial_vectors)
+    source_arrays = () if max_memory is None else (a, op.diagonal, probes, initial_vectors, initial_search)
+    if initial_search is not None:
+        if cfg.method != "davidson":
+            raise ValueError("initial_search applies only to Davidson")
+        initial_vectors = davidson_start(op.diagonal, cfg, initial_vectors,
+                                         initial_search=initial_search)
     if probes is not None:
         if response.target != "subspace":
             raise ValueError("probes require a subspace response")
@@ -130,6 +141,9 @@ def solve_hermitian(
         separated = jnp.asarray(True)
     guard_valid = jnp.all(roots.converged[k:] | (~roots.present[k:] & roots.complete))
     all_converged = jnp.all(roots.converged[:k]) & guard_valid
+    search = roots.search
+    if search is not None:
+        search = search._replace(active=search.active & all_converged)
     valid = all_converged & separated
     if cfg.value_min is not None:
         lower_margin = (
@@ -172,12 +186,12 @@ def solve_hermitian(
                 projection = probes
             else:
                 y = attach_spectral_response(apply, x, config=response.linear_config,
-                                             valid=valid, _budget=budget)
+                                             valid=valid, _budget=budget, search=search)
                 projection = _frame_action(y, y, probes)
             projection = require_converged_derivative(projection, valid)
         trace = (jnp.sum(x*apply(x)) if k == n else
                  jnp.sum(spectral_values(apply, x, config=response.linear_config,
-                                          valid=valid, _budget=budget)))
+                                          valid=valid, _budget=budget, search=search)))
         trace = require_converged_derivative(trace, valid)
         values = vectors = None
         converged = all_converged
@@ -188,11 +202,13 @@ def solve_hermitian(
         # on JAX 0.10; a scan also drops higher terms. Columnwise checked linear
         # solves stay inside the single implicit root instead.
         values = spectral_values(
-            apply, x, config=response.linear_config, valid=valid, isolated=True, _budget=budget)
+            apply, x, config=response.linear_config, valid=valid, isolated=True,
+            _budget=budget, search=search)
         values = require_converged_derivative(values, valid)
         if response.target == "eigenpairs":
             vectors = attach_spectral_response(
-                apply, x, config=response.linear_config, valid=valid, isolated=True, _budget=budget)
+                apply, x, config=response.linear_config, valid=valid, isolated=True,
+                _budget=budget, search=search)
             vectors = require_converged_derivative(vectors, valid)
         else:
             vectors = x
@@ -215,6 +231,7 @@ def solve_hermitian(
         roots.lower_residual,
         projection,
         trace,
+        search=search,
     )
     if _return_residual_inf:
         return result, roots.residual_inf_norms

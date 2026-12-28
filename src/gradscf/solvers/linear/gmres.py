@@ -5,59 +5,61 @@ from jax.scipy.sparse.linalg import gmres
 
 
 def gmres_solve(matvec, rhs, *, rtol, atol, maxiter, restart, preconditioner=None,
-                record_attempts=False):
-    # Keep scaling in the opaque numerical solve, not the differentiated map.
+                record_attempts=False, return_residual=False):
+    # Keep scaling inside the opaque numerical solve. A mapped batch may
+    # contain zero lanes alongside active ones.
     scale = jnp.max(jnp.abs(rhs))
-    def nonzero(_):
-        # Under vmap the nonzero branch can also see zero RHS lanes.
-        divisor = jnp.where(scale > 0, scale, 1.)
-        scaled_rhs = rhs / divisor
-        # Leave room for rounding in response operators and scaling recovery.
-        # The caller's true-residual acceptance tolerance remains unchanged.
-        solve_rtol, solve_atol = .1 * rtol, .1 * atol / divisor
-        target = atol/divisor + rtol*jnp.linalg.norm(scaled_rhs)
+    active = scale > 0
+    divisor = jnp.where(active, scale, 1.)
+    scaled_rhs = rhs / divisor
+    solve_rtol, solve_atol = .1 * rtol, .1 * atol / divisor
+    target = atol/divisor + rtol*jnp.linalg.norm(scaled_rhs)
 
-        def attempt(best, method, iterations):
-            previous, previous_norm = best[:2]
-            initial = jnp.where(jnp.all(jnp.isfinite(previous)), previous,
-                                jnp.zeros_like(previous))
-            candidate, _ = gmres(matvec, scaled_rhs, x0=initial, tol=solve_rtol,
-                atol=solve_atol, restart=restart, maxiter=iterations,
-                M=preconditioner, solve_method=method)
-            norm = jnp.linalg.norm(matvec(candidate)-scaled_rhs)
-            use = jnp.isfinite(norm) & (norm < previous_norm)
-            selected = jnp.where(use, candidate, previous), jnp.where(use, norm, previous_norm)
-            if not record_attempts:
-                return selected
-            # One entry per public GMRES call, in the original RHS scale.
-            # Record the trial before the better-solution filter is applied.
-            index, norms = best[2:]
-            return (*selected, index + 1, norms.at[index].set(norm * scale))
+    def iterate(initial, method, iterations):
+        candidate, _ = gmres(matvec, scaled_rhs, x0=initial, tol=solve_rtol,
+                             atol=solve_atol, restart=restart, maxiter=iterations,
+                             M=preconditioner, solve_method=method)
+        return candidate
 
-        def retry(best, method):
-            # vmap of cond evaluates both branches, even when every RHS has
-            # converged. A zero-or-one iteration loop skips the whole retry
-            # and preserves accepted lanes when only part of a batch fails.
-            accepted = jnp.isfinite(best[1]) & (best[1] <= target)
-            return jax.lax.while_loop(
-                lambda state: state[0],
-                lambda state: (False, attempt(state[1], method, maxiter)),
-                ((scale > 0) & ~accepted, best),
-            )[1]
+    def evaluate(candidate):
+        # Rank candidates on the scaled problem. Certify the actual returned
+        # solution in original units, retaining only two scalars for acceptance.
+        image = matvec(candidate * divisor)
+        residual = image - rhs
+        score = jnp.linalg.norm(residual / divisor)
+        return (candidate, score, jnp.linalg.norm(residual), jnp.linalg.norm(image))
 
-        # This predicate stays inside checked_linear_solve's opaque numerical
-        # solve. Its differentiated operator remains linear, including VJPs.
-        invalid = (jnp.full_like(rhs, jnp.nan), jnp.asarray(jnp.inf, rhs.real.dtype))
-        if record_attempts:
-            invalid += (jnp.int32(0), jnp.zeros(3, rhs.real.dtype))
-        # A short probe avoids spending every restart on a stalled QR path.
-        best = attempt(invalid, "incremental", min(maxiter, 2))
-        final = retry(retry(best, "batched"), "incremental")
-        result = final[0] * scale
-        return (result, final[2:]) if record_attempts else result
+    # Unlike vmap(cond), a zero-or-one loop skips a whole inactive batch.
+    # Still evaluate A(0) to detect an invalid operator for a zero RHS.
+    initial = jnp.zeros_like(rhs)
+    first = jax.lax.while_loop(
+        lambda state: state[0],
+        lambda _: (False, iterate(initial, "incremental", min(maxiter, 2))),
+        (active, initial),
+    )[1]
+    best = evaluate(first)
+    if record_attempts:
+        norms = jnp.zeros(3, rhs.real.dtype).at[0].set(jnp.where(active, best[2], 0.))
+        best += (active.astype(jnp.int32), norms)
 
-    def zero(_):
-        result = jnp.zeros_like(rhs)
-        return (result, (jnp.int32(0), jnp.zeros(3, rhs.real.dtype))) if record_attempts else result
+    def retry(best, method):
+        def attempt(state):
+            previous = state[1]
+            guess = jnp.where(jnp.isfinite(previous[1]) & jnp.all(jnp.isfinite(previous[0])),
+                              previous[0], initial)
+            trial = evaluate(iterate(guess, method, maxiter))
+            use = jnp.isfinite(trial[1]) & (~jnp.isfinite(previous[1]) | (trial[1] < previous[1]))
+            selected = jax.tree.map(lambda x, y: jnp.where(use, x, y), trial, previous[:4])
+            if record_attempts:
+                index, norms = previous[4:]
+                selected += (index + 1, norms.at[index].set(trial[2]))
+            return False, selected
 
-    return jax.lax.cond(scale > 0, nonzero, zero, None)
+        accepted = jnp.isfinite(best[1]) & (best[1] <= target)
+        return jax.lax.while_loop(lambda state: state[0], attempt, (active & ~accepted, best))[1]
+
+    final = retry(retry(best, "batched"), "incremental")
+    result = final[0] * divisor
+    if return_residual:
+        return result, final[2:4], final[4:] if record_attempts else None
+    return (result, final[4:]) if record_attempts else result

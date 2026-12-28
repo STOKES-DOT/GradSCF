@@ -7,6 +7,11 @@ from typing import NamedTuple
 from jaxtyping import Array
 
 
+def _check_recycle_size(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("recycle_size must be a nonnegative integer")
+
+
 @dataclass(frozen=True)
 class LinearSolverConfig:
     method: str = "gmres"
@@ -15,10 +20,14 @@ class LinearSolverConfig:
     maxiter: int = 100
     restart: int = 20
     max_dense: int = 2048
+    recycle_size: int = 0
 
     def __post_init__(self):
-        if self.method not in {"gmres", "direct"}:
-            raise ValueError("linear method must be 'gmres' or 'direct'")
+        if self.method not in {"gmres", "block_gmres", "direct"}:
+            raise ValueError("linear method must be 'gmres', 'block_gmres' or 'direct'")
+        _check_recycle_size(self.recycle_size)
+        if self.recycle_size and self.method != "block_gmres":
+            raise ValueError("linear recycling requires block_gmres")
         if any(not isfinite(x) or x < 0 for x in (self.rtol, self.atol)):
             raise ValueError("linear tolerances must be finite and nonnegative")
         if self.rtol == self.atol == 0:
@@ -43,8 +52,10 @@ class EigenSolverConfig:
     max_trial_vectors: int | None = None
     seed: int = 0
     value_min: float | None = None
+    recycle_size: int = 0
 
     def __post_init__(self):
+        _check_recycle_size(self.recycle_size)
         if self.method not in {"davidson", "dense"}:
             raise ValueError("eigen method must be 'davidson' or 'dense'")
         if not isinstance(self.nroots, int) or self.nroots < 1:
@@ -93,11 +104,20 @@ class EigenResponseConfig:
             raise TypeError("linear_config must be a LinearSolverConfig")
 
 
+class DavidsonSpace(NamedTuple):
+    """Stopped search columns and their operator images at one geometry."""
+
+    vectors: Array
+    images: Array
+    active: Array
+
+
 class LinearResult(NamedTuple):
     solution: Array
     residual_norm: Array
     converged: Array
     status: Array
+    recycle: Array | None = None
 
 
 class TensorSumResult(NamedTuple):
@@ -134,6 +154,7 @@ class EigenResult(NamedTuple):
     lower_boundary_residual: Array
     projection: Array | None = None
     eigenvalue_sum: Array | None = None
+    search: DavidsonSpace | None = None
 
 
 class RPAResult(NamedTuple):
@@ -156,6 +177,7 @@ class RPAResult(NamedTuple):
     stability_margins: Array
     stability_certified: Array | bool = False
     stability_residual_norms: Array | None = None
+    search: DavidsonSpace | None = None
 
 
 @dataclass(frozen=True)

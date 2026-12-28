@@ -30,7 +30,7 @@ def gmres_workspace_elements(size, restart, nrhs=1):
 
 
 def plan_linear(size, dtype, config, max_memory, *, resident_bytes=0,
-                operator_min_bytes=0, nrhs=1, structure=None, device=None):
+                operator_min_bytes=0, nrhs=1, structure=None, device=None, shifted=False):
     """Budget the existing solve; only optional GMRES restart may shrink.
 
     Inputs belong in resident_bytes. Returned bytes cover known working arrays,
@@ -58,6 +58,12 @@ def plan_linear(size, dtype, config, max_memory, *, resident_bytes=0,
             elements = 3*n*n+n*(12+4*nrhs)
         elif config.method == "direct":
             elements = 8*n*n+n*(8+4*nrhs)
+        elif config.method == "block_gmres":
+            from .linear.block_gmres import block_gmres_workspace_elements
+            r = min(n, config.recycle_size)
+            elements = block_gmres_workspace_elements(n, restart, nrhs, shifted=shifted,
+                                                       recycle_size=r)
+            elements += 8*n*r
         else:
             elements = gmres_workspace_elements(n, restart, nrhs)
         return item*elements+operator_min_bytes
@@ -156,7 +162,8 @@ def plan_hermitian(size, dtype, config, max_memory, *, resident_bytes=0,
         c = min(n, collapse_limit, max(q, m-t))
         # Old/new V and AV, projected eigenspaces, guesses, Ritz/correction
         # blocks and restart QR/action buffers. No iteration history is stored.
-        reserved = itemsize * (4*n*m + 8*m*m + n*(4*g + 8*t + 4*c + 6*q + 8))
+        retained = 2*n*min(m, config.recycle_size)
+        reserved = itemsize * (4*n*m + 8*m*m + n*(4*g + 8*t + 4*c + 6*q + 8) + retained)
         return reserved, c
 
     min_guess = max(q, initial_columns)
