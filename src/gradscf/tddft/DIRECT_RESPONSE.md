@@ -53,11 +53,11 @@ it is not an additional engine selector.
 
 The response path is
 
-\[
+$$
 X_{ia}\longrightarrow\delta P_{\mu\nu}
 \longrightarrow J[\delta P],K[\delta P]
 \longrightarrow (AX)_{ia},(BX)_{ia}.
-\]
+$$
 
 The existing A/B density orientations and projections are preserved: a
 transition density is generally nonsymmetric and must not be symmetrized.
@@ -78,9 +78,9 @@ dense small-system reference path retains its original arrays.
 
 Real AO TDHF/TDDFT combines its two transition densities before the AO action:
 
-\[
+$$
 D=2C_vX^{\mathsf T}C_o^{\mathsf T}+2C_oYC_v^{\mathsf T}.
-\]
+$$
 
 For real spatial integrals, the linear map
 \(R(D)=J[D]-\alpha K[D]/2\) obeys
