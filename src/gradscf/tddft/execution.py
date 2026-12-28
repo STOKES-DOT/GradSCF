@@ -44,7 +44,10 @@ def _cacheable(driver):
             return False
         options = normalize_response_kernel_options(
             driver.response_kernel_options, default_max_memory=molecule.max_memory)
-        if options.integral_cache != 'none' and options.direct_tol == 0:
+        # The strict CUDA provider always contracts shells, even at zero
+        # cutoff. Tracing cannot displace a CPU packed cache on this path.
+        if (direct_basis.integral_device != 'gpu' and options.integral_cache != 'none'
+                and options.direct_tol == 0):
             # The planner reserves two copies before admitting an exact ERI
             # cache. If even that exceeds the entire requested budget, eager
             # preparation must remain shell-direct as well. Ambiguous smaller

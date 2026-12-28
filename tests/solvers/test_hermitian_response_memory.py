@@ -61,6 +61,21 @@ def test_response_minimum_rejects_before_attaching_root(monkeypatch):
         jax.jvp(function, (.13,), (1.,))
 
 
+def test_tall_cluster_does_not_charge_the_dense_operator_again():
+    n = 1024
+    shape = jax.ShapeDtypeStruct((n, n), jnp.float64)
+
+    def projected(a):
+        return solve_hermitian(
+            a, config=EigenSolverConfig(nroots=2, max_subspace=12),
+            response=EigenResponseConfig(target="subspace"),
+            probes=jnp.ones((n, 2)), max_memory=32.,
+        ).projection
+
+    _, tangent = jax.eval_shape(lambda a, da: jax.jvp(projected, (a,), (da,)), shape, shape)
+    assert tangent.shape == (n, 2)
+
+
 @pytest.mark.parametrize('target,size', [('eigenpairs', 3), ('subspace', 6)])
 def test_response_uses_original_isolated_or_cluster_dimension(target, size, monkeypatch):
     original = getattr(response, 'plan_linear', None)

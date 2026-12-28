@@ -24,6 +24,11 @@ def _largest_fitting(lower, upper, fits):
     return lower
 
 
+def gmres_workspace_elements(size, restart, nrhs=1):
+    """Arnoldi bases, small dense work, scaled RHS, retries and residuals."""
+    return size*(4*restart + 32 + 2*nrhs) + 12*(restart + 1)**2 + 8*restart
+
+
 def plan_linear(size, dtype, config, max_memory, *, resident_bytes=0,
                 operator_min_bytes=0, nrhs=1, structure=None, device=None):
     """Budget the existing solve; only optional GMRES restart may shrink.
@@ -54,9 +59,7 @@ def plan_linear(size, dtype, config, max_memory, *, resident_bytes=0,
         elif config.method == "direct":
             elements = 8*n*n+n*(8+4*nrhs)
         else:
-            # Old/new Arnoldi arrays, QR/Hessenberg/least-squares buffers,
-            # scaled RHS, retries, preconditioned candidates and residuals.
-            elements = n*(4*restart+32+2*nrhs)+12*(restart+1)**2+8*restart
+            elements = gmres_workspace_elements(n, restart, nrhs)
         return item*elements+operator_min_bytes
 
     if structure is None and config.method == "direct" and n > config.max_dense:

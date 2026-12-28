@@ -99,10 +99,13 @@ def _rpa_operators(delta_eps, tdhf_vind):
     work_dtype = _solver_dtype(delta_eps.dtype)
     diagonal = jnp.asarray(delta_eps, dtype=work_dtype).reshape(dim)
 
+    plan = getattr(tdhf_vind, "memory_plan", None)
+    batch_limit = None if plan is None else plan.batch_size
+
     def h_columns(columns):
         # TDHF returns JH [X,Y], with H=[[A,B],[B,A]].  Undo J without
         # splitting X/Y, so one H application keeps one physical traversal.
-        applied = tdhf_vind(columns.T).T
+        applied = tdhf_vind(jnp.asarray(columns, dtype=work_dtype).T).T
         return jnp.concatenate([applied[:dim], -applied[dim:]], axis=0)
 
     def h_vector(vector):
@@ -116,6 +119,8 @@ def _rpa_operators(delta_eps, tdhf_vind):
     h_operator = LinearOperator(
         (2 * dim, 2 * dim), work_dtype,
         lambda vector: converted(vector, *parameters), matmat=h_columns,
+        max_response_batch=batch_limit,
+        reuse_linear_action=getattr(tdhf_vind, "reuse_linear_action", False),
     )
 
     def component(values, *, bottom):
@@ -127,10 +132,12 @@ def _rpa_operators(delta_eps, tdhf_vind):
     a_operator = LinearOperator(
         (dim, dim), work_dtype, lambda v: component(v, bottom=False),
         diagonal=diagonal, matmat=lambda v: component(v, bottom=False),
+        max_response_batch=batch_limit,
     )
     b_operator = LinearOperator(
         (dim, dim), work_dtype, lambda v: component(v, bottom=True),
         diagonal=jnp.zeros_like(diagonal), matmat=lambda v: component(v, bottom=True),
+        max_response_batch=batch_limit,
     )
     return a_operator, b_operator, h_operator
 
@@ -168,7 +175,7 @@ def solve_casida_from_tdhf_operator(
         return tdhf_vind_rows(values)
 
     if tda_gradient_mode == "implicit_eigenvector" and dim:
-        a_operator, b_operator, h_operator = _rpa_operators(delta_eps, tdhf_vind)
+        a_operator, b_operator, h_operator = _rpa_operators(delta_eps, tdhf_vind_rows)
         solved = solve_rpa(
             a_operator, b_operator, h_operator=h_operator, matrix_eps=matrix_eps,
             config=EigenSolverConfig(

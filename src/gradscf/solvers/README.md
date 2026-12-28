@@ -266,6 +266,45 @@ Linear `maxiter` counts GMRES restart cycles, not individual Krylov steps.
   when AD is requested and failure produces NaN. Dense dispatch reuses
   `solve_stable_rpa` and enforces its dimension cap. See the
   [metric derivation and limitations](../bse/MATRIX_FREE_BSE.md).
+- Real RPA vector derivatives batch up to eight independent GMRES solves.
+  Each root keeps its frequency shift, diagonal preconditioner, Krylov basis,
+  retries and true-residual check. Direct solves remain sequential. The batch
+  shrinks to target 64 MiB of estimated Krylov workspace, with at least one
+  root per batch. An operator can further restrict the width with
+  `LinearOperator.max_response_batch`. Restricted Casida and NAC projector
+  responses use the TDHF action's planned vector batch size for this limit.
+  The Krylov estimate excludes physical operator scratch, outer cotangent
+  batches and compiler or allocator memory. It does not cap VRAM.
+  For a complete cluster with metric \(J\), frame \(U\) and
+  \(Q=I-UU^T J\), the augmented response operator is
+  \(Q^T(H-\omega_i J)Q+(JU)(JU)^T\). The symmetric real pencil \(H\)
+  makes the augmented operator self-transpose. Reusing this action in reverse
+  mode retains the negative-frequency modes. The signed Davidson operator
+  \(JH\) itself need not be symmetric.
+- The real RPA Davidson search used by full TDHF/TDDFT and `solve_rpa`
+  mixes a reproducible Gaussian component into each low-gap cold guess
+  before orthogonalization. Its RMS norm scales with the square root of
+  the relative residual tolerance, bounded between `1e-3` and `0.1`.
+  A complete starting basis needs no perturbation. This allows a
+  disconnected symmetry sector to enter even when the diagonal guesses
+  alone span exact higher modes. The reference operator is unchanged.
+  The search refines up to two extra positive Ritz pairs, limited by the
+  initial block and space for a correction block after restart. These
+  directions do not enlarge the returned arrays or enter the loss.
+  The separate response guard in `solve_rpa` still tests the boundary gap.
+  The distinction between trial and requested roots follows
+  [PySCF's real response solver](https://github.com/pyscf/pyscf/blob/v2.13.0/pyscf/tdscf/_lr_eig.py#L535-L697).
+  A small residual verifies an eigenpair, but cannot establish global
+  ordering in an unvisited subspace. For sensitive spectra, compare the
+  lowest roots with a wider run or a bounded dense reference and include
+  complete multiplets when differentiating intensities.
+- When an RPA action declares fixed linear X/Y symmetry, Davidson can reuse
+  the images of the search directions. At a restart, let \(V,W\) be the old
+  paired basis and \(X,Y\) the reorthogonalized retained vectors. Project
+  \(X\pm Y\) onto \(V\pm W\) and apply those same coordinates to the
+  cached image sums and differences. A rank loss or failed reconstruction
+  triggers a fresh product. The stopping test uses a fresh physical residual
+  and the final metric evaluation remains differentiable.
 - Always check `response_valid` and convergence before nested differentiation.
   Differentiating a structurally constant invalid tangent can yield zero at
   higher order; a finite higher derivative alone is not a validity certificate.

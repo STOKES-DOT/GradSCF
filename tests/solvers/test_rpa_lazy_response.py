@@ -23,13 +23,13 @@ def model():
 def test_forward_does_not_call_vector_response_linear_solve(monkeypatch):
     a, b, config, linear = model()
     calls = []
-    original = structured_rpa.solve_linear
+    original = structured_rpa.checked_linear_solve
 
     def observed(*args, **kwargs):
         calls.append(None)  # Do not retain tracers from the staged computation.
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(structured_rpa, "solve_linear", observed)
+    monkeypatch.setattr(structured_rpa, "checked_linear_solve", observed)
     result = jax.jit(lambda a, b: solve_rpa(
         a, b, config=config, response_config=linear))(a, b)
     assert np.asarray(result.converged & result.response_valid).all()

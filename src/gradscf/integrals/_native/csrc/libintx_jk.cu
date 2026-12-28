@@ -7,16 +7,20 @@
 // Older v4 builds ignore PTR_RANGE_OMEGA. Export the capability from
 // the translation unit that compiles both the J/K and Schwarz kernels.
 extern "C" __attribute__((visibility("default"))) int GradSCFLibintXJKRangeCUDA() { return 1; }
+extern "C" __attribute__((visibility("default"))) int GradSCFLibintXJKCompactCUDA() { return 1; }
 
 namespace gradscf::libintx_ffi {
 namespace {
 
 // Every lane in a warp uses the same first pair, including padded lanes.
-__device__ void add_bra(double* destination, double v) {
+__device__ void add_bra(double* destination, double v, double* mirror=nullptr) {
 #pragma unroll
   for (int offset=16; offset>0; offset/=2)
     v+=__shfl_down_sync(0xffffffffu,v,offset);
-  if ((threadIdx.x&31)==0) atomicAdd(destination,v);
+  if ((threadIdx.x&31)==0) {
+    atomicAdd(destination,v);
+    if (mirror) atomicAdd(mirror,v);  // Diagonal bra images count twice before scaling.
+  }
 }
 
 struct JK {
@@ -53,8 +57,9 @@ struct JK {
 
   // Each pair can flip, and the two pairs can swap. Correct the multiplicity
   // of coincident labels once, outside the batch loop. Only J is symmetric.
-  template<bool transpose>
-  __device__ double contract(int target, const Quartet& q, double dv) const {
+  template<bool transpose, bool reduce_bra=false>
+  __device__ double contract(int target, const Quartet& q, double dv, bool live=true) const {
+    static_assert(!transpose || !reduce_bra);
     const size_t n=nao, nn=n*n;
     const size_t a=q.bra.hi, b=q.bra.lo, c=q.ket.hi, d=q.ket.lo;
     const double scale=(a==b ? .5:1.)*(c==d ? .5:1.)*(a==c && b==d ? .5:1.);
@@ -71,13 +76,24 @@ struct JK {
           atomicAdd(output+index,(dv*scale)*value);
       };
       if (j) {
-        const double ab=dm[a*n+b]+dm[b*n+a], cd=dm[c*n+d]+dm[d*n+c];
-        accumulate(a*n+b,cd);
-        accumulate(b*n+a,cd);
-        accumulate(c*n+d,ab);
-        accumulate(d*n+c,ab);
+        if constexpr (reduce_bra) {
+          // Every lane must participate, including masked and padded kets.
+          // The ket-dependent multiplicity belongs inside the reduction.
+          const double v=live ? (dv*scale)*(dm[c*n+d]+dm[d*n+c]) : 0.;
+          double* out=output+batch*nn;
+          add_bra(out+a*n+b,v,out+b*n+a);
+        } else {
+          const double cd=dm[c*n+d]+dm[d*n+c];
+          accumulate(a*n+b,cd);
+          accumulate(b*n+a,cd);
+        }
+        if (live) {
+          const double ab=dm[a*n+b]+dm[b*n+a];
+          accumulate(c*n+d,ab);
+          accumulate(d*n+c,ab);
+        }
       }
-      if (k) {
+      if (k && live) {
         const double* kdm=dm+(density_pull ? span:0);
         accumulate(exchange+a*n+c,kdm[b*n+d]);
         accumulate(exchange+a*n+d,kdm[b*n+c]);
@@ -93,7 +109,8 @@ struct JK {
   }
 
   __device__ void operator()(const Quartet& q, double value, bool live) const {
-    if (live) contract<false>(0,q,value);
+    // Only the value and density pullback consumers have a warp-wide call.
+    if (j || live) contract<false,true>(0,q,value,live);
   }
 };
 
@@ -210,7 +227,7 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
     const double* env, const double* density, const double* bounds, int nshell,
     double cutoff, const double* tangent, const double* vector, JKMode mode,
     int nao, int nenv, int nb, int ntarget, int max_l, bool with_j, bool with_k,
-    double* output, double* cache, size_t bytes) {
+    double* output, double* cache, size_t bytes, const int32_t* active_pairs) {
   const int64_t count=int64_t(nao)*(int64_t(nao)+1)/2;
   if (count>std::numeric_limits<int>::max()) return cudaErrorInvalidValue;
   const bool transpose=mode==JKMode::GeometryPull || mode==JKMode::CoefficientPull || mode==JKMode::ExponentPull;
@@ -219,7 +236,7 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
                     size_t(nao)*nao*nb*(density_pull ? 1:with_j+with_k);
   const auto status=cudaMemsetAsync(output,0,size*sizeof(double),stream);
   if (status!=cudaSuccess) return status;
-  const QuartetPlan plan{ao,pairs,env,tangent,cache,nao,nenv,max_l,0};
+  const QuartetPlan plan{ao,pairs,env,tangent,cache,nao,nenv,max_l,0,active_pairs};
   const JK jk{density,vector,bounds,output,cutoff,nao,nenv,nb,ntarget,nshell,with_j,with_k,density_pull};
   if (mode>=JKMode::CoefficientPush)
     launch_quartets<kMaxL,void>(stream,plan,int(count),0,BasisJK{jk,mode>=JKMode::ExponentPush,transpose});

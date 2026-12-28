@@ -25,7 +25,7 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
     const double* env, const double* density, const double* bounds, int nshell,
     double cutoff, const double* tangent, const double* vector, JKMode mode,
     int nao, int nenv, int nb, int ntarget, int max_l, bool with_j, bool with_k,
-    double* output, double* cache, size_t bytes);
+    double* output, double* cache, size_t bytes, const int32_t* active_pairs);
 
 // n=0 selects the auxiliary metric. Otherwise return three-center data
 // in packed lower-triangle order or their orbital parameter products.
