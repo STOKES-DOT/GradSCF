@@ -213,7 +213,7 @@ def _metric(z, full):
     return rpa_metric(z) if full else z
 
 
-def _solve(ops, nroots, solver, full, live, *, initial_vectors=None):
+def _solve(ops, nroots, solver, full, live, *, initial_vectors=None, initial_search=None):
     cfg = solver or EigenSolverConfig()
     if cfg.value_min is not None:
         raise ValueError("NAC state labels count from the lowest root")
@@ -229,14 +229,15 @@ def _solve(ops, nroots, solver, full, live, *, initial_vectors=None):
     cfg = replace(cfg, nroots=k, gradient_mode=mode)
     if full:
         out = solve_rpa(ops.a, ops.b, config=cfg, h_operator=ops.h,
-                        initial_vectors=initial_vectors)
+                        initial_vectors=initial_vectors, initial_search=initial_search)
         z = jnp.concatenate((out.x, out.y))[:, :nroots]
         e, residual = out.values, out.residual_norms
     else:
-        if initial_vectors is not None:
+        if initial_vectors is not None and initial_search is None:
             from ..solvers.eigen.primal import davidson_start
             initial_vectors = davidson_start(as_operator(ops.a).diagonal, cfg, initial_vectors)
-        out = solve_hermitian(ops.a, config=cfg, initial_vectors=initial_vectors)
+        out = solve_hermitian(ops.a, config=cfg, initial_vectors=initial_vectors,
+                              initial_search=initial_search)
         z = out.vectors
         e, residual = out.raw_values, out.raw_residual_norms
     omega = out.values[:nroots]
@@ -247,14 +248,16 @@ def _solve(ops, nroots, solver, full, live, *, initial_vectors=None):
     if live:
         valid &= jnp.all(out.response_valid)
     guard, err = (e[nroots], residual[nroots]) if nroots < n else (jnp.inf, 0.)
-    return Spectrum(omega, z, residual[:nroots], valid, jnp.asarray(guard), jnp.asarray(err))
+    roots = Spectrum(omega, z, residual[:nroots], valid, jnp.asarray(guard), jnp.asarray(err))
+    return roots, out.search
 
 
 def solve(problem, *, nroots, solver=None):
     """Return the normalized reference frame and its convergence diagnostics."""
     problem = prepare(problem)
-    return _solve(problem.build(problem.coordinates), nroots, solver,
-                  problem.kind == "rpa", not problem.first_order)
+    roots, _ = _solve(problem.build(problem.coordinates), nroots, solver,
+                      problem.kind == "rpa", not problem.first_order)
+    return roots
 
 
 def _selection(states, problem, gap_tol):
@@ -349,7 +352,8 @@ def _derivative(problem, states, solver, direction, diagonal, batch_size):
         ops = problem.build(r)
         frame = anchor
         if frame is None:
-            frame = jax.tree.map(jax.lax.stop_gradient, _solve(ops, nroots, solver, full, False))
+            frame, _ = _solve(ops, nroots, solver, full, False)
+            frame = jax.tree.map(jax.lax.stop_gradient, frame)
         h, valid = _project(ops, frame, states, full, diagonal=diagonal)
         return h[rows, cols], (frame, valid)
 
@@ -456,7 +460,7 @@ def projector_jvp(problem, *, states, probes, direction, solver=None, linear=Non
 
     def projection(r):
         ops = problem.build(r)
-        roots = jax.tree.map(jax.lax.stop_gradient, _solve(ops, max(states), cfg, full, False))
+        roots, search = jax.tree.map(jax.lax.stop_gradient, _solve(ops, max(states), cfg, full, False))
         _, isolated, gap = _separation(roots, states, True, gap_tol)
         ok = roots.valid & jnp.all(isolated)
         u = roots.vectors[:, idx]
@@ -467,11 +471,17 @@ def projector_jvp(problem, *, states, probes, direction, solver=None, linear=Non
             diag = as_operator(ops.a).diagonal
             if diag is None:
                 diag = jnp.zeros(ops.a.shape[0], dtype=u.dtype)
+            outside = [i for i in range(max(states)) if i + 1 not in states]
+            recycle = None
+            if outside and max(states) <= 8:
+                other = jnp.asarray(outside)
+                recycle = (roots.energies[other], roots.vectors[:, other])
             frame = _attach_response(ops.apply, roots.energies[idx], u, diag, cfg,
                                      linear, ok, joint=True,
+                                     recycle=recycle, search=search,
                                      batch_limit=_response_batch_limit(ops.a, ops.b, ops.h))
         else:
-            frame = attach_spectral_response(ops.apply, u, config=linear, valid=ok)
+            frame = attach_spectral_response(ops.apply, u, config=linear, valid=ok, search=search)
         y, _ = _transport(ops, frame, full)
         ok &= jnp.allclose(y, u, atol=1e-7, rtol=1e-7)
         return y @ (y.T @ _metric(probes, full)), (gap, ok)

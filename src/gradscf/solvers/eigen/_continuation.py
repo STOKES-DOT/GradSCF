@@ -1,6 +1,6 @@
 """Host-side progress for the real, untargeted symmetric Davidson search."""
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass
 from functools import partial
 from numbers import Integral
 
@@ -31,10 +31,15 @@ def davidson_progress(matrix, op, cfg, structure, batch_size, initial_vectors,
         raise ValueError("Davidson progress requires a symmetric operator with a finite diagonal")
     # The absolute iteration ceiling can be extended. The planned subspace
     # capacity, batching and numerical controls must remain the same.
+    # Search export only slices the final state. Omit it from the fingerprint
+    # so checkpoints written before the export option remain readable.
+    controls = asdict(cfg)
+    controls["maxiter"] = 1
+    controls.pop("recycle_size")
     identity = progress.fingerprint(
         "symmetric-davidson-v1", matrix, operator_id, op.diagonal, op.shape,
         str(jnp.dtype(op.dtype)), jnp.asarray(op.diagonal).device.platform,
-        bool(jax.config.jax_enable_x64), replace(cfg, maxiter=1), batch_size)
+        bool(jax.config.jax_enable_x64), controls, batch_size)
     return _DavidsonProgress(resume, progress_file, interval, identity)
 
 

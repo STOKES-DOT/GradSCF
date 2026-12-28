@@ -2,6 +2,7 @@
 
 from .operators import LinearOperator
 from .types import (
+    DavidsonSpace,
     EigenResponseConfig,
     EigenSolverConfig,
     LinearSolverConfig,
@@ -20,6 +21,7 @@ from .eigen.nonhermitian import solve_nonhermitian
 from .scf import SCFConfig, SCFState, SCFResult, solve_scf
 
 __all__ = [
+    "DavidsonSpace",
     "EigenResponseConfig",
     "LinearOperator",
     "EigenSolverConfig",

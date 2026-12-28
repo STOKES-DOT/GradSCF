@@ -6,6 +6,61 @@ import pytest
 from gradscf.solvers import solve_linear, LinearSolverConfig
 
 
+@pytest.mark.parametrize("zero", [False, True])
+def test_checked_gmres_checks_each_physical_candidate_once(monkeypatch, zero):
+    from importlib import import_module
+    from gradscf.solvers.linear.implicit import checked_linear_solve
+
+    calls, attempts = [], []
+
+    def exact(operator, value, **kwargs):
+        jax.debug.callback(lambda: attempts.append(True), ordered=True)
+        return value / 2, 0
+
+    def action(v):
+        jax.debug.callback(lambda x: calls.append(np.asarray(x)), v, ordered=True)
+        return 2 * v
+
+    monkeypatch.setattr(import_module("gradscf.solvers.linear.gmres"), "gmres", exact)
+    rhs = jnp.array([[.25, -.375], [0., 0.]])
+    if zero:
+        rhs = jnp.zeros_like(rhs)
+    cfg = LinearSolverConfig()
+    solve = lambda b: checked_linear_solve(action, b, config=cfg, symmetric=True)
+    result, (norms, valid) = jax.block_until_ready(jax.jit(jax.vmap(solve))(rhs))
+    jax.effects_barrier()
+    assert attempts == ([] if zero else [True])
+    assert len(calls) == len(rhs)
+    np.testing.assert_allclose(jnp.stack(calls), rhs / 2)
+    np.testing.assert_allclose(result, rhs / 2)
+    np.testing.assert_array_equal(norms, jnp.zeros(len(rhs)))
+    assert valid.all()
+
+
+def test_checked_gmres_zero_rhs_checks_invalid_operator():
+    from gradscf.solvers.linear.implicit import checked_linear_solve
+
+    result, (norm, valid) = checked_linear_solve(
+        lambda x: jnp.nan * x, jnp.zeros(3), config=LinearSolverConfig(), symmetric=True)
+    assert not valid and not jnp.isfinite(norm) and jnp.isnan(result).all()
+
+
+def test_scaled_gmres_ranks_retries_before_tiny_residual_norm_underflows(monkeypatch):
+    from importlib import import_module
+
+    module = import_module("gradscf.solvers.linear.gmres")
+
+    def probe(operator, value, *, solve_method, **kwargs):
+        return (.5 * value if solve_method == "incremental" else value), 0
+
+    monkeypatch.setattr(module, "gmres", probe)
+    rhs = jnp.array([1.e-200, -2.e-200], dtype=jnp.float64)
+    x, (count, _) = module.gmres_solve(
+        lambda v: v, rhs, rtol=1e-8, atol=0., restart=2, maxiter=4, record_attempts=True)
+    assert int(count) == 2
+    np.testing.assert_array_equal(x, rhs)
+
+
 def test_vmapped_adjoint_skips_retries_when_all_rhs_converged(monkeypatch):
     from importlib import import_module
 

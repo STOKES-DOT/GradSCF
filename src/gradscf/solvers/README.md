@@ -142,8 +142,39 @@ Construct `LinearOperator` inside a transformed function, or close over it;
 the callable container itself is not a dynamic JIT argument. Captured numerical
 parameters remain differentiable. With `method="direct"`, `solve_linear` accepts
 RHS shape `(n,nrhs)` and solves all columns together with a shared bounded dense
-matrix and checked implicit transpose response. GMRES also accepts block RHS;
-its column loop stays inside the opaque implicit solve for transpose response.
+matrix and checked implicit transpose response.
+
+### Shared block solves and continuation
+
+The default `method="gmres"` solves each RHS independently. Select
+`method="block_gmres"` to share a matrix-free trial space. One step applies
+the operator to a panel of directions. Each solution minimizes its own
+residual over **all** available directions. A second orthogonalization pass
+and rank checks handle dependent or zero columns. `restart` counts block
+steps and `maxiter` counts cycles. Each RHS must pass the original unscaled
+residual check. Failed columns receive NaNs and `result.converged` reports
+whether all passed. JVPs and VJPs use implicit solves with the live operator.
+
+```python
+import jax.numpy as jnp
+from gradscf.solvers import LinearSolverConfig, solve_linear
+
+config = LinearSolverConfig(method="block_gmres", restart=8, recycle_size=4)
+a = jnp.diag(jnp.arange(1., 9.))
+b = jnp.stack((jnp.ones(8), jnp.arange(8.)), axis=1)
+first = solve_linear(a, b, config=config)
+second = solve_linear(a + 0.01 * jnp.eye(8), b, config=config,
+                      recycle=first.recycle)
+```
+
+In `solve_linear`, positive `recycle_size` retains bounded, stopped solution
+and Krylov directions. Transport the columns before reuse if the coordinates
+of the unknown change. The new solve refreshes their operator images and
+minimizes the initial residual in that span. A failed solve disables its
+outgoing seed. Exact diagonal shortcuts have no search space to export.
+For dimension \(n\), panel width \(p\) and restart length \(m\), the main
+common-operator histories scale as \(O(npm)\). A wider panel increases
+orthogonalization cost. Use `max_memory` to limit the numerical workspace.
 
 `solve_complex(A,b,config=...)` accepts complex square matrices/operators and
 vector or block RHS. It represents the problem by a real operator of size
@@ -266,7 +297,7 @@ Linear `maxiter` counts GMRES restart cycles, not individual Krylov steps.
   when AD is requested and failure produces NaN. Dense dispatch reuses
   `solve_stable_rpa` and enforces its dimension cap. See the
   [metric derivation and limitations](../bse/MATRIX_FREE_BSE.md).
-- Real RPA vector derivatives batch up to eight independent GMRES solves.
+- By default real RPA vector derivatives batch up to eight independent GMRES solves.
   Each root keeps its frequency shift, diagonal preconditioner, Krylov basis,
   retries and true-residual check. Direct solves remain sequential. The batch
   shrinks to target 64 MiB of estimated Krylov workspace, with at least one
@@ -281,6 +312,47 @@ Linear `maxiter` counts GMRES restart cycles, not individual Krylov steps.
   makes the augmented operator self-transpose. Reusing this action in reverse
   mode retains the negative-frequency modes. The signed Davidson operator
   \(JH\) itself need not be symmetric.
+- For a shared response space, pass `LinearSolverConfig(method="block_gmres")`
+  via `solve_rpa(response_config=...)`, `EigenResponseConfig(linear_config=...)`
+  or `nac.projector_jvp(linear=...)`. Every shift uses the same trial panel
+  and its Hamiltonian image. Each shift retains its own metric term, gauge
+  and image QR, requiring \(O(np^2m)\) history for a tile of \(p\) roots.
+  The RPA width limit also applies here. A split tile still projects against
+  the entire cluster. Isolated roots use rank-one gauges. The Hermitian
+  subspace chart diagonalizes only the small projected Hamiltonian inside
+  the numerical solve. Its implicit derivative uses the full chart residual.
+- `EigenSolverConfig(recycle_size=r)` exports at most \(r\) recent Davidson
+  columns, their images and an active mask in `result.search`. The default
+  is zero. For RPA, the images use the symmetric \(H\) on stacked \([X;Y]\)
+  columns. At fixed geometry, iterative response uses a small projected
+  inverse built from those images. It requires no fresh product on the
+  saved columns. Convergence and gap tests still use the physical operator.
+  Extra projections can cost more than they save for cheap operators.
+- Across geometries, pass transported amplitudes as `initial_vectors` and
+  transported **vectors only** as `initial_search` to `solve_hermitian` or
+  `solve_rpa`. With both arguments the solver builds a guarded starting
+  block and refreshes every image. For molecular geometry scans and surface
+  hopping, [the moving-surface interface](../dynamic/README.md#electronic-reuse-and-response)
+  performs orbital transport and invalidation. Keep separate seeds per
+  trajectory. Reset them when the model or excitation window changes.
+- For up to eight available positive-frequency Ritz vectors \(R\), the
+  GMRES preconditioner uses their metric projector. With \(V=JR\),
+  \(Q_R=I-RV^T\), it applies
+  \(Q_R |D|^{-1} Q_R^T + R\,\mathrm{diag}(w)\,R^T\)
+  using a floored shifted diagonal \(D\). The target gauge directions have
+  unit weight. Separated external roots use their signed reciprocal gaps.
+  The small-gap safeguard affects only preconditioning. In particular, no
+  gap inside a joint target cluster is inverted. The physical equation
+  still projects out only the target, so coupling to recycled external
+  roots remains in the response. Larger frames retain diagonal scaling.
+  The NAC projector can supply already solved lower modes without another
+  eigensolve. This recycling is local to the current geometry.
+- Each GMRES attempt checks the physical residual after restoring the
+  right-hand-side scale. The accepted candidate carries its residual norm
+  and image norm into the final tolerance check. A batch with only zero
+  right-hand sides skips Krylov iteration and still checks the action at
+  zero for invalid input. These numerical decisions stay inside the
+  implicit solve, including in transpose mode.
 - The real RPA Davidson search used by full TDHF/TDDFT and `solve_rpa`
   mixes a reproducible Gaussian component into each low-gap cold guess
   before orthogonalization. Its RMS norm scales with the square root of
