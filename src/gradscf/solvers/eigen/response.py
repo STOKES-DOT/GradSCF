@@ -5,11 +5,13 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
+from .davidson import _gram
 from ..nonlinear.root import attach_root
 from ..linear.implicit import checked_linear_solve
 from ..diagnostics import require_converged_derivative
 from ..memory import plan_linear
-from gradscf._memory import array_storage_bytes, jaxpr_temporary_bytes, tree_storage_bytes
+from gradscf._memory import (array_storage_bytes, jaxpr_live_bytes, jaxpr_temporary_bytes,
+                             tree_storage_bytes)
 
 EigenGradientMode = Literal["eigenvalue_only", "implicit_eigenvector"]
 
@@ -19,10 +21,25 @@ class _ResponseBudget(NamedTuple):
     reserved_bytes: int
 
 
+def _narrow_frame(x):
+    n, k = x.shape
+    return n >= 1024 and 2 <= k <= 8 and x.dtype == jnp.float64
+
+
+def _frame_action(left, right, block):
+    """Apply left @ right.T to a block without constructing a projector."""
+    if not _narrow_frame(right) or block.ndim != 2 or block.shape[1] > 8:
+        return left @ (right.T @ block)
+    # Expand both products. Transposing an ordinary outer matmul would
+    # reintroduce the tall reduction in every adjoint Krylov step.
+    return sum(left[:, i:i+1] * jnp.sum(right[:, i:i+1] * block, axis=0)
+               for i in range(right.shape[1]))
+
+
 def _normalize_frame(y, isolated):
     if isolated:
         return y/jnp.sqrt(jnp.sum(y*y, axis=0, keepdims=True))
-    gram = y.T @ y
+    gram = _gram(y, y)
     lower = jnp.linalg.cholesky(.5*(gram+gram.T))
     return solve_triangular(lower, y.T, lower=True).T
 
@@ -54,7 +71,16 @@ def _response_plan(residual, seed, x, config, valid, isolated, budget):
     shape = (m, m) if config.method == 'direct' else (m,)
     probes = jax.ShapeDtypeStruct(shape, seed.dtype)
     index = jax.ShapeDtypeStruct((), jnp.result_type(int))
-    scratch = sum(jaxpr_temporary_bytes(jax.make_jaxpr(
+
+    def estimate(graph):
+        # Column products can die early, but the live estimate also counts
+        # captured matrices already in resident. Use the tighter scratch bound.
+        total = jaxpr_temporary_bytes(graph)
+        if not isolated and _narrow_frame(x):
+            return min(total, jaxpr_live_bytes(graph))
+        return total
+
+    scratch = sum(estimate(jax.make_jaxpr(
         lambda point, vectors, i: payload(point, vectors, i, transpose)
     )(seed, probes, index)) for transpose in (False, True))
     # Frame normalization follows the numerical solve and uses the same
@@ -91,17 +117,18 @@ def _implicit_frame(apply, basis, *, config, valid, isolated=False, budget=None)
         # Independent rank-one charts retain rotations between selected roots.
         project = lambda z: x*jnp.sum(x*z, axis=0, keepdims=True)
     else:
-        project = lambda z: x @ (x.T @ z)
+        project = lambda z: _frame_action(x, x, z)
     complement = lambda z: z - project(z)
 
     def residual(v):
         z = v.reshape(n, k)
-        y = x + complement(z)
+        projected = project(z)
+        y = x + (z - projected)
         ay = apply(y)
         if isolated:
-            physical = complement(ay-y*jnp.sum(x*ay, axis=0, keepdims=True))+project(z)
+            physical = complement(ay-y*jnp.sum(x*ay, axis=0, keepdims=True))+projected
         else:
-            physical = (complement(ay - y @ (x.T @ ay)) + project(z)).reshape(-1)
+            physical = (complement(ay - _frame_action(y, x, ay)) + projected).reshape(-1)
         return jnp.where(valid, physical, v)
 
     # The converged numerical Ritz frame supplies the root Z=0. Differentiating

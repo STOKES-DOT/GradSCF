@@ -24,6 +24,8 @@ from ._utils import (
 from .lowrank_response import build_restricted_lowrank_mo_response_action
 from .response_options import (
     ResponseKernelOptions,
+    _MAX_RESPONSE_BATCH,
+    _grid_workspace_elements,
     normalize_response_kernel_options,
     plan_response_memory,
     _response_memory_inputs,
@@ -454,6 +456,83 @@ def _project_grid_response_to_restricted_transition(
         out = out + jnp.einsum("ngi,ga->nia", common, first_right, precision=Precision.HIGHEST)
     return out
 
+
+def _gga_tile_size(size: int, values: Array, kind: str = "GGA") -> int:
+    """Admit packed GGA and tau-MGGA projections within the per-spin budget."""
+    batch, nocc, nvir = values.shape
+    if kind not in {"GGA", "MGGA"} or not nocc or not nvir:
+        return 0
+    # Allow for an outer vmap of response vectors. Count four MO fields,
+    # three four-field occupied panels and the per-vector Hessian work.
+    nmo = nocc + nvir
+    nf = _RESPONSE_FEATURE_COUNTS[kind]
+    scratch = 4 * nmo + _MAX_RESPONSE_BATCH * (12 * nocc + nf * (nf + 2))
+    # Each partial OV result must fit in its input occupied panel.
+    # Narrow adjoint batches benefit from more independent reductions.
+    tile = 128 if size >= 1024 and batch <= 2 and nvir <= 128 else max(512, nvir)
+    if (values.dtype != jnp.float64 or not 1 <= batch <= _MAX_RESPONSE_BATCH
+            or scratch > _grid_workspace_elements(nmo) or 4 * size < 2 * tile):
+        return 0
+    return tile
+
+
+def _gga_projection(factors: _RestrictedResponseFactors, values: Array, tile: int, *, spin=False):
+    """Return F X and its transpose action in (feature, grid, batch) order."""
+    batch, nocc, nvir = values.shape
+    # _orbital_factor_channels stores (O_k,V_0) then (O_0,V_k).
+    channels = factors.channels[:4]
+    occupied = jnp.stack([c[0][1] for c in channels])
+    virtual = jnp.stack([channels[0][0][2], *(c[1][2] for c in channels[1:])])
+    size = occupied.shape[1]
+    v = virtual.reshape(4 * size, nvir)
+    with_tau = factors.feature_kind == "MGGA"
+
+    def project(values):
+        projected = jnp.matmul(v, values.reshape(-1, nvir).T, precision=Precision.HIGHEST)
+        u = projected.reshape(4, size, batch, nocc)
+        rho = jnp.sum(occupied[0, :, None, :] * u[0], axis=-1)
+        grad = jnp.sum(occupied[1:, :, None, :] * u[0] + occupied[0, :, None, :] * u[1:], axis=-1)
+        features = jnp.concatenate((rho[None], grad), axis=0)
+        if with_tau:
+            tau = 0.5 * jnp.sum(occupied[1:, :, None, :] * u[1:], axis=(0, 3))
+            features = jnp.concatenate((features, tau[None]), axis=0)
+        return features
+
+    def transpose(weight):
+        # Tau pairs equal Cartesian derivatives and reuses the same four fields.
+        common = jnp.sum(weight[:4, ..., None] * occupied[:, :, None, :], axis=0)
+        deriv = weight[1:4, :, :, None] * occupied[0, :, None, :]
+        if with_tau:
+            deriv = deriv + 0.5 * weight[4, :, :, None] * occupied[1:, :, None, :]
+        # Split the long grid reduction so even one trial vector exposes parallelism.
+        left = jnp.concatenate((common[None], deriv), axis=0).reshape(4 * size, -1)
+        stop = (4 * size // tile) * tile
+        blocks = left[:stop].reshape(-1, tile, batch * nocc).swapaxes(1, 2)
+        partial = jnp.matmul(blocks, v[:stop].reshape(-1, tile, nvir), precision=Precision.HIGHEST)
+        result = jnp.sum(partial, axis=0)
+        if stop < 4 * size:
+            result = result + jnp.matmul(left[stop:].T, v[stop:], precision=Precision.HIGHEST)
+        return result.reshape(values.shape)
+
+    # For a few CPU vectors, the channel-wise products avoid packing costs.
+    if batch <= 2 and (spin or with_tau):
+        def cpu_project(x):
+            return _project_restricted_transition_to_grid(factors, x).transpose(1, 2, 0)
+
+        def cpu_transpose(w):
+            return _project_grid_response_to_restricted_transition(factors, w.transpose(2, 0, 1))
+
+        fields = jax.lax.platform_dependent(values, cpu=cpu_project, default=project)
+        return fields, lambda w: jax.lax.platform_dependent(w, cpu=cpu_transpose, default=transpose)
+    return project(values), transpose
+
+
+def _checkpoint_grid_block(fn, size):
+    # Bind the size lexically. The static_argnums cache in JAX 0.8.1 can
+    # otherwise keep the block's captured orbital and kernel tracers alive.
+    return jax.checkpoint(lambda start, *args: fn(start, size, *args))
+
+
 def _restricted_grid_xc_response(
     molecule: Any,
     orbo: Array,
@@ -507,24 +586,28 @@ def _restricted_grid_xc_response(
     def contribution(start, size, values):
         factors = block_factors(start, size)
         hessian = jax.lax.dynamic_slice_in_dim(weighted_hessian, start, size, axis=2)
+        if tile := _gga_tile_size(size, values, feature_kind):
+            features, transpose = _gga_projection(factors, values, tile)
+            return 2.0 * transpose(jnp.sum(hessian[..., None] * features[None], axis=1))
         projected = _project_restricted_transition_to_grid(factors, values)
         weighted = jnp.einsum("xyg,nyg->nxg", hessian, projected, precision=Precision.HIGHEST)
         return 2.0 * _project_grid_response_to_restricted_transition(factors, weighted)
 
     # Rebuild block-local factors in the transpose. The OV reduction remains
     # outside checkpoint, so no grid-block stack of OV contributions is kept.
-    rematerialized = jax.checkpoint(contribution, static_argnums=(1,))
+    rematerialized = _checkpoint_grid_block(contribution, width)
+    remainder = _checkpoint_grid_block(contribution, tail) if tail else None
 
     def action(x: Array) -> Array:
         original_shape = jnp.asarray(x).shape
         values = jnp.asarray(x, dtype=dtype).reshape(-1, nocc, nvir)
         out = jax.lax.fori_loop(
             0, full_blocks,
-            lambda index, total: total + rematerialized(index * width, width, values),
+            lambda index, total: total + rematerialized(index * width, values),
             jnp.zeros_like(values),
         )
-        if tail:
-            out = out + rematerialized(full_blocks * width, tail, values)
+        if remainder is not None:
+            out = out + remainder(full_blocks * width, values)
         return out.reshape(original_shape)
 
     def diagonal_contribution(start, size):
@@ -544,14 +627,14 @@ def _restricted_grid_xc_response(
 
     diagonal = None
     if compute_diagonal:
-        rematerialized_diagonal = jax.checkpoint(diagonal_contribution, static_argnums=(1,))
+        rematerialized_diagonal = _checkpoint_grid_block(diagonal_contribution, width)
         diagonal = jax.lax.fori_loop(
             0, full_blocks,
-            lambda index, total: total + rematerialized_diagonal(index * width, width),
+            lambda index, total: total + rematerialized_diagonal(index * width),
             jnp.zeros((nocc, nvir), dtype=dtype),
         )
         if tail:
-            diagonal = diagonal + rematerialized_diagonal(full_blocks * width, tail)
+            diagonal = diagonal + _checkpoint_grid_block(diagonal_contribution, tail)(full_blocks * width)
     return action, diagonal
 
 
@@ -636,13 +719,13 @@ def _project_full_grid_to_transition(molecule, orbo, orbv, weighted, *, feature_
         block = jax.lax.dynamic_slice_in_dim(weighted, start, size, axis=2)
         return _project_grid_response_to_restricted_transition(factors, block)
 
-    rematerialized = jax.checkpoint(contribution, static_argnums=(1,))
+    rematerialized = _checkpoint_grid_block(contribution, width)
     initial = jnp.zeros((weighted.shape[0], orbo.shape[1], orbv.shape[1]), dtype=dtype)
     result = jax.lax.fori_loop(
         0, full_blocks,
-        lambda index, total: total + rematerialized(index * width, width), initial)
+        lambda index, total: total + rematerialized(index * width), initial)
     if tail:
-        result = result + rematerialized(full_blocks * width, tail)
+        result = result + _checkpoint_grid_block(contribution, tail)(full_blocks * width)
     return result
 
 
@@ -983,6 +1066,16 @@ def _unused_ao_response_action(_density: Array) -> Array:
     raise RuntimeError("AO response action is unavailable for the selected low-rank backend.")
 
 
+def _fixed_native_direct(molecule, mode):
+    """TD uses a fixed Schwarz mask, independent of the trial density."""
+    from ..integrals.backends.native.jk import NativeDirectBasis, ProjectedNativeDirectBasis
+
+    provider = getattr(molecule, "direct_basis", None)
+    if type(provider) is ProjectedNativeDirectBasis:
+        provider = provider.primitive_basis
+    return mode in {"auto", "direct"} and type(provider) is NativeDirectBasis
+
+
 def _require_nonempty_factor(value: Any, *, name: str, mode_hint: str) -> Array:
     if value is None or int(jnp.asarray(value).size) == 0:
         raise ValueError(f"{name} is required. Build the reference with {mode_hint}.")
@@ -1309,7 +1402,8 @@ def _build_restricted_response_operator_data(
         memory_plan=memory_plan,
         linear_xc_response=linear_xc_response,
         reuse_linear_action=(
-            ao_mo_response_action_fn is not None
+            (ao_mo_response_action_fn is not None
+             or _fixed_native_direct(molecule, response_options.two_electron_mode))
             and (resolved_xc is None or type(resolved_xc) is SemilocalResponseFunctional)
             and (xc_response_action_fn is None or linear_xc_response)
             and nonlocal_xc_a_action_fn is None and nonlocal_xc_b_action_fn is None

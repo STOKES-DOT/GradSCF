@@ -16,11 +16,13 @@ def checked_linear_solve(matvec, rhs, *, config, converged=True,
                          preconditioner=None, transpose_preconditioner=None,
                          cholesky=None, diagonal_factor=None,
                          max_memory=None, reserved_bytes=0, operator_min_bytes=0,
-                         adjoint=False):
+                         adjoint=False, symmetric=False):
     """Internal vector/block kernel; validity is checked inside the opaque solve.
 
     Placing a nonlinear residual predicate in a linear tangent map would break
     transposition. Both primal and transposed numerical solves are checked here.
+    For a vector RHS, symmetric=True asserts that matvec is its own transpose.
+    The transpose solve still has a separate residual check and observer.
     """
     reserved_bytes = validate_reserved_bytes(reserved_bytes)
     if max_memory is not None:
@@ -152,7 +154,8 @@ def checked_linear_solve(matvec, rhs, *, config, converged=True,
         )
 
     return jax.lax.custom_linear_solve(matvec, rhs, solve=factory(preconditioner),
-        transpose_solve=factory(transpose_preconditioner, transposed=True), has_aux=True)
+        transpose_solve=factory(transpose_preconditioner, transposed=True),
+        symmetric=symmetric, has_aux=True)
 
 
 def solve_linear(matrix_or_operator, rhs, *, config=None, preconditioner=None,

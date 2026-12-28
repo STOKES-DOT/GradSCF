@@ -12,6 +12,9 @@ from gradscf.integrals.backends.native.jk import NativeDirectBasis
 from gradscf.tddft.response_options import plan_response_memory
 
 
+_CACHE_BUDGET_MB = 2.5
+
+
 @pytest.fixture(scope="module")
 def system():
     topology, parameters = integrals.prepare_basis(
@@ -29,17 +32,22 @@ def test_cache_budget_reserves_native_worker_and_transpose_arrays(system):
     pairs = basis.nao * (basis.nao + 1) // 2
     cache = 8 * pairs * (pairs + 1) // 2
     assert getattr(basis, "eri_cache_nbytes", None) == cache
-    plan = plan_response_memory(basis.nao, 3, 1, np.float64, 2., direct_basis=basis)
+    # The direct workspace now includes coefficient and exponent derivatives.
+    # At 2 MB it fits one direct vector but leaves no room for the s8 cache.
+    tight = plan_response_memory(basis.nao, 3, 1, np.float64, 2., direct_basis=basis)
+    assert tight.eri_cache_bytes == 0
+    plan = plan_response_memory(basis.nao, 3, 1, np.float64, _CACHE_BUDGET_MB, direct_basis=basis)
     assert plan.eri_cache_bytes == cache
     per_vector = 8 * (60 * basis.nao**2 + 4 * 3)
     native_fixed = 3*_native_direct_workspace_bytes(basis, 8, 0.)
-    assert native_fixed + 2*cache + plan.batch_size * per_vector <= 800_000
+    action_budget = int(_CACHE_BUDGET_MB * 1_000_000 * .8 / 2)
+    assert native_fixed + 2*cache + plan.batch_size * per_vector <= action_budget
     # Coordinate products reserve raised-shell scratch even without private
     # J/K outputs. This obsolete 0.225 MB fixture cannot fit that fixed work.
     assert 3*_native_direct_workspace_bytes(basis, 8, 0., private_output_bytes=0) > 180_000
     with pytest.raises(ValueError, match='Response memory budget'):
         plan_response_memory(basis.nao, 3, 1, np.float64, .225, direct_basis=basis)
-    disabled = plan_response_memory(basis.nao, 3, 1, np.float64, 2.,
+    disabled = plan_response_memory(basis.nao, 3, 1, np.float64, _CACHE_BUDGET_MB,
                                     direct_basis=basis, integral_cache="none")
     assert disabled.eri_cache_bytes == 0
 
@@ -98,7 +106,7 @@ def test_cache_below_admission_never_materializes_integrals(system, monkeypatch)
         np.testing.assert_allclose(actual, reference, atol=3e-12)
 
 
-def test_cache_keeps_basis_dependence_and_strict_ad_boundary(system):
+def test_cache_keeps_basis_dependence_and_coefficient_response(system):
     basis, _, density = system
     assert callable(getattr(basis, "prepare_jk", None)), "Missing budgeted J/K action"
 
@@ -115,14 +123,19 @@ def test_cache_keeps_basis_dependence_and_strict_ad_boundary(system):
     np.testing.assert_allclose(actual, expected, atol=3e-11)
     shifted = replace(basis.parameters, centers=basis.parameters.centers.at[-1, 2].add(.1))
     assert abs(float(loss(shifted, density) - loss(basis.parameters, density))) > 1e-5
-    direction = replace(jax.tree.map(jnp.zeros_like, basis.parameters),
-                        coefficients=jax.tree.map(jnp.ones_like, basis.parameters.coefficients))
-    with pytest.raises((NotImplementedError, RuntimeError), match="(?i)(basis|exponent|coefficient)"):
-        jax.block_until_ready(jax.jit(lambda p: jax.jvp(
-            lambda p: loss(p, density), (p,), (direction,))[1])(basis.parameters))
-    with pytest.raises((NotImplementedError, RuntimeError), match="(?i)(basis|exponent|coefficient)"):
-        jax.block_until_ready(jax.jit(jax.grad(lambda coefficients: loss(
-            replace(basis.parameters, coefficients=coefficients), density)))(basis.parameters.coefficients))
+    # Traced parameters must use the live direct action. The finite difference
+    # independently rebuilds the eager s8 cache at each displaced point.
+    def displaced(t):
+        coeff = jax.tree.map(lambda c: c + t, basis.parameters.coefficients)
+        return loss(replace(basis.parameters, coefficients=coeff), density)
+
+    jvp = jax.jit(lambda t: jax.jvp(displaced, (t,), (1.,))[1])(0.)
+    vjp = jax.jit(jax.grad(displaced))(0.)
+    step = 1.e-5
+    fd = (displaced(step) - displaced(-step)) / (2*step)
+    assert abs(float(fd)) > 1.e-5
+    np.testing.assert_allclose(jvp, vjp, rtol=2.e-11, atol=3.e-11)
+    np.testing.assert_allclose(jvp, fd, rtol=2.e-8, atol=3.e-9)
 
 
 @pytest.mark.parametrize("full_td", [False, True])
@@ -141,11 +154,12 @@ def test_response_builder_reuses_cache_with_tail_batches(system, full_td):
     actions = []
     for cache in ("auto", "none"):
         built = builder(molecule, SemilocalResponseFunctional("hf"),
-                        response_kernel_options={"max_memory": 2., "integral_cache": cache})
+                        response_kernel_options={"max_memory": _CACHE_BUDGET_MB, "integral_cache": cache})
         actions.append(built if full_td else built[0])
     assert actions[0].memory_plan.eri_cache_bytes == basis.eri_cache_nbytes
     assert actions[1].memory_plan.eri_cache_bytes == 0
     width = actions[0].memory_plan.batch_size
+    assert width > 1
     vectors = jnp.asarray(np.random.default_rng(918).normal(size=(2*width+1, 8 if full_td else 4)))
     np.testing.assert_allclose(jax.jit(actions[0])(vectors), actions[1](vectors), atol=3e-12)
     gradients = [jax.jit(jax.grad(lambda x: jnp.sum(action(x)**2)))(vectors) for action in actions]
@@ -159,6 +173,6 @@ def test_projected_and_cuda_plans_keep_direct_workspace(system, monkeypatch):
     projected = ProjectedNativeDirectBasis(basis, jnp.eye(basis.nao))
     assert plan_response_memory(4, 3, 1, np.float64, .2,
                                 direct_basis=projected).eri_cache_bytes == 0
-    assert plan_response_memory(4, 3, 1, np.float64, 2.,
+    assert plan_response_memory(4, 3, 1, np.float64, _CACHE_BUDGET_MB,
                                 direct_basis=basis,
                                 device=SimpleNamespace(platform="gpu", memory_stats=lambda: {})).eri_cache_bytes == 0

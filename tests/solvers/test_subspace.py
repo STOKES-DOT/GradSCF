@@ -215,6 +215,40 @@ def test_matrix_free_davidson_never_materializes_a_full_operator_block():
     assert widths and max(widths) <= 8
 
 
+def test_tall_degenerate_projector_jvp_vjp_and_hvp():
+    from gradscf.solvers import LinearOperator
+
+    n = 4098
+    axes = jnp.eye(n, 2)
+    tails = jnp.tile(jnp.eye(2), (n // 2, 1)) - axes
+    tails /= jnp.linalg.norm(tails, axis=0)
+    probes = axes + tails
+    cfg = EigenSolverConfig(nroots=2, max_subspace=12, atol=1e-10)
+    policy = EigenResponseConfig(target="subspace")
+
+    def loss(angles):
+        # Independent rotations preserve the double eigenvalue 1 of 3I - 2UUᵀ.
+        u = axes * jnp.cos(angles) + tails * jnp.sin(angles)
+
+        def apply(x):
+            return 3 * x - 2 * u @ (u.T @ x)
+
+        op = LinearOperator((n, n), u.dtype, apply, matmat=apply,
+                            diagonal=3 - 2 * jnp.sum(u**2, axis=1))
+        result = solve_hermitian(op, probes=probes, config=cfg, response=policy, max_memory=24.)
+        return jnp.sum(probes * result.projection)
+
+    angles, direction = jnp.array([.23, -.41]), jnp.array([.3, -.7])
+    # Each projected probe contributes (cos θ + sin θ)² to the loss.
+    expected = 2 * jnp.cos(2 * angles)
+    value, tangent = jax.jit(lambda t: jax.jvp(loss, (t,), (direction,)))(angles)
+    np.testing.assert_allclose(value, 2 + jnp.sin(2 * angles).sum(), atol=1e-9, rtol=0)
+    np.testing.assert_allclose(tangent, expected @ direction, atol=1e-9, rtol=0)
+    grad, hvp = jax.jit(lambda t: jax.jvp(jax.grad(loss), (t,), (direction,)))(angles)
+    np.testing.assert_allclose(grad, expected, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(hvp, -4 * jnp.sin(2 * angles) * direction, atol=1e-8, rtol=0)
+
+
 def test_projector_boundary_tolerances_and_input_validation():
     from gradscf.solvers import EigenSolverConfig
     a, _, probe = problem()

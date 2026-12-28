@@ -336,8 +336,8 @@ def test_unified_tda_explores_hidden_low_energy_sector():
     )
 
     np.testing.assert_allclose(np.asarray(tda.excitation_energies), _numpy_tda_reference(flat_a, 1), atol=1e-10)
-    # Legacy structured RPA starting guesses are outside this Hermitian migration.
-    np.testing.assert_allclose(np.asarray(casida.excitation_energies), np.asarray([2.0]))
+    assert casida.converged
+    np.testing.assert_allclose(casida.excitation_energies, _numpy_tda_reference(flat_a, 1), atol=1e-10)
 
 
 def test_restricted_casida_returns_nonconverged_ritz_result():

@@ -91,6 +91,41 @@ contribute the same result to both rows. Opaque XC callbacks instead evaluate
 `F(X)+F(Y)`, preserving legacy output clipping that is not linear. Custom
 nonlocal A/B and low-rank actions retain their existing separate treatment.
 
+For a native direct provider, shell screening in TD response depends only
+on the fixed reference geometry, basis and range parameter. With a standard
+local functional or HF, restricted and unrestricted full TD can therefore
+reuse the products of the paired Davidson basis. The solver reconstructs
+intermediate residuals, checks convergence with a fresh physical action,
+and keeps the final differentiable metric contraction. A custom provider
+or opaque functional retains fresh residual actions. The optimization would
+be invalid if screening depended on the current trial vector.
+
+On CUDA, the fixed bra contributions to J share a warp reduction. K retains
+both orientations of a nonsymmetric density. With positive screening,
+a compatible plugin places the pairs that can contribute first and passes
+their count to the kernel on device. A pair with Schwarz bound \(s_p\) is
+excluded only if \(s_p\max_q s_q < \epsilon\). The kernel still applies the
+original quartet and reference-density tests. The same count and offsets
+apply to values, density transposes and parameter products. Older plugins
+use the full schedule and the original per-quartet screening.
+
+Restricted and collinear unrestricted local GGA and kinetic-energy-density
+meta-GGA kernels share an FP64 grid projection. The block packs orbital
+values and three derivatives. The density gradient uses the product rule
+and the kinetic energy density pairs matching Cartesian derivatives with
+a factor of one half. Both spin fields reach the same coupled kernel before
+the transpose projects each response back into its own OV space.
+
+Independent partial products split the long grid sum before reduction to
+the final OV rows. Each partial product fits within its occupied input panel
+because the reduction tile has at least as many rows as virtual orbitals.
+Small blocks, empty spin channels and blocks exceeding the per-point
+workspace use the channel-wise projection. On CPU, narrow spin and
+meta-GGA batches also avoid packing. These paths use the same quadrature
+and kernel. Laplacian features and callbacks coupling the full grid retain
+their existing projections. The checkpoint binds each block size locally
+to avoid retaining traced orbital fields in the static argument cache.
+
 ## Workspace and cache lifetime
 
 A static response plan reserves primary AO state, returned vectors, Ritz/QR
@@ -119,6 +154,11 @@ primitive/grid workspace using `grid_max_memory`; response blocks respect
 both limits. These controls are working-array estimates, not an RSS cap.
 
 ### Budgeted integral reuse
+
+Strict CUDA restricted response can retain MO values and derivatives on
+the grid if the existing action budget admits them. This allocation is
+independent of the ERI cache. Only orbital fields are retained, and the
+provider can still recompute AO blocks during differentiation.
 
 `ResponseKernelOptions.integral_cache` accepts `"auto"` (default) and `"none"`.
 The latter keeps the shell-direct action at any budget. In automatic mode,

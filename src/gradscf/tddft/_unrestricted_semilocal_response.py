@@ -13,6 +13,9 @@ from ..tools.features import grid_features_with_spin_gradients_for_molecule, mol
 from ..dft.xc import parse_recipe
 from ..dft.xc.evaluate import grid_hessian
 from .response import (
+    _checkpoint_grid_block,
+    _gga_projection,
+    _gga_tile_size,
     _project_grid_response_to_restricted_transition,
     _project_restricted_transition_to_grid,
     _project_full_grid_to_transition,
@@ -153,6 +156,13 @@ def _build_blocked_spin_response_action(
         width = min(width, provider.block_size)
     full_blocks, tail = divmod(ngrids, width)
 
+    def project(factors, values, size):
+        if tile := _gga_tile_size(size, values, feature_kind):
+            fields, transpose = _gga_projection(factors, values, tile, spin=True)
+            return fields.transpose(2, 0, 1), lambda w: transpose(w.transpose(1, 2, 0))
+        return (project_spin_transition_to_grid(factors, values),
+                lambda w: project_grid_response_to_spin_transition(factors, w))
+
     def contribution(start, size, alpha, beta):
         view = molecule_grid_block(
             molecule, start, size, deriv=0 if feature_kind == "LDA" else 1)
@@ -162,31 +172,28 @@ def _build_blocked_spin_response_action(
         factors_b = build_spin_transition_factors(
             view, orbo_b, orbv_b, feature_kind=feature_kind, dtype=dtype,
         )
-        tangent_a = project_spin_transition_to_grid(factors_a, alpha)
-        tangent_b = project_spin_transition_to_grid(factors_b, beta)
+        tangent_a, back_a = project(factors_a, alpha, size)
+        tangent_b, back_b = project(factors_b, beta, size)
         response_a, response_b = (block_hvp(view, tangent_a, tangent_b) if local_view else
                                   block_hvp(start, size, tangent_a, tangent_b))
-        block_weights = view.grid.weights
-        return (
-            project_grid_response_to_spin_transition(
-                factors_a, jnp.asarray(response_a, dtype=dtype)*block_weights[None, None, :]),
-            project_grid_response_to_spin_transition(
-                factors_b, jnp.asarray(response_b, dtype=dtype)*block_weights[None, None, :]),
-        )
+        block_weights = view.grid.weights[None, None, :]
+        return (back_a(jnp.asarray(response_a, dtype=dtype) * block_weights),
+                back_b(jnp.asarray(response_b, dtype=dtype) * block_weights))
 
-    rematerialized = jax.checkpoint(contribution, static_argnums=(1,))
+    rematerialized = _checkpoint_grid_block(contribution, width)
+    remainder = _checkpoint_grid_block(contribution, tail) if tail else None
 
     def action(alpha: Array, beta: Array) -> tuple[Array, Array]:
         alpha, beta = jnp.asarray(alpha, dtype=dtype), jnp.asarray(beta, dtype=dtype)
 
         def add_block(index, total):
-            da, db = rematerialized(index*width, width, alpha, beta)
+            da, db = rematerialized(index*width, alpha, beta)
             return total[0] + da, total[1] + db
 
         out_a, out_b = jax.lax.fori_loop(
             0, full_blocks, add_block, (jnp.zeros_like(alpha), jnp.zeros_like(beta)))
-        if tail:
-            da, db = rematerialized(full_blocks*width, tail, alpha, beta)
+        if remainder is not None:
+            da, db = remainder(full_blocks*width, alpha, beta)
             out_a, out_b = out_a + da, out_b + db
         return out_a, out_b
 
@@ -211,15 +218,16 @@ def _prepare_spin_grid_hessian(molecule, functional, *, block_size, dtype):
 
     # Recompute only block-local AO/features in the transpose, preserving
     # higher density/geometry derivatives without retaining their forward tape.
-    evaluate = jax.checkpoint(evaluate, static_argnums=(1,))
     if full_blocks:
-        _, blocks = jax.lax.scan(lambda carry, index: (carry, evaluate(index*width, width)),
+        full = _checkpoint_grid_block(evaluate, width)
+        _, blocks = jax.lax.scan(lambda carry, index: (carry, full(index * width)),
                                  None, jnp.arange(full_blocks))
         hessian = blocks.reshape(full_blocks*width, spin_width, spin_width)
     else:
         hessian = jnp.zeros((0, spin_width, spin_width), dtype=dtype)
     if tail:
-        hessian = jnp.concatenate((hessian, evaluate(full_blocks*width, tail)), axis=0)
+        last = _checkpoint_grid_block(evaluate, tail)(full_blocks * width)
+        hessian = jnp.concatenate((hessian, last), axis=0)
     return hessian
 
 

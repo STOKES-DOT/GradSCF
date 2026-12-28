@@ -11,7 +11,7 @@ from ..types import (
     EigenResult,
 )
 from .primal import solve_ritz
-from .response import _ResponseBudget, attach_spectral_response, spectral_values
+from .response import _ResponseBudget, _frame_action, attach_spectral_response, spectral_values
 from ..memory import apply_columns, plan_hermitian
 from gradscf._memory import array_storage_bytes, tree_storage_bytes, validate_reserved_bytes
 
@@ -173,7 +173,7 @@ def solve_hermitian(
             else:
                 y = attach_spectral_response(apply, x, config=response.linear_config,
                                              valid=valid, _budget=budget)
-                projection = y @ (y.T @ probes)
+                projection = _frame_action(y, y, probes)
             projection = require_converged_derivative(projection, valid)
         trace = (jnp.sum(x*apply(x)) if k == n else
                  jnp.sum(spectral_values(apply, x, config=response.linear_config,
