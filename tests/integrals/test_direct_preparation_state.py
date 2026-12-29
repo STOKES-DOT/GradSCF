@@ -33,8 +33,11 @@ def test_raw_pytree_primal_update_is_never_hidden_by_derived_preparation(system,
     baseline = _oracle(plan, parameters)(density)
     assert any(np.linalg.norm(np.asarray(x-y)) > 1e-6 for x, y in zip(expected, baseline))
     leaves, structure = jax.tree.flatten(provider)
-    changed = jax.tree.unflatten(structure, [
-        updated if value is original else value for value in leaves])
+    # Identical atoms may share an immutable radial template. The oracle
+    # above changes only the first shell, not every alias of that leaf.
+    slot = next(i for i, value in enumerate(leaves) if value is original)
+    leaves[slot] = updated
+    changed = jax.tree.unflatten(structure, leaves)
     action = jax.jit(lambda p, d: p.get_jk(d))
     _assert_jk(action(provider, density), baseline)
     _assert_jk(action(changed, density), expected)

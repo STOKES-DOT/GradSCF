@@ -325,8 +325,8 @@ def _geometry_function(operator, atoms_key, basis_key, nao, cart, shell_slice=No
 
 
 def evaluate_ri_geometry(atm, bas, env, coords, nao, naux, split, cart, *, left=None,
-                         integral_device="auto"):
-    """Live 2c metric and either packed or first-leg projected 3c products."""
+                         integral_device="auto", layout=None):
+    """Live metric and vertices, or just one native layout for panel readers."""
     from ..density_fitting import _key, _project
 
     atoms, basis = _key(atm), _key(bas)
@@ -335,6 +335,10 @@ def evaluate_ri_geometry(atm, bas, env, coords, nao, naux, split, cart, *, left=
         return _geometry_function("ri", atoms, basis, nao, cart, ri=(layout, split, naux),
                                   integral_device=integral_device)(env, coords, origin)
 
+    if layout is not None:
+        if layout not in (2, 3) or left is not None:
+            raise ValueError("A single RI layout requires 2c or unprojected 3c integrals")
+        return raw(layout)
     metric = raw(2)
     if left is None:
         return metric, raw(3)

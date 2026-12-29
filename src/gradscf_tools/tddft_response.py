@@ -1,17 +1,19 @@
 """Relaxed nuclear response of molecular singles and RPA excitations."""
+from dataclasses import replace
 from functools import partial
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from gradscf._memory import workspace_bytes
+from gradscf._memory import DEFAULT_MAX_MEMORY_MB, workspace_bytes
 from gradscf.scf.molecules import QuadratureGrid, UnrestrictedMolecule
 from gradscf.solvers import EigenSolverConfig, LinearOperator, solve_stable_rpa
 from gradscf.tddft import RPAEnergyResponse, gen_tdhf_vind
 from gradscf.tddft._semilocal_response import SemilocalResponseFunctional
 from gradscf.tddft.casida import _rpa_operators
 from gradscf.tddft.response import build_restricted_tda_operator
+from gradscf.tddft.response_options import normalize_response_kernel_options
 from gradscf.tddft.unrestricted import (
     UnrestrictedSemilocalResponseFunctional,
     build_unrestricted_tda_operator,
@@ -22,23 +24,49 @@ from .molecular_ep import _cross_overlap_fn
 from .molecular_response import MolecularEnergy, _ElectronicSeed, _restricted_reference
 
 
-def _td_model(mf, gradient_tolerance, max_memory, *, forward="reference"):
-    """Share the local stationary SCF chart and unscreened direct response."""
+def _td_model(mf, gradient_tolerance, max_memory, *, forward="reference",
+              response_kernel_options=None):
+    """Keep the stationary orbital response independent of the transition fit."""
     model = MolecularEnergy(mf, forward=forward, jk_backend="direct",
                             gradient_tolerance=gradient_tolerance, max_memory=max_memory)
-    if model.rsh is not None or model.direct_scf_tol != 0:
-        raise NotImplementedError("Supply HF or global-hybrid/semilocal KS with zero direct screening threshold.")
+    if model.direct_scf_tol != 0:
+        raise NotImplementedError("Nuclear response requires zero direct screening threshold.")
     counts = tuple(int(row.sum()) for row in model.occupations)
     if any(not np.all(row[:n] == 1) for row, n in zip(model.occupations, counts)):
         raise ValueError("Occupied orbitals must precede virtual orbitals.")
-    options = dict(two_electron_mode="direct", direct_tol=0.,
-                   direct_workers=model.direct_scf_workers, integral_cache="none",
-                   grid_block_size=4096)
-    if model.max_memory is not None:
-        options["max_memory"] = model.max_memory
+    if response_kernel_options is None:
+        response_kernel_options = dict(two_electron_mode="direct", direct_tol=0.,
+                                       direct_workers=model.direct_scf_workers,
+                                       integral_cache="none", grid_block_size=4096)
+    options = normalize_response_kernel_options(
+        response_kernel_options, default_max_memory=model.max_memory or DEFAULT_MAX_MEMORY_MB)
+    if max_memory is not None:
+        options = replace(options, max_memory=model.max_memory)
+    if model.rsh is not None and not (options.minimal and model.rsh.name == "cam-b3lyp"):
+        raise NotImplementedError("Range-separated nuclear TD response requires CAM-B3LYP with RIS or RISp.")
+    if options.minimal:
+        if model.unrestricted:
+            raise NotImplementedError("RIS nuclear response requires a closed-shell reference.")
+        if options.ris_k_cutoff_ev is not None:
+            raise NotImplementedError("RIS nuclear response requires an untruncated exchange space.")
+    elif options.two_electron_mode != "direct" or options.direct_tol != 0:
+        raise NotImplementedError("Nuclear response requires unscreened direct J/K or RIS.")
     if model.unrestricted:
         return model, counts, UnrestrictedSemilocalResponseFunctional(model.xc), options
     return model, counts[0], SemilocalResponseFunctional(model.xc), options
+
+
+def _transition_reference(model, state, inputs, nocc, coords, functional, options):
+    """Move both orbital and auxiliary functions on the live nuclear coordinates."""
+    if model.unrestricted:
+        return _unrestricted_reference(state, inputs, nocc)
+    ref = _restricted_reference(model, state, inputs, nocc)
+    if options.minimal:
+        from gradscf.tdscf.ris import _prepare_reference
+        return _prepare_reference(ref, replace(model.spec, coords_bohr=coords), model.basis,
+                                  cart=model.plan.topology.cart, options=options,
+                                  integral_device=model.integral_device, functional=functional)
+    return ref
 
 
 def _unrestricted_reference(state, inputs, nocc):
@@ -55,7 +83,7 @@ def _unrestricted_reference(state, inputs, nocc):
 
 
 def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forward="reference",
-                integral_cache="none"):
+                integral_cache="none", response_kernel_options=None):
     """Local spin-conserving singles or RPA coupling at a stationary HF/KS geometry.
 
     Supply a real RHF/RKS (singlet) or UHF/UKS reference with full or
@@ -64,12 +92,16 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forwa
     the implicit response to the new stationary orbitals. The
     operators act on unit-normalized spin-adapted singles or concatenated
     alpha/beta transitions, in occupied-major order within each spin.
+    Closed-shell RIS and RISp use live, untruncated transition fits with the
+    parent KS orbital response, including CAM-B3LYP.
     """
     from gradscf.tools.nac import Operators, OrbitalBasis, Problem
 
     if forward not in ("reference", "scf"):
         raise ValueError("NAC requires forward='reference' or 'scf'")
-    model, nocc, functional, options = _td_model(mf, gradient_tolerance, max_memory, forward=forward)
+    model, nocc, functional, options = _td_model(
+        mf, gradient_tolerance, max_memory, forward=forward,
+        response_kernel_options=response_kernel_options)
     model = model._with_integral_cache(integral_cache)
     cross = _cross_overlap_fn(model.plan.topology, model.parameters, model.owners, integral_device=model.integral_device)
     unrestricted = model.unrestricted
@@ -77,8 +109,7 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forwa
 
     def build(coords, seed=None):
         state, inputs = model.solve_with_inputs(coords, seed=seed)
-        ref = (_unrestricted_reference(state, inputs, nocc) if unrestricted else
-               _restricted_reference(model, state, inputs, nocc))
+        ref = _transition_reference(model, state, inputs, nocc, coords, functional, options)
         # Only the ket moves. The derivative of the same-geometry AO
         # overlap would include the bra and lose the antisymmetric part.
         left, bra = model.coordinates, model.coefficients
@@ -106,7 +137,8 @@ def nac_problem(mf, *, tda=True, gradient_tolerance=1e-7, max_memory=None, forwa
         a, b, h = _rpa_operators(gaps, action)
         return Operators(a, b, h=h, **common)
 
-    kind = ("cis" if model.kind == "HF" else "tda") if tda else "rpa"
+    cis = model.kind == "HF" and not options.minimal
+    kind = ("cis" if cis else "tda") if tda else "rpa"
     return Problem(coordinates=model.coordinates, build=build, kind=kind, ground=tda, basis=basis,
                    build_seeded=build if forward == "scf" else None)
 
@@ -129,11 +161,15 @@ class TDDFTGeometry:
     The first entry of energies and gradients is the ground state, followed
     by the requested excitation gaps. The second call uses the total energy
     of S1, which must be isolated. Use [.5, .5] for an S1/S2 centroid.
+    For a minimal transition fit pass response_kernel_options with
+    two_electron_mode="ris" or "risp". The SCF response retains the parent
+    functional and unscreened direct J/K.
     """
 
     def __init__(self, mf, *, gradient_tolerance=1e-7, gap_tol=1e-8,
-                 residual_tol=1e-8, max_dense=2048, max_memory=None):
-        self.model, self.nocc, self.functional, self.options = _td_model(mf, gradient_tolerance, max_memory)
+                 residual_tol=1e-8, max_dense=2048, max_memory=None, response_kernel_options=None):
+        self.model, self.nocc, self.functional, self.options = _td_model(
+            mf, gradient_tolerance, max_memory, response_kernel_options=response_kernel_options)
         model = self.model
         if model.unrestricted:
             raise NotImplementedError("TDDFTGeometry requires closed-shell HF or KS.")
@@ -153,16 +189,17 @@ class TDDFTGeometry:
         self.spectrum = solve_stable_rpa(a, b, config=config)
         if not bool(self.spectrum.stable & jnp.all(self.spectrum.converged)):
             raise ValueError("A stable and converged full RPA spectrum is required.")
-        # For real closed-shell rotations in (i,a) order, the orbital
-        # energy Hessian is 4(A+B). Its factor serves every adjoint RHS.
-        self._factor = jnp.linalg.cholesky(4 * (a + b))
+        # Only full parent A+B gives the orbital Hessian. With an approximate
+        # transition kernel, solve the parent SCF residual implicitly instead.
+        self._factor = None if self.options.minimal else jnp.linalg.cholesky(4 * (a + b))
         self._prepare = jax.jit(self._linearization)
         self._product = jax.jit(self._hvp)
         self._mixed_product = jax.jit(self._mixed)
 
     def _action(self, coords, coeff, factor=None):
         state, inputs = self.model.solve_with_inputs(coords, solution=coeff, orbital_cholesky=factor)
-        reference = _restricted_reference(self.model, state, inputs, self.nocc)
+        reference = _transition_reference(
+            self.model, state, inputs, self.nocc, coords, self.functional, self.options)
         return state, gen_tdhf_vind(reference, self.functional, response_kernel_options=self.options)
 
     def _blocks(self, coords, coeff):

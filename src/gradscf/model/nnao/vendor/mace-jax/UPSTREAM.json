@@ -6,8 +6,14 @@
   "downloaded_at_utc": "2026-09-15T08:32:42.883370+00:00",
   "archive_url": "https://codeload.github.com/ACEsuit/mace-jax/zip/refs/heads/main",
   "archive_sha256": "045a45e09c7d98d77e78e371545b58c1295799599d3eb98d23dc1b9e7cf3a4c9",
-  "source_modifications": [],
-  "note": "Unmodified upstream source snapshot; no nested .git directory. This provenance file is the only added file. | Moved from src/nnao to src/gradscf/model/nnao on 2026-09-18; vendored files unchanged (hashes still relative to the nnao root).",
+  "source_modifications": [
+    {
+      "file": "mace_jax/calculators/lammps_mliap_mace.py",
+      "upstream_sha256": "e219e54d9722fb203417ad1aee9edd285a0826d3ff6cfbf9f6ea1c1a702a6238",
+      "description": "GradSCF passes a synchronized JAX array through the CUDA array interface for LAMMPS pair forces."
+    }
+  ],
+  "note": "Moved from src/nnao to src/gradscf/model/nnao on 2026-09-18. Local adaptations are listed in source_modifications. files_sha256 identifies the distributed files relative to this directory.",
   "files_sha256": {
     ".gitattributes": "1a1dbe176bc233b499d35a57db7513f2941c99ab9759f177830c9149be99005b",
     ".github/workflow/lint.yml": "b49c800ac298290fdc0eec1a5846f32736a37302fa6254d3c39c706e2b041c8a",
@@ -54,7 +60,7 @@
     "mace_jax/adapters/openequivariance/problem.py": "c69ee0b00e9668dc85f93abf7bbf9d923e85aa3b91f813d32ce7088b29775c9c",
     "mace_jax/adapters/openequivariance/tensor_product.py": "6f36242849e1c6a5bf8d82c31ce6660230a37f779e82b96f27ac9e92eecb9abd",
     "mace_jax/calculators/__init__.py": "be68007ab5957171f19700a83ab662fc9899447851f873e8fe31748b486b123d",
-    "mace_jax/calculators/lammps_mliap_mace.py": "e219e54d9722fb203417ad1aee9edd285a0826d3ff6cfbf9f6ea1c1a702a6238",
+    "mace_jax/calculators/lammps_mliap_mace.py": "5bd08ea929e9ada36531cbe8b744f80ea43070e1e3cbd5d33793c088f814bc6f",
     "mace_jax/calculators/mace.py": "f89c240d6e93fb784d698f4e43129114a4c6d59f6067d5bae6c22817640fbb95",
     "mace_jax/cli/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "mace_jax/cli/mace_jax_create_lammps_model.py": "aa415a90a69635bef9a98d375bcb22ed6c9d5820b314ebd33e0d1668a0015e7a",

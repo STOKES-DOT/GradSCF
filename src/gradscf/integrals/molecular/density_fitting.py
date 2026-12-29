@@ -5,6 +5,7 @@ integrals support orbital coefficient and first-order exponent AD. Primitive
 RI factors may also be cached at fixed exponents and projected in JAX.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 import hashlib
@@ -229,6 +230,22 @@ class AuxiliaryMetricFactor:
         return factors
 
 
+@jax.custom_jvp
+def _fixed_radial_table(env):
+    return env
+
+
+@_fixed_radial_table.defjvp
+def _reject_radial_derivative(primals, tangents):
+    raise NotImplementedError("RI geometry panels require fixed basis exponent/coefficient data")
+
+
+@dataclass(frozen=True)
+class _GeometryPanels:
+    indices: jax.Array
+    read: Callable
+
+
 @dataclass(frozen=True)
 class AuxiliaryPlan:
     orbital: BasisTopology
@@ -385,18 +402,84 @@ class AuxiliaryPlan:
         """
         return self._geometry_integrals(parameters, auxiliary_parameters)
 
-    def _geometry_integrals(self, parameters, auxiliary_parameters, left=None):
+    def _geometry_tables(self, parameters, auxiliary_parameters):
         from dataclasses import replace
-        from ..backends.native.autodiff.geometry import evaluate_ri_geometry
 
         p, a = parameters, auxiliary_parameters
         atm, bas, env = self._pack(
             replace(p, centers=jnp.zeros_like(p.centers), nuclear_coords=jnp.zeros_like(p.nuclear_coords)),
             replace(a, centers=jnp.zeros_like(a.centers)))
         coords = jnp.concatenate((p.nuclear_coords, p.centers, a.centers))
-        return evaluate_ri_geometry(atm, bas, env, coords, self.orbital.nao, self.auxiliary.nao,
+        return atm, bas, env, coords
+
+    def _geometry_integrals(self, parameters, auxiliary_parameters, left=None, *, layout=None):
+        from ..backends.native.autodiff.geometry import evaluate_ri_geometry
+
+        tables = self._geometry_tables(parameters, auxiliary_parameters)
+        return evaluate_ri_geometry(*tables, self.orbital.nao, self.auxiliary.nao,
                                     len(self.orbital.angular_momenta), self.orbital.cart, left=left,
-                                    integral_device=self.integral_device)
+                                    integral_device=self.integral_device, layout=layout)
+
+    def geometry_metric(self, parameters, auxiliary_parameters):
+        """Return the full differentiable 2c metric without evaluating vertices."""
+        return self._geometry_integrals(parameters, auxiliary_parameters, layout=2)
+
+    def geometry_panels(self, parameters, auxiliary_parameters, *, max_rows):
+        """Bucket raw packed 3c rows by shell shape for bounded JAX scans.
+
+        Each bucket exposes original auxiliary AO indices (panel, row) and
+        read(i) for a traced panel index. Padding has index -1 and zero value.
+        Apply the complete metric across all buckets. Geometry derivatives
+        support independent orbital/auxiliary centers through second order.
+        """
+        from ..backends.native.autodiff.geometry import evaluate_ri_geometry
+
+        widths = self._auxiliary_shell_widths()
+        if isinstance(max_rows, bool) or not isinstance(max_rows, Integral) or max_rows < max(widths):
+            raise ValueError("max_rows must fit one complete auxiliary shell")
+        atm, bas, env, coords = self._geometry_tables(parameters, auxiliary_parameters)
+        # Reject a live radial perturbation before the numerical operator is
+        # closed over by custom_root. It may later materialize zero tangents
+        # for all its constants. The independent coordinates remain live.
+        env = _fixed_radial_table(env)
+        split = len(self.orbital.angular_momenta)
+        offsets = np.cumsum((0, *widths), dtype=np.int32)
+        groups = {}
+        for shell, row in enumerate(bas[split:]):
+            groups.setdefault(tuple(row[1:4]), []).append(shell)
+
+        def bucket(shells):
+            size = widths[shells[0]]
+            count = min(len(shells), max_rows // size)
+            # Every panel has the same FFI signature. Populate the first
+            # panel's slots from live centers and normalized radial data.
+            padding = -len(shells) % count
+            ids = np.pad(shells, (0, padding), mode="edge").reshape(-1, count)
+            rows = (offsets[ids, None] + np.arange(size)).reshape(len(ids), -1)
+            if padding:
+                rows[-1, -padding*size:] = -1
+            indices = np.asarray(rows, dtype=np.int32)
+            labels = bas[split + ids]
+            table = np.concatenate((bas[:split], labels[0]))
+            centers = labels[..., 0]
+            # Native packing stores each shell's exponents immediately
+            # followed by its contraction-major coefficients.
+            nprim, nctr = table[-1, 2:4]
+            radial = np.asarray(labels[..., 5, None] + np.arange(nprim*(1+nctr)), np.int32)
+
+            def read(i):
+                data, xyz = jax.lax.stop_gradient(env), coords
+                if len(ids) > 1:
+                    data = data.at[radial[0]].set(data[jnp.asarray(radial)[i]], unique_indices=True)
+                    xyz = coords.at[centers[0]].set(coords[jnp.asarray(centers)[i]], unique_indices=True)
+                values = evaluate_ri_geometry(
+                    atm, table, data, xyz, self.orbital.nao, count*size, split,
+                    self.orbital.cart, layout=3, integral_device=self.integral_device)
+                return jnp.where(jnp.asarray(indices)[i, :, None] >= 0, values, 0.) if padding else values
+
+            return _GeometryPanels(indices, read)
+
+        return tuple(bucket(shells) for shells in groups.values())
 
     def geometry_factors(self, parameters, auxiliary_parameters, *, lindep=1e-12):
         """Whiten with live metric and 3c derivatives through second order.

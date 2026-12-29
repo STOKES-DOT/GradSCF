@@ -254,7 +254,7 @@ class RestrictedCasidaTDDFT:
             default_max_memory=getattr(self.molecule, "max_memory", DEFAULT_MAX_MEMORY_MB))
         from ._semilocal_response import SemilocalResponseFunctional
         resolved = _resolve_xc_functional(self.molecule, self.xc_functional, self.xc_params)
-        with_grid = resolved is not None and not (
+        with_grid = not options.minimal and resolved is not None and not (
             isinstance(resolved, SemilocalResponseFunctional) and resolved.xc_spec == "hf")
         batch_limit = 32
         if (rpa and options.two_electron_mode in {"auto", "df"}
@@ -262,7 +262,7 @@ class RestrictedCasidaTDDFT:
                 and type(resolved) is SemilocalResponseFunctional):
             batch_limit = max(roots, self.davidson_initial_guess_count or 0)
         ri_batch = None
-        if options.two_electron_mode in {"auto", "df", "ris"}:
+        if options.two_electron_mode in {"auto", "df"} or options.minimal:
             ri_batch = (gaps.shape[0], (2 if rpa else 1)*min(batch_limit, 32))
         return plan_response_memory(self.molecule.mo_coeff.shape[-2], dim, roots,
                                     gaps.dtype, options.max_memory,
@@ -275,7 +275,8 @@ class RestrictedCasidaTDDFT:
                                     direct_workers=options.direct_workers,
                                     direct_tol=options.direct_tol,
                                     grid_block_size=options.grid_block_size if with_grid else 0,
-                                    **_response_memory_inputs(self.molecule, resolved, ri_batch=ri_batch))
+                                    **_response_memory_inputs(self.molecule, resolved, ri_batch=ri_batch,
+                                                              minimal=options.minimal))
 
     def _posthoc_correction(
         self,
@@ -283,6 +284,8 @@ class RestrictedCasidaTDDFT:
         *,
         use_tda: bool,
     ) -> Array | None:
+        if normalize_response_kernel_options(self.response_kernel_options).minimal:
+            return None
         method_name = "post_tda_correction" if use_tda else "post_tddft_correction"
         if (
             self.xc_params is not None
@@ -354,6 +357,7 @@ class RestrictedCasidaTDDFT:
             xc_params=self.xc_params,
             occupation_tolerance=self.occupation_tolerance,
             response_kernel_options=self.response_kernel_options,
+            _memory_plan=memory,
         )
         result = solve_tda_from_operator(
             delta_eps,

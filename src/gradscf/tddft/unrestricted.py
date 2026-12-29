@@ -326,7 +326,7 @@ def _unrestricted_ao_response_action(
 
     factors = getattr(molecule, "df_factors", None)
     has_df = factors is not None and int(jnp.asarray(factors).size) > 0
-    if mode == "ris":
+    if response_options.minimal:
         raise NotImplementedError("Unrestricted response does not implement RIS fitting.")
     if mode == "df" and not has_df:
         raise ValueError('Unrestricted response mode="df" requires df_factors.')
@@ -583,6 +583,8 @@ def _build_unrestricted_response_operator_data(
     response_options = normalize_response_kernel_options(
         response_kernel_options,
         default_max_memory=getattr(molecule, "max_memory", DEFAULT_MAX_MEMORY_MB))
+    if response_options.minimal:
+        raise NotImplementedError("RIS and RISP currently require a closed-shell reference.")
     from ..scf.rsh import response_rsh_coefficients
     rsh = response_rsh_coefficients(molecule)
     resolved_xc = _resolve_xc_functional(molecule, xc_functional, xc_params)

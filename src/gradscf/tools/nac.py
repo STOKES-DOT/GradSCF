@@ -150,17 +150,21 @@ def prepare(source, *, forward="reference", integral_cache="none"):
         from gradscf_tools.gw_response import bse_nac_problem
         return bse_nac_problem(source)
     cis = type(source) in (ci.CIS, ci.UCIS)
+    options = None
     if cis:
         if source.frozen is not None or getattr(source, "singlet", None) is False:
             raise NotImplementedError("CIS couplings require all orbitals and singlet or UHF singles")
     elif isinstance(source, (tdscf.TDA, tdscf.TDDFT)):
-        if any(arg is not None for arg in (source.xc_functional, source.xc_params,
-                                           source.response_kernel_options)):
+        if source.response_kernel_options is not None:
+            options = source._response_options()
+        if (source.xc_functional is not None or source.xc_params is not None
+                or (options is not None and not options.minimal)):
             raise NotImplementedError("A custom TD kernel must supply its own moving Problem")
     else:
         raise TypeError("Expected a NAC Problem, CIS, UCIS, TDA, TDDFT or BSE")
     from gradscf_tools.tddft_response import nac_problem
     problem = nac_problem(source.mf, tda=not isinstance(source, tdscf.TDDFT),
+                          response_kernel_options=options,
                           max_memory=source.max_memory, forward=forward, integral_cache=integral_cache)
     if cis and problem.kind != "cis":
         raise ValueError("CIS requires an HF reference")

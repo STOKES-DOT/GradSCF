@@ -13,7 +13,7 @@ from jaxtyping import Array
 
 from ..dft.xc import grid_energy, grid_value_and_grad, hybrid_coeff, parse_recipe, xc_type
 from .core import _contains_jax_tracer, _host_float_unless_traced
-from .facade import _BaseKS
+from .facade import _BaseKS, _DefaultJK
 from .iteration import _HistoryFields, _diagnostics, _spin_program
 from gradscf.io._hooks import recorded
 from gradscf.scf.inputs.assembly import build_uks_integral_inputs
@@ -559,7 +559,7 @@ class GKS(_BaseKS):
 
     collinear: str = "col"
     conv_tol_grad: float = 1e-7
-    jk_backend: Literal["full", "df", "direct"] = "full"
+    jk_backend: Literal["full", "df", "direct"] = _DefaultJK("full")
     auxbasis: str | None = None
     only_dfj: bool = False
     df_tol: float = 1e-10

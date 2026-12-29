@@ -8,6 +8,8 @@
 // the translation unit that compiles both the J/K and Schwarz kernels.
 extern "C" __attribute__((visibility("default"))) int GradSCFLibintXJKRangeCUDA() { return 1; }
 extern "C" __attribute__((visibility("default"))) int GradSCFLibintXJKCompactCUDA() { return 1; }
+// v2 also accepts both Schwarz diagonals in one shell traversal.
+extern "C" __attribute__((visibility("default"))) int GradSCFLibintXJKLargeCUDA() { return 2; }
 
 namespace gradscf::libintx_ffi {
 namespace {
@@ -57,8 +59,9 @@ struct JK {
 
   // Each pair can flip, and the two pairs can swap. Correct the multiplicity
   // of coincident labels once, outside the batch loop. Only J is symmetric.
-  template<bool transpose, bool reduce_bra=false>
-  __device__ double contract(int target, const Quartet& q, double dv, bool live=true) const {
+  template<bool transpose, bool reduce_bra=false, bool paired=false>
+  __device__ double contract(int target, const Quartet& q, double dv, bool live=true,
+                             double exchange_value=0.) const {
     static_assert(!transpose || !reduce_bra);
     const size_t n=nao, nn=n*n;
     const size_t a=q.bra.hi, b=q.bra.lo, c=q.ket.hi, d=q.ket.lo;
@@ -68,12 +71,13 @@ struct JK {
     double weight=0.;
     for (int batch=0; batch<nb; ++batch) {
       const double* dm=density+batch*nn;
+      double integral=dv;
       auto accumulate=[&](size_t index, double value) {
         index+=batch*nn;
         if constexpr (transpose)
           weight+=vector[size_t(target)*(j+k)*span+index]*value;
         else
-          atomicAdd(output+index,(dv*scale)*value);
+          atomicAdd(output+index,(integral*scale)*value);
       };
       if (j) {
         if constexpr (reduce_bra) {
@@ -94,6 +98,7 @@ struct JK {
         }
       }
       if (k && live) {
+        if constexpr (paired) integral=exchange_value;
         const double* kdm=dm+(density_pull ? span:0);
         accumulate(exchange+a*n+c,kdm[b*n+d]);
         accumulate(exchange+a*n+d,kdm[b*n+c]);
@@ -111,6 +116,23 @@ struct JK {
   __device__ void operator()(const Quartet& q, double value, bool live) const {
     // Only the value and density pullback consumers have a warp-wide call.
     if (j || live) contract<false,true>(0,q,value,live);
+  }
+};
+
+// A joint full-range J/K mask and a separate long-range K-only mask
+// reproduce the two original operators, even for nonsymmetric densities.
+struct RangeJK : JK {
+  const double *mix, *lr_bounds;
+
+  __device__ int keep(int a, int b, int c, int d) const {
+    JK lr=*this;
+    lr.bounds=lr_bounds;
+    lr.j=false;
+    return int(JK::keep(a,b,c,d)) | (int(lr.keep(a,b,c,d))<<1);
+  }
+
+  __device__ void operator()(const Quartet& q, RangeValues value, int mask) const {
+    contract<false,true,true>(0,q,value.full,mask!=0,mix[0]*value.full+mix[1]*value.lr);
   }
 };
 
@@ -217,9 +239,9 @@ struct GeometryJK : JK {
 cudaError_t LaunchSchwarz(cudaStream_t stream, const int32_t* ao, const double* env,
     const int32_t* offsets, const int32_t* indices, const double* coefficients,
     const double* reference, int nao, int nenv, int nshell, int nphys, int width,
-    int nref, int max_l, double* bounds) {
+    int nref, int max_l, double* bounds, bool paired) {
   launch_screen(stream,ao,env,offsets,indices,coefficients,reference,
-                nao,nenv,nshell,nphys,width,nref,max_l,bounds);
+                nao,nenv,nshell,nphys,width,nref,max_l,bounds,paired);
   return cudaGetLastError();
 }
 
@@ -227,7 +249,8 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
     const double* env, const double* density, const double* bounds, int nshell,
     double cutoff, const double* tangent, const double* vector, JKMode mode,
     int nao, int nenv, int nb, int ntarget, int max_l, bool with_j, bool with_k,
-    double* output, double* cache, size_t bytes, const int32_t* active_pairs) {
+    double* output, double* cache, size_t bytes, const int32_t* active_pairs,
+    const int32_t* ket_limits, bool large, const double* mix, const double* lr_bounds) {
   const int64_t count=int64_t(nao)*(int64_t(nao)+1)/2;
   if (count>std::numeric_limits<int>::max()) return cudaErrorInvalidValue;
   const bool transpose=mode==JKMode::GeometryPull || mode==JKMode::CoefficientPull || mode==JKMode::ExponentPull;
@@ -236,9 +259,13 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
                     size_t(nao)*nao*nb*(density_pull ? 1:with_j+with_k);
   const auto status=cudaMemsetAsync(output,0,size*sizeof(double),stream);
   if (status!=cudaSuccess) return status;
-  const QuartetPlan plan{ao,pairs,env,tangent,cache,nao,nenv,max_l,0,active_pairs};
+  const QuartetPlan plan{ao,pairs,env,tangent,cache,nao,nenv,max_l,0,active_pairs,ket_limits,large};
   const JK jk{density,vector,bounds,output,cutoff,nao,nenv,nb,ntarget,nshell,with_j,with_k,density_pull};
-  if (mode>=JKMode::CoefficientPush)
+  if (mix) {
+    const RangeJK fused{jk,mix,lr_bounds};
+    if (max_l<=2) launch_quartets<2,RangeValues>(stream,plan,int(count),bytes,fused);
+    else launch_quartets<kMaxL,RangeValues>(stream,plan,int(count),bytes,fused);
+  } else if (mode>=JKMode::CoefficientPush)
     launch_quartets<kMaxL,void>(stream,plan,int(count),0,BasisJK{jk,mode>=JKMode::ExponentPush,transpose});
   else
     dispatch_quartets<GeometryJK>(stream,plan,jk,int(count),bytes,transpose);

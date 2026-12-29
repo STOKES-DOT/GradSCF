@@ -103,7 +103,7 @@ class IntegralPlan:
 
     def get_jk(self, parameters, density, *, screening_threshold=0., workers=1,
                with_j=True, with_k=True, omega=0., private_output_bytes=None, screen_density=None,
-               integral_device="auto", _inputs=None):
+               integral_device="auto", _inputs=None, _rsh_mix=None):
         """Native shell-direct J/K with density and coordinate response.
 
         Density, first basis-parameter and first/second coordinate responses
@@ -143,7 +143,7 @@ class IntegralPlan:
                          with_j=with_j,with_k=with_k,coordinates=coordinates,
                          coefficients=coefficients, exponents=exponents,
                          private_output_bytes=private_output_bytes, screen_density=screen_density,
-                         integral_device=integral_device)
+                         integral_device=integral_device, _rsh_mix=_rsh_mix)
 
     def evaluate(self, operator, parameters, *, origin=None, ecps=None, aosym='s1', omega=0.0,zeta=None,
                  shell_slice=None, integral_device="auto"):

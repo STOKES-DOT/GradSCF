@@ -12,6 +12,12 @@ import jax
 
 
 DEFAULT_MAX_MEMORY_MB = 60000.0
+LARGE_AO_THRESHOLD = 5000
+
+
+def is_large_ao(nao):
+    """Use the physical basis dimension, before any Cartesian lifting or spin doubling."""
+    return int(nao) > LARGE_AO_THRESHOLD
 
 
 def validate_reserved_bytes(value, *, name="reserved_bytes"):

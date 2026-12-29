@@ -6,11 +6,11 @@
 
 namespace gradscf::libintx_ffi {
 
-// Two bounds per physical shell pair, independent of AO ordering in the kernel.
+// Physical shell bounds (full, density, optional erf), before Cartesian lifting.
 cudaError_t LaunchSchwarz(cudaStream_t stream, const int32_t* ao, const double* env,
     const int32_t* offsets, const int32_t* indices, const double* coefficients,
     const double* reference, int nao, int nenv, int nshell, int nphys, int width,
-    int nref, int max_l, double* bounds);
+    int nref, int max_l, double* bounds, bool paired);
 
 // Density pullbacks use the same physical mask as the joint J/K primal.
 // The input contains nb J weights followed by nb K weights.
@@ -25,7 +25,8 @@ cudaError_t LaunchJK(cudaStream_t stream, const int32_t* ao, const int32_t* pair
     const double* env, const double* density, const double* bounds, int nshell,
     double cutoff, const double* tangent, const double* vector, JKMode mode,
     int nao, int nenv, int nb, int ntarget, int max_l, bool with_j, bool with_k,
-    double* output, double* cache, size_t bytes, const int32_t* active_pairs);
+    double* output, double* cache, size_t bytes, const int32_t* active_pairs,
+    const int32_t* ket_limits, bool large, const double* mix, const double* lr_bounds);
 
 // n=0 selects the auxiliary metric. Otherwise return three-center data
 // in packed lower-triangle order or their orbital parameter products.

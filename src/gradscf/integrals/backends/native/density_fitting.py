@@ -8,7 +8,6 @@ from jax.extend import core
 from jax.interpreters import ad, batching
 
 from ..._native import register_integrals
-from ...basis.representation import _spherical_shell_blocks
 from .ffi import evaluate_compact
 
 
@@ -45,26 +44,13 @@ def _key(table):
 @lru_cache(maxsize=16)
 def _metadata(atoms, basis, cart, split):
     """Sparse shell maps and a bounded permutation of physical AO pairs."""
-    from .autodiff.libintx_jk import _ao_rows, _projection
+    from .autodiff.libintx_jk import _ao_rows, _projection, _shell_projection
 
     rows, offsets, exponents = _ao_rows(atoms, np.asarray(basis, np.int32), cart)
     if cart:
         indices, weights = _projection(None, len(rows))
     else:
-        blocks = _spherical_shell_blocks()
-        maps = [_projection(t, t.shape[1]) for t in blocks]
-        width = max(maps[b[1]][0].shape[1] for b in basis)
-        indices = np.full((offsets[-1], width), -1, np.int32)
-        weights = np.zeros(indices.shape)
-        start = col = 0
-        for _, l, _, nc, *_ in basis:
-            idx, coeff = maps[l]
-            for _ in range(nc):
-                end = col + len(idx)
-                indices[col:end, :idx.shape[1]] = np.where(idx < 0, -1, idx + start)
-                weights[col:end, :idx.shape[1]] = coeff
-                start += blocks[l].shape[0]
-                col = end
+        indices, weights = _shell_projection(basis)
     n = int(offsets[split])
     # Keep similar contraction lengths and angular workloads in the same
     # warp. Only the launch order changes. Storage stays in tril order.

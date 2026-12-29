@@ -40,6 +40,33 @@ select compatible data. An unconverged solution cannot overwrite a valid
 standalone checkpoint. `mf.save(path)` and `io.save(path, obj)` also support
 export after the calculation.
 
+### Saving the current RHF or RKS density
+
+For a long molecular run, save each completed cycle to a separate progress
+file. A later process can use the last density even if SCF did not converge.
+
+```python
+from pathlib import Path
+from gradscf import dft
+
+path = Path("rks.progress")
+mf = dft.RKS(mol, xc="cam-b3lyp", jk_backend="direct", grids_level=3)
+mf.run(progress_file=path, checkpoint_interval=1,
+       resume=path if path.exists() else None)
+```
+
+`resume` on these two facades seeds a new solve with the saved AO
+density. It takes priority over `init_guess`. The first Fock build and
+DIIS history start afresh, and `max_cycle` applies to the new solve.
+Match geometry, basis, spin, charge, precision, XC, grid and J/K settings.
+Use a fresh destination or explicitly resume the same progress path.
+The default interval is five steps. The final cycle is always saved.
+
+Only the selected iterations transfer the density to the host for atomic
+HDF5 replacement. Each transfer uses one full AO density matrix. Pass these
+options only on an eager `run` or `kernel` call with a built-in functional.
+Use `chkfile` separately for converged results.
+
 ## Related methods
 
 ```python
@@ -112,7 +139,7 @@ DIIS rings, line searches or a running Davidson basis.
 | --- | --- | --- |
 | Inspect a result | `io.load(path, key=...)` | Read the named record |
 | Reuse a solution | `init_guess="chkfile"` or `restart=...` | Start a fresh solve with a compatible density, amplitudes or orbitals |
-| Continue solver iterations | `resume=...` | Restore the state at the last complete algorithm-specific boundary |
+| Continue solver iterations | `resume=...` | Restore the state at the last complete algorithm-specific boundary. Molecular RHF/RKS recover a density seed only |
 
 Run the [two-process example](../../../examples/io/continuation.py) from
 the repository root with the same environment. It compares resumed CCSD
@@ -126,8 +153,9 @@ python examples/io/continuation.py resume artifacts/h2-job
 Use a separate progress path for each calculation. The eager drivers write
 at completed iteration boundaries, every five steps by default. Set
 `checkpoint_interval` only with `progress_file`. Passing just `resume`
-reads without writing. Specify both paths to continue saving. `max_cycle`
-is the absolute limit including the steps already completed. Recreate the
+reads without writing. Specify both paths to continue saving. For the
+iteration solvers listed below, `max_cycle` is the absolute limit including
+the steps already completed. Recreate the
 same system, reference frame, integral representation and numerical settings.
 An incompatible state causes an error.
 
