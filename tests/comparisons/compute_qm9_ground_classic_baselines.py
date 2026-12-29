@@ -149,11 +149,8 @@ def _run_scf(
         mean_field = mean_field.to_gpu()
 
     start = time.perf_counter()
+    # Reading the scalar energy waits for its GPU computation.
     energy = float(mean_field.kernel())
-    if device == "gpu":
-        import cupy
-
-        cupy.cuda.get_current_stream().synchronize()
     elapsed = time.perf_counter() - start
     return energy, bool(mean_field.converged), elapsed
 

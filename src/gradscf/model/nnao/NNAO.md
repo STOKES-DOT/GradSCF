@@ -2,8 +2,8 @@
 
 This module connects an upstream MACE-JAX encoder to per-atom contracted
 Gaussian basis parameters. The methane tool validates training against converged RHF energies.
-The upstream snapshot remains unchanged; `vendor/mace-jax/UPSTREAM.json` identifies its commit
-and checksums. Our adapter files are `basis.py`, `graph.py`, and `encoder.py`.
+`vendor/mace-jax/UPSTREAM.json` records the upstream commit, distributed checksums
+and the local LAMMPS force-buffer adaptation. Our adapter files are `basis.py`, `graph.py`, and `encoder.py`.
 
 
 ## Current primary path: all-electron 4s4p2d
@@ -110,7 +110,7 @@ retains the upstream commit pin. MACE-JAX requires JAX >=0.10,
 Flax NNX, cuEquivariance, and e3nn/PyTorch for CG constants even though neural
 execution and differentiation use JAX. No dependency installation is performed
 by importing GradSCF or by the adapter. Developers may instead install the
-unchanged snapshot as `pip install -e src/gradscf/model/nnao`.
+vendored snapshot with `pip install -e src/gradscf/model/nnao/vendor/mace-jax`.
 
 ```python
 from flax import nnx

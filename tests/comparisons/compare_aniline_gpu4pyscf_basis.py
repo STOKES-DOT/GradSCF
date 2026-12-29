@@ -8,10 +8,10 @@ import hashlib
 import json
 import os
 import platform
+import subprocess
 from pathlib import Path
 import time
 
-import cupy as cp
 import gpu4pyscf
 import numpy as np
 import pyscf
@@ -35,12 +35,26 @@ BASES = (
 )
 
 
+def _gpu_name():
+    """Identify the actual benchmark device even with CUDA_VISIBLE_DEVICES remapping."""
+    try:
+        rows = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,gpu_name", "--format=csv,noheader"],
+            text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for row in csv.reader(rows.splitlines()):
+        if len(row) == 2 and row[0].strip() == str(os.getpid()):
+            return row[1].strip()
+    return None
+
+
 def _warmup():
     mol=gto.M(atom="H 0 0 0; H 0 0 .74",basis="sto-3g",unit="Angstrom",verbose=0)
-    mf=scf.RHF(mol).to_gpu();mf.conv_tol=1e-10;mf.kernel()
+    mf=scf.RHF(mol).to_gpu();mf.conv_tol=1e-10;float(mf.kernel())
     if not mf.converged:raise RuntimeError("GPU4PySCF warmup did not converge.")
-    cp.cuda.Stream.null.synchronize()
-    del mf,mol;gc.collect();cp.get_default_memory_pool().free_all_blocks()
+    del mf,mol;gc.collect()
 
 
 def _make_molecule(summary,name):
@@ -63,8 +77,9 @@ def _run_case(summary,name,level):
     mf.conv_tol=1e-12;mf.conv_tol_grad=1e-9;mf.max_cycle=150
     mf.init_guess="minao";mf.chkfile=None
     mf.callback=lambda envs:cycles.append(int(envs.get("cycle",len(cycles))))
-    cp.cuda.Stream.null.synchronize();scf_started=time.perf_counter()
-    energy=float(mf.kernel());cp.cuda.Stream.null.synchronize()
+    scf_started=time.perf_counter()
+    # Reading the scalar energy waits for its GPU computation.
+    energy=float(mf.kernel())
     scf_seconds=time.perf_counter()-scf_started
     row=dict(basis=name,level=level,nao=int(mol.nao_nr()),hamiltonian_dimension=int(mol.nao_nr()),
              matrix_elements=int(mol.nao_nr())**2,nelectron=int(mol.nelectron),
@@ -73,7 +88,7 @@ def _run_case(summary,name,level):
              scf_cycles=int(getattr(mf,"cycles",len(cycles))),scf_seconds=scf_seconds,
              elapsed_seconds=time.perf_counter()-started,status="pass" if mf.converged else "not_converged")
     print(f"{name:22s} AO={row['nao']:3d} E={energy:.12f} cycles={row['scf_cycles']:3d} time={scf_seconds:.2f}s",flush=True)
-    del mf,mol;gc.collect();cp.get_default_memory_pool().free_all_blocks()
+    del mf,mol;gc.collect()
     return row
 
 
@@ -88,7 +103,7 @@ def compare(summary_path,output_dir):
         except Exception as error:
             row=dict(basis=name,level=level,status="error",error=f"{type(error).__name__}: {error}")
             print(name,row["error"],flush=True)
-            cp.get_default_memory_pool().free_all_blocks()
+            gc.collect()
         rows.append(row);(output_dir/"progress.json").write_text(json.dumps(rows,indent=2)+"\n")
     reference=next((r["energy_hartree"] for r in rows if r["basis"]=="cc-pvtz" and r["status"]=="pass"),None)
     if reference is not None:
@@ -102,9 +117,9 @@ def compare(summary_path,output_dir):
                 nnao_note="Single-geometry trained basis; all rows use the same cc-pVQZ-JKFIT approximation as training.",
                 source_summary=str(summary_path),source_summary_sha256=hashlib.sha256(summary_path.read_bytes()).hexdigest(),
                 python=platform.python_version(),pyscf_version=pyscf.__version__,
-                gpu4pyscf_version=gpu4pyscf.__version__,cupy_version=cp.__version__,
+                gpu4pyscf_version=gpu4pyscf.__version__,
                 cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
-                gpu_name=cp.cuda.runtime.getDeviceProperties(0)["name"].decode(),
+                gpu_name=_gpu_name(),
                 elapsed_seconds=time.perf_counter()-started,results=rows)
     (output_dir/"comparison.json").write_text(json.dumps(report,indent=2)+"\n")
     fields=sorted({key for row in rows for key in row if key!="ao_per_element"})+["ao_per_element"]
