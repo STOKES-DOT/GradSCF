@@ -11,7 +11,7 @@ from .._memory import DEFAULT_MAX_MEMORY_MB, array_storage_bytes, validate_memor
 from ..integrals.backends.native.jk import native_jk_workspace_bytes as _native_direct_workspace_bytes
 
 
-TwoElectronMode = Literal["auto", "direct", "df", "ris"]
+TwoElectronMode = Literal["auto", "direct", "df", "ris", "risp"]
 RISFit = Literal["s", "sp", "spd"]
 
 
@@ -21,7 +21,7 @@ class ResponseKernelOptions:
 
     two_electron_mode: TwoElectronMode = "auto"
     ris_theta: float = 0.2
-    ris_j_fit: RISFit = "sp"
+    ris_j_fit: RISFit | None = None
     ris_k_fit: RISFit = "s"
     ris_aux_chunk_size: int = 256
     max_memory: float = DEFAULT_MAX_MEMORY_MB
@@ -29,10 +29,27 @@ class ResponseKernelOptions:
     direct_tol: float = 0.0
     direct_workers: int = 8
     grid_block_size: int = 8192
+    ris_exclude_hydrogen: bool = False
+    ris_k_cutoff_ev: float | None = None
+    ris_storage: Literal["auto", "packed", "stream"] = "auto"
+
+    def __post_init__(self):
+        if self.ris_j_fit is None:
+            fit = "s" if str(self.two_electron_mode).lower() == "ris" else "sp"
+            object.__setattr__(self, "ris_j_fit", fit)
+
+    @property
+    def minimal(self):
+        return self.two_electron_mode in {"ris", "risp"}
+
+    @property
+    def ris_signature(self):
+        return (self.two_electron_mode, self.ris_theta, self.ris_j_fit, self.ris_k_fit,
+                self.ris_exclude_hydrogen, self.ris_k_cutoff_ev)
 
 
 _OPTION_FIELDS = {field.name for field in fields(ResponseKernelOptions)}
-_TWO_ELECTRON_MODES = {"auto", "direct", "df", "ris"}
+_TWO_ELECTRON_MODES = {"auto", "direct", "df", "ris", "risp"}
 _RIS_FITS = {"s", "sp", "spd"}
 
 
@@ -69,7 +86,7 @@ def normalize_response_kernel_options(
             raise ValueError(f"{name} must be a positive integer.")
     if mode not in _TWO_ELECTRON_MODES:
         raise ValueError(
-            "two_electron_mode must be one of {'auto', 'direct', 'df', 'ris'}, "
+            "two_electron_mode must be one of {'auto', 'direct', 'df', 'ris', 'risp'}, "
             f"got {normalized.two_electron_mode!r}."
         )
     j_fit = str(normalized.ris_j_fit).lower()
@@ -78,10 +95,24 @@ def normalize_response_kernel_options(
         raise ValueError(f"ris_j_fit must be one of {{'s', 'sp', 'spd'}}, got {j_fit!r}.")
     if k_fit not in _RIS_FITS:
         raise ValueError(f"ris_k_fit must be one of {{'s', 'sp', 'spd'}}, got {k_fit!r}.")
-    if float(normalized.ris_theta) <= 0.0:
-        raise ValueError("ris_theta must be positive.")
-    if int(normalized.ris_aux_chunk_size) <= 0:
-        raise ValueError("ris_aux_chunk_size must be positive.")
+    theta = normalized.ris_theta
+    if isinstance(theta, bool) or not isinstance(theta, Real) or not isfinite(theta) or theta <= 0:
+        raise ValueError("ris_theta must be finite and positive.")
+    cutoff = normalized.ris_k_cutoff_ev
+    if cutoff is not None and (isinstance(cutoff, bool) or not isinstance(cutoff, Real)
+                               or not isfinite(cutoff) or cutoff < 0):
+        raise ValueError("ris_k_cutoff_ev must be finite and nonnegative.")
+    chunk = normalized.ris_aux_chunk_size
+    if isinstance(chunk, bool) or not isinstance(chunk, Integral) or chunk <= 0:
+        raise ValueError("ris_aux_chunk_size must be a positive integer.")
+    if not isinstance(normalized.ris_exclude_hydrogen, bool):
+        raise ValueError("ris_exclude_hydrogen must be boolean.")
+    if mode not in {"ris", "risp"} and (
+            normalized.ris_exclude_hydrogen or normalized.ris_k_cutoff_ev is not None
+            or normalized.ris_storage != "auto"):
+        raise ValueError("Minimal fit controls require ris or risp.")
+    if normalized.ris_storage not in ("auto", "packed", "stream"):
+        raise ValueError("ris_storage must be auto, packed or stream.")
     validate_memory_mb(normalized.max_memory)
 
     return ResponseKernelOptions(
@@ -90,6 +121,9 @@ def normalize_response_kernel_options(
         ris_j_fit=j_fit,  # type: ignore[arg-type]
         ris_k_fit=k_fit,  # type: ignore[arg-type]
         ris_aux_chunk_size=int(normalized.ris_aux_chunk_size),
+        ris_exclude_hydrogen=normalized.ris_exclude_hydrogen,
+        ris_k_cutoff_ev=float(cutoff) if cutoff else None,
+        ris_storage=normalized.ris_storage,
         max_memory=float(normalized.max_memory),
         integral_cache=integral_cache,
         direct_tol=float(normalized.direct_tol),
@@ -111,7 +145,7 @@ class _ResponseMemoryPlan(NamedTuple):
     ri_half_cache_bytes: int = 0
 
 
-def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=None):
+def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=None, minimal=False):
     """Count resident arrays and unavoidable complete-grid callback fields.
 
     Only shapes and metadata are inspected; no array is copied to the host.
@@ -142,7 +176,7 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=
 
     standard_hf = (isinstance(resolved_xc, SemilocalResponseFunctional)
                    or type(resolved_xc) is UnrestrictedSemilocalResponseFunctional)
-    standard_hf = standard_hf and resolved_xc.xc_spec == "hf"
+    standard_hf = minimal or (standard_hf and resolved_xc.xc_spec == "hf")
     global_hvp = False
     if resolved_xc is not None and not standard_hf:
         known_spin_local = type(resolved_xc) is UnrestrictedSemilocalResponseFunctional
@@ -167,19 +201,33 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=
     if callable(device):
         device = device()
     ri_half_bytes = 0
+    streamed_fit = False
     if ri_batch is not None:
         # Reserve the auxiliary tile independently of the Ritz basis and
         # cached orbital fields. A smaller runtime batch can use wider tiles.
         from .lowrank_response import dense_response_layout, packed_response_layout
+        from ._ris_stream import StreamedFit
 
         nocc, vectors = ri_batch
         peak_tile = 0
         seen = set()
-        for key in ("df_factors", "df_factors_lr", "response_df_factors_j", "response_df_factors_k"):
+        metadata = getattr(molecule, "response_df_metadata", None)
+        # A projected K window has its own occupied panel, even when the
+        # input AO factors are shared with J.
+        split = (minimal and isinstance(metadata, tuple) and len(metadata) == 3
+                 and metadata[2] is not None)
+        keys = ("response_df_factors_j", "response_df_factors_k")
+        if not minimal:
+            keys = ("df_factors", "df_factors_lr") + keys
+        for key in keys:
             factors = getattr(molecule, key, None)
-            if factors is None or id(factors) in seen:
+            if factors is None or (not split and id(factors) in seen):
                 continue
             seen.add(id(factors))
+            if isinstance(factors, StreamedFit):
+                streamed_fit = True
+                peak_tile = max(peak_tile, factors.workspace)
+                continue
             if getattr(factors, "ndim", 0) == 3 and factors.shape[0]:
                 # The original AO table and ordered OO, OV, VO and VV panels
                 # may coexist, including for a single full-range metric.
@@ -212,7 +260,7 @@ def _response_memory_inputs(molecule, resolved_xc, *, spin_channels=1, ri_batch=
     return dict(resident_bytes=resident, grid_vector_bytes=grid_vector,
                 packed_workspace_bytes=64_000_000 if packed else 0,
                 orbital_grid_bytes=orbital_grid_bytes, ri_half_bytes=ri_half_bytes,
-                ao_point_bytes=ao_workspace, device=device)
+                ao_point_bytes=ao_workspace, device=device, streamed_fit=streamed_fit)
 
 
 _MAX_RESPONSE_BATCH = 32
@@ -229,7 +277,7 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
                          grid_block_size=0, spin_channels=1, resident_bytes=0,
                          grid_vector_bytes=0, ao_point_bytes=0, device=None,
                          orbital_grid_bytes=0, packed_workspace_bytes=0, batch_limit=_MAX_RESPONSE_BATCH,
-                         ri_half_bytes=0):
+                         ri_half_bytes=0, streamed_fit=False):
     """Bound primary solver/AO work arrays; max_memory is decimal MB.
 
     The estimate reserves common AO state, output vectors, QR/Ritz work and
@@ -310,7 +358,13 @@ def plan_response_memory(nao, dim, nroots, dtype, max_memory,
     # room for the maximum 32-vector batch and its transpose/recomputation.
     grid_point_bytes = (itemsize * spin_channels * _grid_workspace_elements(nao) + ao_point_bytes
                         if grid_block_size else 0)
-    action_budget = max(native_fixed + per_vector + grid_point_bytes, budget // 2)
+    share = budget // 2
+    if rpa and streamed_fit:
+        # The integral panels were charged in resident_bytes. Trade vector
+        # batching for room to expand a full block of paired Ritz vectors.
+        target = min(width, 2 * (nroots + 2))
+        share = min(share, budget - fixed - basis_bytes(target))
+    action_budget = max(native_fixed + per_vector + grid_point_bytes, share)
     action_available = action_budget - native_fixed
     # Packed gather scratch is separate from cached MO fields and AO/grid
     # batches. Reserve it once, then plan those consumers from the remainder.

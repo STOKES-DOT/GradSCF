@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any
+from math import isfinite
+from typing import Any, Iterable
 
 
 _BOHR_PER_ANGSTROM = 1.8897259885789
@@ -58,12 +59,6 @@ def minimal_ris_auxbasis_for_mol(
 ) -> dict[str, list[list[Any]]]:
     """Return a PySCF-compatible minimal auxiliary basis for TDDFT-RIS factors."""
 
-    fit = str(fitting_basis).lower()
-    if fit not in _RIS_FITS:
-        raise ValueError(f"fitting_basis must be one of {{'s', 'sp', 'spd'}}, got {fit!r}.")
-    if float(theta) <= 0.0:
-        raise ValueError("theta must be positive.")
-
     basis_keys = tuple(getattr(mol, "_basis", {}).keys())
     if not basis_keys:
         atom_symbol = getattr(mol, "atom_symbol", None)
@@ -71,12 +66,27 @@ def minimal_ris_auxbasis_for_mol(
         basis_keys = tuple(atom_symbol(i) for i in range(natm)) if callable(atom_symbol) else ()
     if not basis_keys:
         raise ValueError("Cannot infer atom labels for RIS auxiliary basis construction.")
+    return _minimal_ris_auxbasis(basis_keys, theta=theta, fitting_basis=fitting_basis)
+
+
+def _minimal_ris_auxbasis(
+    symbols: Iterable[str], *, theta: float, fitting_basis: str, exclude_hydrogen: bool = False,
+) -> dict[str, list[list[Any]]]:
+    """Static shell specification shared by native and PySCF-style callers."""
+    fit = str(fitting_basis).lower()
+    if fit not in _RIS_FITS:
+        raise ValueError(f"fitting_basis must be one of {{'s', 'sp', 'spd'}}, got {fit!r}.")
+    if not isfinite(float(theta)) or float(theta) <= 0.0:
+        raise ValueError("theta must be positive and finite.")
 
     auxbasis: dict[str, list[list[Any]]] = {}
-    for key in basis_keys:
+    for key in dict.fromkeys(symbols):
         element = _element_from_basis_key(key)
         if element not in RIS_EXP:
             raise ValueError(f"No RIS exponent parameter is available for element {element!r}.")
+        if exclude_hydrogen and element == "H":
+            auxbasis[str(key)] = []
+            continue
         exponent = float(RIS_EXP[element]) * float(theta)
         shells: list[list[Any]] = [[0, [exponent, 1.0]]]
         if element != "H":
@@ -85,6 +95,8 @@ def minimal_ris_auxbasis_for_mol(
             if "d" in fit:
                 shells.append([2, [exponent, 1.0]])
         auxbasis[str(key)] = shells
+    if not any(auxbasis.values()):
+        raise ValueError("RIS requires at least one auxiliary center after hydrogen exclusion.")
     return auxbasis
 
 

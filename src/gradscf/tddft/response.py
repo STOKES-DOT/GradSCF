@@ -1077,6 +1077,10 @@ def _fixed_native_direct(molecule, mode):
 
 
 def _require_nonempty_factor(value: Any, *, name: str, mode_hint: str) -> Array:
+    from ._ris_stream import StreamedFit
+
+    if isinstance(value, StreamedFit):
+        return value
     if value is None or int(jnp.asarray(value).size) == 0:
         raise ValueError(f"{name} is required. Build the reference with {mode_hint}.")
     return value
@@ -1097,6 +1101,33 @@ def _restricted_lowrank_response_action_for_options(
     mode = response_kernel_options.two_electron_mode
     if mode == "direct":
         return None
+
+    if response_kernel_options.minimal:
+        # An RSH parent can also hold standard SCF DF factors. Only a
+        # response-specific fit of the combined interaction belongs here.
+        metadata = getattr(molecule, "response_df_metadata", None)
+        rsh = getattr(molecule, "range_separated_coefficients", None)
+        window = None
+        if isinstance(metadata, tuple) and len(metadata) == 3:
+            signature, coefficients, window = metadata
+            if signature != response_kernel_options.ris_signature or coefficients != rsh:
+                raise ValueError("RIS factors do not match the requested response fit.")
+        elif rsh is not None or response_kernel_options.ris_k_cutoff_ev is not None:
+            raise ValueError("RIS range separation and K truncation require a prepared response fit.")
+        j = _require_nonempty_factor(getattr(molecule, "response_df_factors_j", None),
+            name="molecule.response_df_factors_j", mode_hint='response_df_mode="ris"')
+        k = None
+        if include_exchange:
+            k = _require_nonempty_factor(getattr(molecule, "response_df_factors_k", None),
+                name="molecule.response_df_factors_k", mode_hint='response_df_mode="ris"')
+            if (rsh is None and response_kernel_options.ris_j_fit == response_kernel_options.ris_k_fit
+                    and isinstance(metadata, tuple) and len(metadata) == 3):
+                # A common numerical factor may re-enter a jitted driver as two leaves.
+                k = j
+        return build_restricted_lowrank_mo_response_action(
+            j, k, orbo, orbv, hybrid_fraction, include_exchange=include_exchange,
+            dtype=dtype, cache_half=cache_half, need_b_terms=need_b_terms,
+            aux_chunk_size=response_kernel_options.ris_aux_chunk_size, exchange_window=window)
 
     df_factors = getattr(molecule, "df_factors", None)
     factors_lr = getattr(molecule, "df_factors_lr", None)
@@ -1138,34 +1169,6 @@ def _restricted_lowrank_response_action_for_options(
             dtype=dtype, cache_half=cache_half,
         )
 
-    if mode == "ris":
-        if need_b_terms:
-            raise NotImplementedError(
-                "RIS response_two_electron_mode is currently implemented for restricted "
-                "TDA only; full Casida TDDFT still requires the RIS (ib|ja) B-term path."
-            )
-        j_factors = _require_nonempty_factor(
-            getattr(molecule, "response_df_factors_j", None),
-            name="molecule.response_df_factors_j",
-            mode_hint='response_df_mode="ris"',
-        )
-        k_factors = None
-        if include_exchange:
-            k_factors = _require_nonempty_factor(
-                getattr(molecule, "response_df_factors_k", None),
-                name="molecule.response_df_factors_k",
-                mode_hint='response_df_mode="ris"',
-            )
-        return build_restricted_lowrank_mo_response_action(
-            j_factors,
-            k_factors,
-            orbo,
-            orbv,
-            hybrid_fraction,
-            include_exchange=include_exchange,
-            dtype=dtype,
-        )
-
     raise ValueError(f"Unsupported response two-electron mode {mode!r}.")
 
 
@@ -1184,6 +1187,9 @@ def _build_restricted_response_operator_data(
         response_kernel_options,
         default_max_memory=getattr(molecule, "max_memory", DEFAULT_MAX_MEMORY_MB))
     resolved_xc = _resolve_xc_functional(molecule, xc_functional, xc_params)
+    minimal = response_options.minimal
+    if minimal and not singlet:
+        raise NotImplementedError("Restricted RIS and RISP currently support singlets only.")
     if not singlet and getattr(resolved_xc, "xc_spec", None) != "hf":
         raise NotImplementedError("The triplet AO response option currently requires HF.")
     rsh = _restricted_rsh_coefficients(molecule)
@@ -1193,7 +1199,8 @@ def _build_restricted_response_operator_data(
             raise ValueError("A full RSH reference requires a matching complete response functional.")
         from gradscf.scf.rsh import response_rsh_coefficients
         response_rsh_coefficients(molecule, xc_spec=getattr(resolved_xc, "xc_spec", None))
-        _validate_restricted_rsh_mode(molecule, response_options.two_electron_mode)
+        if not minimal:
+            _validate_restricted_rsh_mode(molecule, response_options.two_electron_mode)
     _raise_if_strict_local_hf_response(resolved_xc)
     weights = jnp.asarray(molecule.grid.weights)
     orbo, orbv, delta_eps, _ = _restricted_orbital_data(
@@ -1231,14 +1238,25 @@ def _build_restricted_response_operator_data(
                        else response_options.integral_cache,
         direct_workers=response_options.direct_workers, direct_tol=response_options.direct_tol,
         grid_block_size=(response_options.grid_block_size
-                         if resolved_xc is not None and not standard_hf else 0),
+                         if not minimal and resolved_xc is not None and not standard_hf else 0),
         **_response_memory_inputs(
-            molecule, resolved_xc, ri_batch=(orbo.shape[1], 64 if need_b_terms else 32)
-            if response_options.two_electron_mode in {"auto", "df", "ris"} else None),
+            molecule, resolved_xc, minimal=minimal, ri_batch=(orbo.shape[1], 64 if need_b_terms else 32)
+            if minimal or response_options.two_electron_mode in {"auto", "df"} else None),
     )
     molecule = _response_grid_view(molecule, memory_plan.grid_block_size,
         native_private_output_bytes=memory_plan.native_private_output_bytes)
-    if standard_hf:
+    if minimal:
+        # Omit the explicit semilocal kernel. The parent KS state still
+        # depends on the full functional, including its orbital response.
+        if rsh is not None:
+            hybrid_fraction = 1.0 if any(rsh[1:]) else 0.0
+        elif resolved_xc is None:
+            hybrid_fraction = getattr(molecule, "exact_exchange_fraction", 0.0)
+        else:
+            hybrid_fraction = getattr(resolved_xc, "exact_exchange_fraction", 0.0)
+            if not isinstance(hybrid_fraction, (int, float, np.number)):
+                hybrid_fraction = _strict_hybrid_fraction(resolved_xc, molecule, None)
+    elif standard_hf:
         # HF has no quadrature contribution. Even a zero local kernel would
         # otherwise construct a useless grid-by-occupied-by-virtual tensor.
         hybrid_fraction = resolved_xc.exact_exchange_fraction
@@ -1358,7 +1376,7 @@ def _build_restricted_response_operator_data(
                 nonlocal_xc_b_action_fn = pair_nonlocal_b_action
 
     include_exchange = _needs_exchange_terms(hybrid_fraction)
-    use_ri = rsh is None or getattr(molecule, "df_factors_lr", None) is not None
+    use_ri = minimal or rsh is None or getattr(molecule, "df_factors_lr", None) is not None
     ao_mo_response_action_fn = None if not use_ri or not singlet else _restricted_lowrank_response_action_for_options(
         molecule,
         orbo,
@@ -1543,6 +1561,7 @@ def build_restricted_tda_operator(
     occupation_tolerance: float = 1e-8,
     response_kernel_options: ResponseKernelOptions | dict[str, Any] | None = None,
     singlet: bool = True,
+    _memory_plan=None,
 ):
     data = _build_restricted_response_operator_data(
         molecule,
@@ -1552,6 +1571,7 @@ def build_restricted_tda_operator(
         need_b_terms=False,
         response_kernel_options=response_kernel_options,
         singlet=singlet,
+        _memory_plan=_memory_plan,
     )
     delta_eps = data.delta_eps
     nocc, nvir = delta_eps.shape

@@ -49,7 +49,7 @@ def _exchange_back(right, product):
     return jax.lax.platform_dependent(cuda=grouped, default=direct)
 
 
-def _dense_exchange(left, right, values, *, pair=False):
+def _dense_exchange(left, right, values, *, pair=False, aux_chunk_size=None):
     """Contract OO/VV against X or OV/VO against X.T without forming ijab."""
     from ..integrals.molecular.jk import _sum_df_tiles
 
@@ -75,6 +75,8 @@ def _dense_exchange(left, right, values, *, pair=False):
     q, nocc, _ = left.shape
     nvir = right.shape[1]
     width, _ = dense_response_layout(q, nocc + nvir, nocc, len(values), values.dtype.itemsize)
+    if aux_chunk_size is not None:
+        width = min(width, aux_chunk_size)
 
     def reduce(limit):
         if limit == q:
@@ -90,6 +92,25 @@ def _dense_exchange(left, right, values, *, pair=False):
 
 def _swap_rows(values):
     return jnp.concatenate(jnp.split(values, 2)[::-1], axis=0)
+
+
+def _mo_coulomb(vo, ov, values, aux_chunk_size, *, pair=False, bottom_density=False,
+                bottom_projection=False):
+    """Both factor orientations use the (Q,i,a) layout."""
+    from ..integrals.molecular.jk import _sum_df_tiles
+
+    def contract(forward, reverse):
+        left = reverse if bottom_density else forward
+        right = reverse if bottom_projection else forward
+        rho = jnp.einsum("Qia,nia->nQ", left, values, precision=Precision.HIGHEST)
+        if pair:
+            rho += _swap_rows(jnp.einsum("Qia,nia->nQ", reverse, values,
+                                         precision=Precision.HIGHEST))
+        return 2 * jnp.einsum("Qia,nQ->nia", right, rho, precision=Precision.HIGHEST)
+
+    if aux_chunk_size is None or len(vo) <= aux_chunk_size:
+        return contract(vo, ov)
+    return _sum_df_tiles(vo, aux_chunk_size, jnp.zeros_like(values), contract, companion=ov)
 
 
 def _packed_exchange_a(b, oo, t):
@@ -130,7 +151,7 @@ def packed_response_layout(naux, nao, nocc, nvec, itemsize):
     return min(limit, budget // row), min(limit * peak, max(peak, _RI_TILE_BYTES))
 
 
-def _packed_action(factors, co, cv, alpha, coulomb, exchange, cache_half):
+def _packed_action(factors, co, cv, alpha, coulomb, exchange, cache_half, aux_chunk_size):
     """Apply symmetric RI factors in a mixed occupied/AO representation.
 
     T = X Cv.T, L = B Co and O = Co.T L. The two exchange terms in AO
@@ -143,6 +164,11 @@ def _packed_action(factors, co, cv, alpha, coulomb, exchange, cache_half):
     nao, no = co.shape
     q = factors.shape[0]
     precision = Precision.HIGHEST
+
+    def tile_size(count):
+        width, _ = packed_response_layout(q, nao, no, count, factors.dtype.itemsize)
+        return min(width, aux_chunk_size) if aux_chunk_size is not None else width
+
     cached = None
     if cache_half and q:
         # Local to this response and this metric. The checkpoint keeps
@@ -151,8 +177,7 @@ def _packed_action(factors, co, cv, alpha, coulomb, exchange, cache_half):
             left = jnp.matmul(unpack_factors(row[None], nao)[0], co, precision=precision)
             return left if exchange else jnp.matmul(left.T, cv, precision=precision)
 
-        width, _ = packed_response_layout(q, nao, no, 1, factors.dtype.itemsize)
-        cached = jax.lax.map(jax.checkpoint(project), factors, batch_size=width)
+        cached = jax.lax.map(jax.checkpoint(project), factors, batch_size=tile_size(1))
 
     def apply(x, bottom_density=False, bottom_projection=False, *, y=None):
         pair = y is not None
@@ -160,8 +185,7 @@ def _packed_action(factors, co, cv, alpha, coulomb, exchange, cache_half):
             j = apply(x + y)
             return j, j
         if cached is not None and not exchange:
-            rho = jnp.einsum("Qia,nia->nQ", cached, x, precision=precision)
-            return 2 * jnp.einsum("Qia,nQ->nia", cached, rho, precision=precision)
+            return _mo_coulomb(cached, cached, x, aux_chunk_size)
         values = jnp.concatenate((x, y), axis=0) if pair else x
         t = jnp.matmul(values, cv.T, precision=precision)
         if not q:
@@ -196,8 +220,7 @@ def _packed_action(factors, co, cv, alpha, coulomb, exchange, cache_half):
                 result -= alpha * k
             return result
 
-        width, _ = packed_response_layout(q, nao, no, len(t), t.dtype.itemsize)
-        ao = _sum_df_tiles(factors, width, jnp.zeros_like(t), contract, companion=cached)
+        ao = _sum_df_tiles(factors, tile_size(len(t)), jnp.zeros_like(t), contract, companion=cached)
         out = jnp.matmul(ao, cv, precision=precision)
         return (out[:len(x)], out[len(x):]) if pair else out
 
@@ -216,35 +239,67 @@ def build_restricted_lowrank_mo_response_action(
     lr_factors: Array | None = None,
     lr_correction: float = 0.,
     cache_half: bool = False,
+    aux_chunk_size: int | None = None,
+    need_b_terms: bool = True,
+    exchange_window: tuple[int, int] | None = None,
 ) -> Callable[..., Array]:
     """Build a restricted low-rank two-electron response action.
 
     The same contraction covers full DF and RIS.  DF passes the same factor tensor
     for J and K, while RIS can pass separate minimal auxiliary factors for each
-    term.
+    term. A static (occupied, virtual) exchange window projects K on both
+    sides onto the last occupied and first virtual columns. J always acts
+    on the full transition space. A TDA-only K table needs just OO and VV.
     """
+
+    from ._ris_stream import StreamedFit, streamed_action
 
     if include_exchange and k_factors is None:
         raise ValueError("K low-rank factors are required for hybrid response.")
     orbo = jnp.asarray(orbo, dtype=dtype)
     orbv = jnp.asarray(orbv, dtype=dtype)
     nocc, nvir = orbo.shape[1], orbv.shape[1]
+    if aux_chunk_size is not None and (type(aux_chunk_size) is not int or aux_chunk_size < 1):
+        raise ValueError("aux_chunk_size must be a positive integer")
+    if exchange_window is not None:
+        if (not isinstance(exchange_window, tuple) or len(exchange_window) != 2
+                or any(type(c) is not int or not 1 <= c <= n
+                       for c, n in zip(exchange_window, (nocc, nvir)))):
+            raise ValueError("exchange_window must give positive occupied and virtual counts within the MO space")
+        if exchange_window == (nocc, nvir):
+            exchange_window = None
+        else:
+            no, nv = exchange_window
+            active = (slice(None), slice(-no, None), slice(None, nv))
 
     def prepare(factors, coulomb, exchange, fraction=hybrid_fraction):
+        co, cv = orbo, orbv
+        if exchange and exchange_window is not None:
+            co, cv = orbo[:, -no:], orbv[:, :nv]
         alpha = jnp.asarray(fraction, dtype=dtype)
+        if isinstance(factors, StreamedFit):
+            if factors.orbital.nao != co.shape[0]:
+                raise ValueError("Streamed fit and orbital dimensions differ")
+            return streamed_action(factors, co, cv, alpha, exchange=exchange)
         source = jnp.asarray(factors, dtype=dtype)
         if source.ndim == 2:
             if source.shape[1] != orbo.shape[0] * (orbo.shape[0] + 1) // 2:
                 raise ValueError("Packed DF factors must match the AO dimension")
-            return _packed_action(source, orbo, orbv, alpha, coulomb, exchange, cache_half)
+            return _packed_action(source, co, cv, alpha, coulomb, exchange, cache_half,
+                                  aux_chunk_size)
 
         def panel(left, right):
+            if aux_chunk_size is not None and len(source) > aux_chunk_size:
+                def project(row):
+                    return jnp.einsum("pq,pi,qj->ij", row, left, right, precision=Precision.HIGHEST)
+                return jax.lax.map(jax.checkpoint(project), source, batch_size=aux_chunk_size)
             return jnp.einsum("Qpq,pi,qj->Qij", source, left, right, precision=Precision.HIGHEST)
 
         # Dense factors can be ordered. Preserve the two independent orientations.
-        ov, vo = panel(orbo, orbv), panel(orbv, orbo)
+        if coulomb or need_b_terms:
+            ov, vo = panel(co, cv), panel(cv, co)
         if exchange:
-            oo, vv = panel(orbo, orbo), panel(orbv, orbv)
+            oo, vv = panel(co, co), panel(cv, cv)
 
         def apply(x, bottom_density=False, bottom_projection=False, *, y=None):
             pair = y is not None
@@ -252,24 +307,19 @@ def build_restricted_lowrank_mo_response_action(
             same = bottom_density == bottom_projection
             out = jnp.zeros_like(values)
             if coulomb:
-                left = ov if bottom_density else vo.swapaxes(1, 2)
-                right = ov if bottom_projection else vo.swapaxes(1, 2)
-                rho = jnp.einsum("Qia,nia->nQ", left, values, precision=Precision.HIGHEST)
-                if pair:
-                    # Combine A and B charges before the common VO projection.
-                    rho += _swap_rows(jnp.einsum("Qia,nia->nQ", ov, values,
-                                                 precision=Precision.HIGHEST))
-                out = 2 * jnp.einsum("Qia,nQ->nia", right, rho, precision=Precision.HIGHEST)
+                out = _mo_coulomb(vo.swapaxes(1, 2), ov, values, aux_chunk_size, pair=pair,
+                                  bottom_density=bottom_density, bottom_projection=bottom_projection)
             if exchange and (pair or same):
-                out -= alpha * _dense_exchange(oo, vv, values, pair=pair)
+                out -= alpha * _dense_exchange(oo, vv, values, pair=pair, aux_chunk_size=aux_chunk_size)
             if exchange and (pair or not same):
-                k = _dense_exchange(ov, vo, values.swapaxes(1, 2), pair=pair)
+                k = _dense_exchange(ov, vo, values.swapaxes(1, 2), pair=pair, aux_chunk_size=aux_chunk_size)
                 out -= alpha * (_swap_rows(k) if pair else k)
             return (out[:len(x)], out[len(x):]) if pair else out
 
         return apply
 
-    shared = include_exchange and j_factors is k_factors
+    shared = (include_exchange and j_factors is k_factors and exchange_window is None
+              and not isinstance(j_factors, StreamedFit))
     primary = prepare(j_factors, True, shared)
     secondary = None
     if lr_factors is not None and lr_correction != 0.:
@@ -279,21 +329,24 @@ def build_restricted_lowrank_mo_response_action(
     elif include_exchange and not shared:
         secondary = prepare(k_factors, False, True)
 
+    def apply(x, bottom_density=False, bottom_projection=False, *, y=None):
+        out = primary(x, bottom_density, bottom_projection, y=y)
+        if secondary is None:
+            return out
+        if exchange_window is None:
+            k = secondary(x, bottom_density, bottom_projection, y=y)
+            return jax.tree.map(jnp.add, out, k)
+        k = secondary(x[active], bottom_density, bottom_projection,
+                      y=None if y is None else y[active])
+        return jax.tree.map(lambda j, v: j.at[active].add(v), out, k)
+
     def action(values: Array, *, bottom_density: bool, bottom_projection: bool) -> Array:
+        if not need_b_terms and bottom_density != bottom_projection:
+            raise ValueError("A TDA-only action does not include B terms")
         source = jnp.asarray(values, dtype=dtype)
         x = source.reshape(-1, nocc, nvir)
-        out = primary(x, bottom_density, bottom_projection)
-        if secondary is not None:
-            out = out + secondary(x, bottom_density, bottom_projection)
-        return out.reshape(source.shape)
+        return apply(x, bottom_density, bottom_projection).reshape(source.shape)
 
-    def pair(x, y):
-        x, y = jnp.asarray(x, dtype=dtype), jnp.asarray(y, dtype=dtype)
-        a, b = primary(x, y=y)
-        if secondary is not None:
-            ka, kb = secondary(x, y=y)
-            a, b = a + ka, b + kb
-        return a, b
-
-    action.pair = pair
+    if need_b_terms:
+        action.pair = lambda x, y: apply(jnp.asarray(x, dtype=dtype), y=jnp.asarray(y, dtype=dtype))
     return action
