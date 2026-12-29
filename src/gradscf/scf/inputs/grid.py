@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 from gradscf._memory import (
-    DEFAULT_MAX_MEMORY_MB, array_storage_bytes, validate_memory_mb, workspace_bytes,
+    DEFAULT_MAX_MEMORY_MB, array_storage_bytes, is_large_ao, validate_memory_mb, workspace_bytes,
     _requested_workspace_bytes, validate_reserved_bytes,
 )
 from gradscf.integrals.basis import CartesianBasis
@@ -100,12 +100,21 @@ def _grid_ao_input_cache_key(
     return physical, execution
 
 
-def _grid_resident_bytes(basis, coords, weights, *arrays, scf_max_cycle,
+def _grid_resident_bytes(basis, coords, weights, ao_transform=None, *arrays, scf_max_cycle,
                          scf_history_matrices=2, fixed_workspace_bytes=0):
-    # The eager scan result can retain both density and orbital histories.
-    # Reserve those as well as SCF/DIIS matrices before allocating AO work.
     itemsize = max(8, np.dtype(coords.dtype).itemsize)
-    matrices = (24 + int(scf_history_matrices) * int(scf_max_cycle)) * basis.nao**2 * itemsize
+    nao = basis.nao if ao_transform is None else ao_transform.shape[1]
+    if not coords.shape[0] and arrays:
+        # Grid-free spherical HF carries its physical dimension in the empty AO payload.
+        nao = arrays[0].shape[-1]
+    # The built-in scans retain a fixed DIIS ring and scalar histories.
+    # Mirror the 32-matrix solver reserve per spin layout (two independent
+    # spins or a complex 2N spinor), plus eight spatial input/scratch matrices.
+    layout = {2: 1, 6: 2, 48: 8}.get(scf_history_matrices)
+    if is_large_ao(nao) and layout is not None:
+        matrices = ((32 * layout + 8) * nao**2 + 5 * int(scf_max_cycle)) * itemsize
+    else:
+        matrices = (24 + int(scf_history_matrices) * int(scf_max_cycle)) * basis.nao**2 * itemsize
     if (isinstance(fixed_workspace_bytes, bool)
             or not isinstance(fixed_workspace_bytes, Integral) or fixed_workspace_bytes < 0):
         raise ValueError("fixed_workspace_bytes must be a nonnegative integer.")
@@ -119,7 +128,7 @@ def _grid_resident_bytes(basis, coords, weights, *arrays, scf_max_cycle,
     return matrices + fixed_workspace_bytes + array_storage_bytes(
         coords, weights, basis.ao_centers,
         basis.ao_exponents_padded, basis.ao_coefficients_padded,
-        *arrays, *cached_arrays,
+        ao_transform, *arrays, *cached_arrays,
     )
 
 
@@ -158,13 +167,21 @@ def _streamed_grid(basis, coords, weights, *, needs_ao_laplacian,
         return None
     if grid_max_memory is not None:
         available = min(available, int(grid_max_memory * 1e6))
-    if grid_block_size == 0 and full_workspace <= available and not _keep_streamed:
+    nao = basis.nao if ao_transform is None else ao_transform.shape[1]
+    large_auto = grid_block_size == 0 and is_large_ao(nao)
+    if large_auto:
+        # Limit one AO/gradient tile to the size of a spatial matrix. Use
+        # the regular device, primitive and alignment limits below as well.
+        points = max(1, nao // (5 if needs_ao_laplacian else 4))
+        available = min(available, points * point_bytes)
+    elif grid_block_size == 0 and full_workspace <= available and not _keep_streamed:
         return None
     block = ao_block_size(basis, deriv=deriv, max_memory=available / 1e6,
                           requested=max(0, grid_block_size), device=device, ao_transform=ao_transform)
     if grid_block_size == 0:
         block = min(block, int(coords.shape[0]))
-    adaptive = grid_block_size == 0 and grid_max_memory is None
+    # A large automatic grid must stay streamed in prepare_scf_grid, too.
+    adaptive = grid_block_size == 0 and grid_max_memory is None and not large_auto
     if _existing_provider is None:
         return AOGrid.from_basis(basis, coords, weights, block_size=block, adaptive=adaptive,
                                  ao_transform=ao_transform,

@@ -211,6 +211,17 @@ class _BaseTD:
 
     def _restricted_solver_kwargs(self, molecule: Any) -> dict[str, Any]:
         kwargs = self._common_solver_kwargs(molecule)
+        options = self._response_options()
+        if options.minimal:
+            from ..scf.facade import RKS
+            from .ris import _prepare_reference
+
+            if isinstance(self.mf, RKS):
+                with self.mf._preparation_inputs(self.mf._spec()) as (spec, mol, _):
+                    kwargs["molecule"] = _prepare_reference(
+                        molecule, spec, mol.basis, cart=mol.cart, options=options,
+                        integral_device=self.mf.execution_plan.integral_device,
+                        functional=kwargs["xc_functional"])
         kwargs.update(
             {
                 "matrix_eps": self.matrix_eps,
@@ -221,7 +232,7 @@ class _BaseTD:
                 "tda_gradient_mode": self.tda_gradient_mode,
                 "eigenvector_adjoint_tol": self.eigenvector_adjoint_tol,
                 "eigenvector_adjoint_max_iter": self.eigenvector_adjoint_max_iter,
-                "response_kernel_options": self._response_options(),
+                "response_kernel_options": options,
             }
         )
         return kwargs

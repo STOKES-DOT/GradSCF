@@ -4,13 +4,14 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array
 from collections.abc import Callable
+from .._gram import _gram, _matmul
+from ..types import DavidsonSpace, _check_recycle_size
 from ._workload import _workload_reporter
 
 def _symmetrize(matrix):
     return 0.5 * (matrix + matrix.T.conj())
 
 
-_MATMUL_PRECISION = jax.lax.Precision.HIGHEST
 _DEFAULT_MATMUL_PRECISION = "highest"
 
 __all__ = []
@@ -58,31 +59,6 @@ def _all_roots_converged(
     if valid is not None:
         converged = converged & valid
     return jnp.all(converged)
-
-
-def _matmul(lhs: Array, rhs: Array) -> Array:
-    return jnp.matmul(lhs, rhs, precision=_MATMUL_PRECISION)
-
-
-def _gram(x: Array, y: Array) -> Array:
-    """Compute X†Y with parallel row reductions for tall real FP64 blocks.
-
-    One small output tile can leave a long reduction on one GPU block.
-    Split the contracted axis instead. The partial Grams take at most
-    half the storage of X, and the last incomplete tile needs no padding.
-    """
-    n, m = x.shape
-    k = y.shape[1]
-    if n < 1024 or not 2 <= k <= 64 or m > 64 or x.dtype != jnp.float64:
-        return _matmul(x.T.conj(), y)
-    size = 128
-    stop = n - n % size
-    left = x[:stop].reshape(-1, size, m)
-    right = y[:stop].reshape(-1, size, k)
-    gram = jnp.sum(_matmul(left.swapaxes(1, 2), right), axis=0)
-    if stop < n:
-        gram = gram + _matmul(x[stop:].T, y[stop:])
-    return gram
 
 
 def _restart_qr_is_stable(r: Array) -> Array:
@@ -188,6 +164,20 @@ def _run_davidson(step, initial, max_iter, *, early_exit):
                    *jax.tree.map(jax.lax.stop_gradient, parameters))
 
 
+def _search_space(vectors, images, count, limit):
+    """Collect the newest columns of the packed active prefix with their actions."""
+    # Slice each RPA block before stacking to avoid a full doubled workspace.
+    index = count - 1 - jnp.arange(min(limit, vectors[0].shape[1]))
+    slots = jnp.maximum(index, 0)
+
+    def select(blocks):
+        return jnp.concatenate([jax.lax.stop_gradient(b)[:, slots] for b in blocks], axis=0)
+
+    v, av = select(vectors), select(images)
+    active = (index >= 0) & jnp.all(jnp.isfinite(v) & jnp.isfinite(av), axis=0)
+    return DavidsonSpace(jnp.where(active, v, 0), jnp.where(active, av, 0), active)
+
+
 def _davidson_lowest_symmetric(
     matrix_or_matvec: Array | Callable[[Array], Array],
     *,
@@ -206,10 +196,11 @@ def _davidson_lowest_symmetric(
     preconditioner_level_shift: float = 0.0,
     orth_eps: float = 1e-10,
     return_basis: bool = False,
+    recycle_size: int = 0,
     workload_callback: Callable[[dict], None] | None = None,
     _progress=None,
     _early_exit=False,
-) -> tuple[Array, Array, Array]:
+) -> tuple[Array, Array, Array] | tuple[Array, Array, Array, DavidsonSpace]:
     """Approximate the lowest eigenpairs of a Hermitian matrix with Davidson.
 
     ``workload_callback`` opts into runtime action and iteration records.
@@ -217,8 +208,10 @@ def _davidson_lowest_symmetric(
     clean timing. A restart that reuses cached operator images records a
     ``reuse`` event with zero applied columns. Records contain scalar metadata
     and the requested roots' residual norms, never physical vectors.
+    Positive ``recycle_size`` appends stopped search vectors and their images.
     """
 
+    _check_recycle_size(recycle_size)
     index_dtype = jnp.asarray(0).dtype
 
     apply, diag, dim, dtype = _resolve_symmetric_linear_operator(
@@ -227,11 +220,9 @@ def _davidson_lowest_symmetric(
         diag=diag,
     )
     if dim == 0:
-        return (
-            jnp.zeros((0,), dtype=dtype),
-            jnp.zeros((0, 0), dtype=dtype),
-            jnp.asarray(True),
-        )
+        empty = jnp.zeros((0, 0), dtype=dtype)
+        result = (jnp.zeros((0,), dtype=dtype), empty, jnp.asarray(True))
+        return (*result, DavidsonSpace(empty, empty, jnp.zeros(0, bool))) if recycle_size else result
 
     nroots = max(1, min(int(nroots), dim))
     max_subspace = _davidson_max_subspace(nroots, dim, max_subspace)
@@ -746,6 +737,7 @@ def _davidson_lowest_symmetric(
         converged,
         _done,
     ) = final_state
-    if return_basis:
-        return _basis, _abasis, _active_mask
-    return best_theta, best_vecs, converged
+    result = (_basis, _abasis, _active_mask) if return_basis else (best_theta, best_vecs, converged)
+    if recycle_size:
+        return (*result, _search_space((_basis,), (_abasis,), _basis_dim, recycle_size))
+    return result

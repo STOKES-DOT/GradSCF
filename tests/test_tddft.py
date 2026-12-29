@@ -403,7 +403,8 @@ def test_df_hybrid_response_uses_factorized_mo_action(monkeypatch):
     assert jnp.allclose(df_b, full_b, atol=1e-10)
 
 
-def test_explicit_ris_tda_uses_response_jk_factors_and_rejects_full_tddft():
+@pytest.mark.parametrize("mode", ["ris", "risp"])
+def test_minimal_tda_and_tddft_use_separate_fits_and_omit_fxc(mode):
     nmo = 4
     naux_j = 2
     naux_k = 3
@@ -430,8 +431,8 @@ def test_explicit_ris_tda_uses_response_jk_factors_and_rejects_full_tddft():
     molecule.response_df_factors_j = j_factors
     molecule.response_df_factors_k = k_factors
     xc = _ToyAdiabaticFunctional(
-        name="hybrid_only",
-        energy_density_fn=lambda rho: jnp.zeros_like(rho),
+        name="hybrid_with_nonzero_kernel",
+        energy_density_fn=lambda rho: 0.3 * rho**2,
         exact_exchange_fraction=0.25,
     )
 
@@ -450,15 +451,16 @@ def test_explicit_ris_tda_uses_response_jk_factors_and_rejects_full_tddft():
     tda_vind, _, _ = build_restricted_tda_operator(
         molecule,
         xc,
-        response_kernel_options={"two_electron_mode": "ris"},
+        response_kernel_options={"two_electron_mode": mode},
     )
-    with pytest.raises(NotImplementedError, match="RIS.*full Casida"):
-        response_module.build_restricted_tdhf_operator(
-            molecule,
-            xc,
-            response_kernel_options={"two_electron_mode": "ris"},
-        )
-
+    full = response_module.build_restricted_tdhf_operator(
+        molecule, xc, response_kernel_options={"two_electron_mode": mode})
+    a, b = _tdhf_operator_matrices(full, 4)
+    k_ov = jnp.einsum("Qpq,pi,qa->Qia", k_factors, orbo, orbv)
+    expected_b = (2 * eri_ovov_j - .25 * jnp.einsum("Qib,Qja->iajb", k_ov, k_ov)).reshape(4, 4)
+    assert full.memory_plan.grid_block_size == 0
+    assert jnp.allclose(a, expected_a, atol=1e-10, rtol=0.)
+    assert jnp.allclose(b, expected_b, atol=1e-10, rtol=0.)
     assert jnp.allclose(_operator_matrix(tda_vind, 4), expected_a, atol=1e-10)
 
 
@@ -941,17 +943,11 @@ def test_jitted_strict_gga_tda_does_not_cache_transition_feature_tracer():
 
 def test_jitted_semilocal_response_does_not_cache_traced_tensor(monkeypatch):
     semilocal_response_module._GRID_RESPONSE_TENSOR_CACHE.clear()
-    monkeypatch.setattr(semilocal_response_module, "hybrid_coeff", lambda _spec: 0.0)
-    monkeypatch.setattr(semilocal_response_module, "xc_type", lambda _spec: "LDA")
 
     def fake_grid_response_variables(molecule, *, feature_kind):
         del feature_kind
         rho = jnp.sum(jnp.asarray(molecule.ao), axis=1)
         return rho, None, None, None
-
-    def fake_eval_xc_response_tensor(_spec, rho, *, grad=None, tau=None):
-        del grad, tau
-        return None, rho[None, None, :]
 
     monkeypatch.setattr(
         semilocal_response_module,
@@ -960,11 +956,11 @@ def test_jitted_semilocal_response_does_not_cache_traced_tensor(monkeypatch):
     )
     monkeypatch.setattr(
         semilocal_response_module,
-        "eval_xc_response_tensor",
-        fake_eval_xc_response_tensor,
+        "restricted_kernels",
+        lambda spec, kind: (None, lambda fields: fields[:, None, :]),
     )
     molecule = _make_toy_molecule()
-    xc = semilocal_response_module.SemilocalResponseFunctional("toy")
+    xc = semilocal_response_module.SemilocalResponseFunctional("lda")
 
     def evaluate(scale):
         traced_molecule = replace(molecule, ao=molecule.ao * scale)

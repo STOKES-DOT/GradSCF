@@ -5,7 +5,6 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import jax
-import jax.dlpack as jdlpack
 import jax.numpy as jnp
 import numpy as np
 from ase.data import chemical_symbols
@@ -380,24 +379,18 @@ class LAMMPS_MLIAP_MACE(MLIAPUnified):
         data.energy = float(per_atom.sum())
         pair_forces_arr = jnp.asarray(pair_forces)
         if self.device.platform in {'cuda', 'gpu'}:
-            try:
-                import cupy as cp  # type: ignore[import-untyped]
-
-                dlpack = jdlpack.to_dlpack(pair_forces_arr)
-                cupy_forces = cp.fromDlpack(dlpack)
-                if cupy_forces.dtype != cp.float64:
-                    cupy_forces = cupy_forces.astype(cp.float64, copy=False)
-                data.update_pair_forces_gpu(cupy_forces)
-                return
-            except ImportError:  # pragma: no cover - optional dependency
-                logging.warning(
-                    'CuPy not available on CUDA platform; falling back to host transfer.'
-                )
-            except Exception as exc:  # pragma: no cover - defensive
-                logging.warning(
-                    'Failed to share pair forces via DLPack (%s); falling back to host transfer.',
-                    exc,
-                )
+            # GradSCF patch: hand LAMMPS a ready, native CUDA buffer.
+            if jax.config.x64_enabled:
+                forces = pair_forces_arr.astype(jnp.float64).block_until_ready()
+                interface = getattr(forces, '__cuda_array_interface__', None)
+                if interface is not None and interface.get('strides') in (
+                    None, (forces.shape[-1] * forces.itemsize, forces.itemsize)
+                ):
+                    data.update_pair_forces_gpu(forces)
+                    return
+            logging.warning(
+                'JAX has no contiguous float64 CUDA force buffer. Using host transfer.'
+            )
         data.update_pair_forces_gpu(np.array(pair_forces_arr, dtype=np.float64))
 
     def _manage_profiling(self) -> None:

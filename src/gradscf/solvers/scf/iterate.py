@@ -167,6 +167,9 @@ def solve_scf(initial_state, *, evaluate, diagonalize, density_from_coeff,
             state, metrics, passed = jax.lax.cond(
                 refreshed, refresh, lambda unchanged: unchanged, (state, metrics, passed))
         observe_cycle(cfg.cycle_observer, old.cycles + 1, metrics.density_rms, metrics.gradient)
+        if cfg.density_observer is not None:
+            cycle = old.cycles + 1
+            cfg.density_observer(cycle, state.density, metrics, passed | (cycle == cfg.max_cycle))
         return old._replace(state=state, last_fock=effective, focks=focks,
             errors=errors, head=head, count=count, cycles=old.cycles+1,
             converged=passed, metrics=metrics,

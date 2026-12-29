@@ -37,7 +37,7 @@ def solve_complex(matrix_or_operator, rhs, *, config=None, inverse_diagonal=None
     real = LinearOperator((2 * n, 2 * n), rhs.real.dtype, apply, matmat=apply)
     left = transpose = None
     if inverse_diagonal is not None:
-        if config is not None and config.method != "gmres":
+        if config is not None and config.method not in {"gmres", "block_gmres"}:
             raise ValueError("Complex diagonal preconditioning requires GMRES")
         scale = jax.lax.stop_gradient(jnp.asarray(inverse_diagonal, dtype=dtype))
         if scale.shape != (n,):

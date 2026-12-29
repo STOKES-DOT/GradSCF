@@ -6,6 +6,7 @@ import jax.numpy as jnp
 from .dense import dense_vectors
 from .davidson import _davidson_lowest_symmetric, _davidson_max_subspace, _gram, _projected_eigh
 from ..memory import apply_columns
+from ..types import DavidsonSpace
 from ._workload import _workload_reporter, _tree_norm
 
 
@@ -19,6 +20,7 @@ class RitzResult(NamedTuple):
     lower_gap: object
     lower_residual: object
     residual_inf_norms: object | None
+    search: DavidsonSpace | None = None
 
 
 def _cold_start(diagonal, config, count, width, dtype):
@@ -56,9 +58,60 @@ def _recycle(cold, previous, count, *, rpa=False, canonical=0):
     return cold.at[:, -keep:].set(jnp.where(valid, x, cold[:, -keep:]))
 
 
-def davidson_start(diagonal, config, previous):
-    """Complete a short transported Ritz frame for solve_hermitian, including the guard."""
-    if previous is None or config.method == "dense":
+def _augment_search(guesses, initial_search, capacity, *, rpa=False):
+    """Append transported directions without replacing cold probes or Ritz seeds."""
+    if initial_search is None:
+        return guesses
+    search = jax.lax.stop_gradient(jnp.asarray(initial_search))
+    n = guesses.shape[0] // 2 if rpa else guesses.shape[0]
+    if (search.ndim != 2 or search.shape[0] != guesses.shape[0]
+            or not 1 <= search.shape[1] <= n):
+        raise ValueError("initial_search must contain columns in the current excitation space")
+    if jnp.iscomplexobj(search):
+        raise NotImplementedError("Davidson warm starts require real vectors")
+    start = guesses.shape[1]
+    count = min(search.shape[1], min(n, capacity) - start)
+    if count <= 0:
+        return guesses
+    search = search[:, :count].astype(guesses.dtype)
+
+    def extend(seed, extra):
+        q, _ = jnp.linalg.qr(seed, mode="reduced")
+        frame = jnp.pad(q, ((0, 0), (0, count)))
+
+        def append(i, basis):
+            v = extra[:, i]
+            for _ in range(2):
+                v = v - basis @ (basis.T @ v)
+            length = jnp.linalg.norm(v)
+
+            def fallback():
+                # A least-covered coordinate always has a nonzero projection
+                # on the complement while the frame has fewer than n columns.
+                j = jnp.argmin(jnp.sum(basis**2, axis=1))
+                cold = jax.nn.one_hot(j, n, dtype=basis.dtype) - basis @ basis[j]
+                return cold / jnp.linalg.norm(cold)
+
+            independent = jnp.isfinite(length) & (length > jnp.sqrt(jnp.finfo(v.dtype).eps))
+            column = jax.lax.cond(independent, lambda: v / length, fallback)
+            return basis.at[:, start + i].set(column)
+
+        return jax.lax.fori_loop(0, count, append, frame)[:, start:]
+
+    if rpa:
+        # Independent plus/minus sectors are required by the paired basis.
+        x, y = jnp.split(guesses, 2)
+        u, v = jnp.split(search, 2)
+        plus, minus = extend(x + y, u + v), extend(x - y, u - v)
+        extra = .5 * jnp.concatenate((plus + minus, plus - minus))
+    else:
+        extra = extend(guesses, search)
+    return jnp.concatenate((guesses, extra), axis=1)
+
+
+def davidson_start(diagonal, config, previous, *, initial_search=None):
+    """Complete transported Ritz and search columns with cold probes and a guard."""
+    if (previous is None and initial_search is None) or config.method == "dense":
         return None
     if diagonal is None:
         raise ValueError("Davidson requires an operator diagonal approximation")
@@ -66,7 +119,8 @@ def davidson_start(diagonal, config, previous):
     count = min(config.nroots + 1, n)
     width = _davidson_max_subspace(count, n, config.max_subspace)
     cold = _cold_start(diagonal, config, count, width, diagonal.dtype)
-    return _recycle(cold, previous, count)
+    guesses = cold if previous is None else _recycle(cold, previous, count)
+    return _augment_search(guesses, initial_search, width)
 
 
 def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
@@ -83,7 +137,7 @@ def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
     lower_gap, lower_residual = jnp.asarray(jnp.inf, operator.dtype), jnp.asarray(
         0.0, operator.dtype
     )
-    workload = None
+    workload = search = None
     if config.method == "dense":
         if initial_vectors is not None:
             raise ValueError("initial_vectors applies only to Davidson")
@@ -137,10 +191,13 @@ def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
             orth_eps=jnp.minimum(1e-10, 0.01 * config.atol / scale),
             positive_eig_threshold=config.value_min,
             return_basis=config.value_min is not None,
+            recycle_size=config.recycle_size,
             workload_callback=workload,
             _progress=_progress,
             _early_exit=True,
         )
+        if config.recycle_size:
+            numerical, search = numerical[:3], numerical[3]
         if config.value_min is None:
             _, x, _ = numerical
         else:
@@ -189,6 +246,6 @@ def solve_ritz(operator, config, *, initial_vectors=None, structure_valid=True,
         jax.lax.stop_gradient,
         RitzResult(
             values, x, residual, valid, present, complete, lower_gap, lower_residual,
-            residual_inf_norms,
+            residual_inf_norms, search,
         ),
     )

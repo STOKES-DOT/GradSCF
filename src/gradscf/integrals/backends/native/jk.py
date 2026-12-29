@@ -203,11 +203,13 @@ class NativeDirectBasis:
         return self.plan.topology.nao
 
     def get_jk(self, density, *, screening_threshold=0.0, workers=1,
-               with_j=True, with_k=True, omega=0., screen_density=None):
+               with_j=True, with_k=True, omega=0., screen_density=None, _rsh_mix=None):
         from ...plan import _validate_omega
 
         omega = _validate_omega(omega)
         range_options = {"omega": omega} if omega else {}
+        if _rsh_mix is not None:
+            range_options["_rsh_mix"] = _rsh_mix
         if screen_density is not None:
             range_options["screen_density"] = screen_density
         return self.plan.get_jk(
@@ -402,7 +404,7 @@ def _zero_basis_tangent(message="Direct J/K supports density AD only; basis/geom
 
 @lru_cache(maxsize=32)
 def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
-                     private_output_bytes, screened=False, integral_device="auto"):
+                     private_output_bytes, screened=False, integral_device="auto", rsh_mix=None):
     from .autodiff.common import register_cpu_product
 
     atoms = np.asarray(atoms_key, dtype=np.int32)
@@ -438,7 +440,7 @@ def _direct_operator(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k
 
     from .autodiff.libintx_jk import cuda_jk_rule
     cuda_rule = cuda_jk_rule(atoms_key, basis_key, cart, cutoff, with_j, with_k,
-                             strict=integral_device == "gpu")
+                             strict=integral_device == "gpu", rsh_mix=rsh_mix)
     register_cpu_product(primitive, apply, lambda env, d, *s: _jk_shape(d, nops),
                          cuda_rule=partial(cuda_rule, False), integral_device=integral_device)
 
@@ -579,7 +581,7 @@ def _validate_selection(with_j, with_k):
 
 def direct_jk(atm, bas, env, density, *, cart, cutoff=0.0, workers=1,
               with_j=True, with_k=True, coordinates=None, coefficients=None, exponents=None,
-              private_output_bytes=None, screen_density=None, integral_device="auto"):
+              private_output_bytes=None, screen_density=None, integral_device="auto", _rsh_mix=None):
     """Contract J/K; IntegralPlan supplies coordinates separately for geometry AD.
 
     A raw packed ENV remains a fixed-basis input. IntegralPlan supplies
@@ -592,6 +594,9 @@ def direct_jk(atm, bas, env, density, *, cart, cutoff=0.0, workers=1,
     reference. None or cutoff=0 retains the original linear operator/ABI.
     """
     _validate_selection(with_j, with_k)
+    if _rsh_mix is not None and not (integral_device == "gpu" and with_j and with_k
+                                     and coefficients is not None and len(_rsh_mix) == 2):
+        raise ValueError("Fused exchange requires the physical GPU J/K operator.")
     validate_integral_device(integral_device)
     if isinstance(workers, bool) or not isinstance(workers, Integral) or workers < 1:
         raise ValueError("workers must be a positive integer.")
@@ -644,7 +649,7 @@ def direct_jk(atm, bas, env, density, *, cart, cutoff=0.0, workers=1,
         if coordinates.shape != (len(atm), 3):
             raise ValueError("Direct J/K coordinates must contain every nuclear and basis-center atom.")
         screen = reference[0] if reference else jnp.zeros((0, n, n), dtype=env.dtype)
-        out = basis_value(*options)(env, coefficients, exponents, coordinates, real, screen)
+        out = basis_value(*options, rsh_mix=_rsh_mix)(env, coefficients, exponents, coordinates, real, screen)
     elif coordinates is None:
         out = _direct_operator(*options).bind(env, real, *reference)
     else:

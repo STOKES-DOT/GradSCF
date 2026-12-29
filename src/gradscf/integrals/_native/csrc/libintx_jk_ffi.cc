@@ -43,12 +43,12 @@ ffi::Error Schwarz(cudaStream_t stream, Matrix ao, Vector env,
       idx[0]<shells || idx[0]>ao.dimensions()[0] || idx[1]<1 || idx[1]>15 ||
       coefficients.dimensions()[0]!=idx[0] || coefficients.dimensions()[1]!=idx[1] ||
       ref[0]>max_int || ref[1]!=idx[0] || ref[2]!=idx[0] ||
-      out[0]!=shells || out[1]!=shells || out[2]!=2)
+      out[0]!=shells || out[1]!=shells || (out[2]!=2 && out[2]!=3))
     return ffi::Error::InvalidArgument("Invalid CUDA Schwarz table shape");
   return launch([&] {
     return gradscf::libintx_ffi::LaunchSchwarz(stream,ao.typed_data(),env.typed_data(),
         offsets.typed_data(),indices.typed_data(),coefficients.typed_data(),reference.typed_data(),
-        ao.dimensions()[0],env.dimensions()[0],shells,idx[0],idx[1],ref[0],max_l,output->typed_data());
+        ao.dimensions()[0],env.dimensions()[0],shells,idx[0],idx[1],ref[0],max_l,output->typed_data(),out[2]==3);
   });
 }
 
@@ -125,9 +125,10 @@ ffi::Error Slab(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
   });
 }
 
-template<bool Basis>
+template<bool Basis, bool Range=false>
 ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
     Batch density, Batch bounds, Vector tangent, ffi::Buffer<ffi::F64> vector,
+    std::optional<ffi::BufferR1<ffi::S32>> limits,
     ffi::ResultBuffer<ffi::F64> output, ffi::ResultBufferR1<ffi::F64> cache,
     int32_t with_j, int32_t with_k,
     int32_t transpose, int32_t max_l, double cutoff) {
@@ -138,21 +139,33 @@ ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
     return ffi::Error::InvalidArgument("Invalid CUDA J/K flags or cutoff");
   const int64_t n=ao.dimensions()[0], nb=density.dimensions()[0], ne=env.dimensions()[0];
   const auto b=bounds.dimensions(), v=vector.dimensions(), out=output->dimensions();
-  // The optional last row holds the active pair count for screened calls.
+  // Legacy limits follow the count in the padded pair table. Large plans
+  // pass a separate limit vector, empty for an unscreened traversal.
   const int64_t count=n*(n+1)/2;
-  const bool compact=cutoff>0. && pairs.dimensions()[0]==count+1;
+  const bool large=limits.has_value();
+  const bool padded=!large && cutoff>0. && pairs.dimensions()[0]==count+1+(count+2)/3;
+  const bool compact=padded || (cutoff>0. && pairs.dimensions()[0]==count+1);
   if (!valid_basis(ao,env,max_l) || nb<1 || nb>max_int ||
       density.dimensions()[1]!=n || density.dimensions()[2]!=n ||
+      (large && (limits->dimensions()[0]!=(cutoff>0. ? count:0) || (cutoff>0. && !compact))) ||
       (!compact && pairs.dimensions()[0]!=count) || pairs.dimensions()[1]!=3 ||
       (cutoff>0.)!=(b[0]>0) || b[0]>n || b[0]!=b[1] || b[2]!=2 ||
-      (tangent.element_count()!=0 && tangent.element_count()!=env.element_count()))
+      (!Range && tangent.element_count()!=0 && tangent.element_count()!=env.element_count()))
     return ffi::Error::InvalidArgument("Invalid CUDA J/K operands");
   const int nops=with_j+with_k;
   using gradscf::libintx_ffi::JKMode;
   const auto mode=static_cast<JKMode>(transpose);
   const bool density_pull=mode==JKMode::DensityPull;
   const bool pull=mode==JKMode::GeometryPull || mode==JKMode::CoefficientPull || mode==JKMode::ExponentPull;
-  if (density_pull) {
+  if constexpr (Range) {
+    // The range target uses the last two arguments for (sr,lr-sr)
+    // and independently screened erf bounds. Geometry has its own target.
+    if (nops!=2 || pull || tangent.element_count()!=2 ||
+        v.size()!=3 || v[0]!=b[0] || v[1]!=b[1] || v[2]!=2 ||
+        (density_pull ? (nb%2 || out.size()!=3 || out[0]!=nb/2 || out[1]!=n || out[2]!=n)
+                      : (out.size()!=4 || out[0]!=2 || out[1]!=nb || out[2]!=n || out[3]!=n)))
+      return ffi::Error::InvalidArgument("Invalid fused CUDA J/K operands");
+  } else if (density_pull) {
     if (nops!=2 || nb%2 || tangent.element_count() || v.size()!=1 || v[0]!=0 ||
         out.size()!=3 || out[0]!=nb/2 || out[1]!=n || out[2]!=n)
       return ffi::Error::InvalidArgument("Invalid CUDA J/K density pullback shape");
@@ -167,10 +180,13 @@ ffi::Error JK(cudaStream_t stream, Matrix ao, Matrix pairs, Vector env,
   return launch([&] {
     return gradscf::libintx_ffi::LaunchJK(stream,ao.typed_data(),pairs.typed_data(),env.typed_data(),
         density.typed_data(),cutoff>0. ? bounds.typed_data():nullptr,b[0],cutoff,
-        tangent.element_count() ? tangent.typed_data():nullptr,
-        vector.element_count() ? vector.typed_data():nullptr,mode,n,ne,density_pull ? nb/2:nb,
+        !Range && tangent.element_count() ? tangent.typed_data():nullptr,
+        !Range && vector.element_count() ? vector.typed_data():nullptr,mode,n,ne,density_pull ? nb/2:nb,
         pull ? v[0]:1,max_l,with_j,with_k,output->typed_data(),
-        cache->typed_data(),cache->size_bytes(),compact ? pairs.typed_data()+3*count:nullptr);
+        cache->typed_data(),cache->size_bytes(),compact ? pairs.typed_data()+3*count:nullptr,
+        padded ? pairs.typed_data()+3*(count+1) : (large && cutoff>0. ? limits->typed_data():nullptr),
+        large,
+        Range ? tangent.typed_data():nullptr,Range && cutoff>0. ? vector.typed_data():nullptr);
   });
 }
 }  // namespace
@@ -208,11 +224,14 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXSchwarzCUDA, Schwarz,
 static auto jk_binding() {
   return ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
       .Arg<Matrix>().Arg<Matrix>().Arg<Vector>().Arg<Batch>().Arg<Batch>()
-      .Arg<Vector>().Arg<ffi::Buffer<ffi::F64>>().Ret<ffi::Buffer<ffi::F64>>().Ret<Vector>()
+      .Arg<Vector>().Arg<ffi::Buffer<ffi::F64>>().OptionalArg<ffi::BufferR1<ffi::S32>>()
+      .Ret<ffi::Buffer<ffi::F64>>().Ret<Vector>()
       .Attr<int32_t>("with_j").Attr<int32_t>("with_k").Attr<int32_t>("transpose")
       .Attr<int32_t>("max_l").Attr<double>("cutoff");
 }
 extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXJKCUDAV4(XLA_FFI_CallFrame*);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXJKCUDAV4, JK<false>, jk_binding());
+extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXJKRSHCUDA(XLA_FFI_CallFrame*);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXJKRSHCUDA, (JK<false,true>), jk_binding());
 extern "C" __attribute__((visibility("default"))) XLA_FFI_Error* GradSCFLibintXJKBasisCUDA(XLA_FFI_CallFrame*);
 XLA_FFI_DEFINE_HANDLER_SYMBOL(GradSCFLibintXJKBasisCUDA, JK<true>, jk_binding());

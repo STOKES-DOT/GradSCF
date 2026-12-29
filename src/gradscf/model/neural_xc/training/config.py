@@ -147,9 +147,9 @@ class MolecularTrainingConfig:
     )
     tda_eigenvector_adjoint_tolerance: float = 1e-6
     tda_eigenvector_adjoint_max_iter: int = 64
-    response_two_electron_mode: Literal["auto", "direct", "df", "ris"] = "auto"
+    response_two_electron_mode: Literal["auto", "direct", "df", "ris", "risp"] = "auto"
     response_ris_theta: float = 0.2
-    response_ris_j_fit: Literal["s", "sp", "spd"] = "sp"
+    response_ris_j_fit: Literal["s", "sp", "spd"] | None = None
     response_ris_k_fit: Literal["s", "sp", "spd"] = "s"
     response_ris_aux_chunk_size: int = 256
     occupation_tolerance: float = 1e-8

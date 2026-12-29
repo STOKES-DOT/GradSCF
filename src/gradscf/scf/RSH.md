@@ -108,8 +108,10 @@ factors keep their two orientations.
 
 The GKS ground-state kernel also supports the paired fit. Generalized
 spinor TD response, restricted triplets, RSH in open-shell ROKS, RI-J
-with direct K in response, host-resident TD factors, RIS and independent
-response fit overrides are outside this interface. Fixed host tables
+with direct K in response, host-resident TD factors and independent
+response fit overrides are outside this interface. The separate
+[RIS and RISp drivers](../tdscf/README.md) fit the combined exchange
+interaction before whitening. Fixed host tables
 support hybrid RKS and UKS ground-state SCF.
 
 The full four-center route needs `eri` and `eri_lr`. The direct route
@@ -117,6 +119,14 @@ uses the native provider. With either integral representation, a recipe
 requiring dispersion also needs the geometry-only contribution. For
 ωB97X-D the CHG implementation supports H/C/N/O/F. It shifts the total
 energy and contributes no density kernel or vertical energy shift.
+
+For a strict CUDA direct reference, a build with
+`GradSCFLibintXJKRSHCUDA` can evaluate full J and the mixed exchange
+in a [single quartet traversal](../integrals/_native/README.md#cuda-direct-jk).
+The Coulomb term retains its full-range mask. For CAM-B3LYP the exchange
+is `0.19 K(full) + 0.46 K(erf)` at a fixed range of 0.33 bohr⁻¹.
+Use the [SCF progress interface](../io/README.md) for long restricted
+calculations that need periodic density warm starts.
 
 The numerical factor arrays are dynamic JAX inputs. The integral
 implementation differentiates the metric and vertices at a fixed

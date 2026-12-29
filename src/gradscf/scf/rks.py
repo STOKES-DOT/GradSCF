@@ -81,6 +81,7 @@ class RKSConfig:
     record_history: bool = field(default=False, kw_only=True)
     _numerical_seed: bool = field(default=False, kw_only=True, repr=False)
     cycle_observer: Callable | None = field(default=None, kw_only=True, repr=False)
+    density_observer: Callable | None = field(default=None, kw_only=True, repr=False)
     convergence_metric: Literal["energy_and_residual", "energy"] = "energy_and_residual"
 
     def __post_init__(self):

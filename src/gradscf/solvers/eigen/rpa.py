@@ -7,14 +7,15 @@ import jax.numpy as jnp
 from jax.scipy.linalg import solve_triangular
 from jaxtyping import Array
 from ..diagnostics import require_converged_derivative
+from ..types import DavidsonSpace, _check_recycle_size
 from ._workload import _workload_reporter, _tree_norm
 from .davidson import (
     _symmetrize,
-    _MATMUL_PRECISION, _DEFAULT_MATMUL_PRECISION, _solver_dtype,
+    _DEFAULT_MATMUL_PRECISION, _solver_dtype,
     _davidson_search_nroots, _davidson_max_subspace,
     _residual_tol_with_dtype_slack, _all_roots_converged, _gram, _matmul,
     _safe_preconditioner_denominator, _resolve_symmetric_linear_operator,
-    _davidson_lowest_symmetric, _run_davidson,
+    _davidson_lowest_symmetric, _run_davidson, _search_space,
 )
 
 DEFAULT_RPA_TOL = 1e-5
@@ -88,16 +89,20 @@ def _davidson_lowest_tdhf(
     initial_guess_count: int | None = None,
     workload_callback: Callable[[dict], None] | None = None,
     reuse_linear_action: bool = False,
+    recycle_size: int = 0,
     _early_exit=False,
-) -> tuple[Array, Array, Array, Array]:
+) -> tuple[Array, Array, Array, Array] | tuple[Array, Array, Array, Array, DavidsonSpace]:
     """Real structured Davidson for stable TDHF/TDDFT problems in JAX.
 
     ``vind`` follows PySCF ``gen_tdhf_operation``: input rows are ``[X, Y]`` and
     output rows are ``[AX + BY, -(BX + AY)]``.
+    Positive ``recycle_size`` appends stopped search columns and their
+    symmetric Hessian images ``[AX + BY; BX + AY]``, before the metric.
     An optional ``workload_callback`` records scalar action/iteration metadata.
     Its ordered host intervals include diagnostic synchronization overhead.
     """
 
+    _check_recycle_size(recycle_size)
     if not isinstance(reuse_linear_action, bool):
         raise TypeError("reuse_linear_action must be a static bool")
     if initial_guess_count is not None and (
@@ -115,7 +120,8 @@ def _davidson_lowest_tdhf(
 
     if dim == 0:
         empty = jnp.zeros((0, 0), dtype=dtype)
-        return jnp.zeros((0,), dtype=dtype), empty, empty, jnp.asarray(True)
+        result = (jnp.zeros((0,), dtype=dtype), empty, empty, jnp.asarray(True))
+        return (*result, DavidsonSpace(empty, empty, jnp.zeros(0, bool))) if recycle_size else result
 
     nroots = max(1, min(int(nroots), dim))
     if max_subspace is None:
@@ -641,7 +647,12 @@ def _davidson_lowest_tdhf(
         converged,
         _done,
     ) = final_state
-    return best_w, best_x, best_y, converged
+    result = (best_w, best_x, best_y, converged)
+    if recycle_size:
+        search = _search_space((_v_basis, _w_basis), (_u1_basis, _u2_basis),
+                               _basis_dim, recycle_size)
+        return (*result, search)
+    return result
 
 
 def implicit_differential_davidson_lowest_tdhf(

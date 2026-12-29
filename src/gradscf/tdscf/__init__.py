@@ -1,6 +1,7 @@
 """PySCF-style linear-response namespace for GradSCF."""
 
 from .api import TDA, TDDFT
+from . import ris, risp
 from ..tddft import (
     TDDFTResult,
     TDAResult,
@@ -9,6 +10,8 @@ from ..tddft import (
 )
 
 __all__ = [
+    'ris',
+    'risp',
     'TDA',
     'TDDFT',
     'TDDFTResult',

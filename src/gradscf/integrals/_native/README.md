@@ -186,19 +186,49 @@ reduces values or gradients. It owns the symmetry weights and must honor
 the lane mask during warp reductions. `libintx_jk.cu` provides the
 J/K consumer. The Python and CUDA v4 calling conventions are unchanged.
 
-Each unordered AO pair appears once in the schedule. Pairs with the same
-Cartesian powers, primitive counts and contraction counts are grouped.
-With a positive cutoff, a single radix key groups similar Schwarz bounds
-within each class. The key drops low bits only for ordering. Screening uses
-the original FP64 bounds in the requested AO representation, before
-transforming densities to Cartesian components.
+Each unordered AO pair appears once in the schedule. The optional
+`GradSCFLibintXJKRSHCUDA` extension adds a screened schedule with an
+exclusive ket limit per bra. Stable sorting by the binary exponent of
+the Schwarz bound preserves angular classes inside each bucket. A suffix
+maximum and an FP64 product test skip tiles that cannot pass the cutoff.
+Bounds and the final quartet test use the physical AO representation.
+Legacy libraries retain the class-first schedule.
+
+Above 5,000 physical AOs, a library exporting `GradSCFLibintXJKLargeCUDA`
+builds the triangular pair indices on the GPU from one row per Cartesian
+AO. Sparse shell maps embed densities and project J/K without dense
+change-of-basis matrices in this operator. Each CUDA block visits a stripe
+of a bra row up to its last possible ket, and uncached bras can reuse
+cached kets. With no screening the stripes cover the full lower triangle.
+The optimized schedule still has quadratic device storage and can require
+quartic work for dense problems.
+
+Version 2 of the large kernel computes both Schwarz diagonals and the
+shared density norm in one pass for fused range-separated J/K. Each
+diagonal retains its own FP64 cutoff test. An entire shell product may
+be skipped when even its least localized Gaussian pair has a zero
+FP64 exponential prefactor. Neither the orbital space nor the requested
+screening tolerance changes. Rebuild the extension and restart Python
+to enable this path. Earlier libraries continue to use their own kernels.
 
 Only topology persists across calls. Each call can reuse the Gaussian
 product centers, exponent sums, weights and Hermite coefficients of its
 primitive pairs across quartets. Geometry products also store the required
 derivatives for the current direction. XLA owns the temporary table, capped
-at 256 MiB per call. Larger tables use the same recurrence on demand on
-the GPU. Rebuild older CUDA extensions for the v4 J/K interface.
+at 256 MiB per call. The screened schedule assigns offsets after compaction
+and caches only whole primitive-pair expansions. Quartets outside that
+prefix use the same GPU recurrence on demand. Unscreened calls retain
+the all-or-none allocation.
+
+For strict GPU direct SCF with both full-range and long-range exchange,
+the new target evaluates J and the weighted K in one traversal. The two
+interaction bounds select a conservative union of pairs. The full J/K
+and long-range K quartet masks are still tested independently. The kernel
+shares Hermite expansions and angular polynomials, with separate radial
+integrals. Density JVPs and transposes use the joint kernel. Geometry and
+radial parameter responses reuse their individual analytic operators at
+fixed range and fixed screening decisions. Older range-aware builds run
+the two original GPU contractions.
 
 For a joint density pullback the private primitive accepts two blocks
 of weights, one for J and one for K. The CUDA kernel accumulates

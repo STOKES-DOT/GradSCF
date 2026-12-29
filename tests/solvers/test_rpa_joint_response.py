@@ -2,6 +2,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from gradscf.solvers import EigenSolverConfig, LinearSolverConfig
 from gradscf.solvers.eigen.structured_rpa import _attach_response, _response_width
@@ -18,7 +19,8 @@ def _dense_modes(a, b, count):
     return omega, np.vstack([plus + minus, plus - minus]) / 2
 
 
-def test_joint_rpa_dipole_response_at_degeneracy():
+@pytest.mark.parametrize("method,batch_limit", [("gmres", None), ("block_gmres", 2)])
+def test_joint_rpa_dipole_response_at_degeneracy(method, batch_limit):
     # One dark partner at the anchor gives a zero RHS alongside nonzero ones.
     # The third mode uses a distinct shift in the same joint response.
     n, k = 6, 3
@@ -32,7 +34,7 @@ def test_joint_rpa_dipole_response_at_degeneracy():
     omega, frame = _dense_modes(a, b, k)
     assert omega[0] == omega[1] < omega[2]
     cfg = EigenSolverConfig(nroots=k)
-    linear = LinearSolverConfig(method='gmres', rtol=1e-11, restart=2*n, maxiter=5)
+    linear = LinearSolverConfig(method=method, rtol=1e-11, restart=2*n, maxiter=5)
 
     def dense(p):
         e, z = _dense_modes(a + p[0]*da, b + p[1]*db, k)
@@ -43,7 +45,8 @@ def test_joint_rpa_dipole_response_at_degeneracy():
         aa, bb = a + p[0]*da, b + p[1]*db
         h = jnp.block([[aa, bb], [bb, aa]])
         z = _attach_response(lambda v: h @ v, jnp.asarray(omega), basis,
-                             jnp.diag(aa), cfg, linear, jnp.array(True), joint=True)
+                             jnp.diag(aa), cfg, linear, jnp.array(True), joint=True,
+                             batch_limit=batch_limit)
         # The projected energy block carries intracluster couplings, including
         # first-order splitting of the degenerate pair.
         mu = (z[:n] + z[n:]).T @ probes
@@ -78,6 +81,49 @@ def test_rpa_width_limits_parallel_work_and_keeps_direct_serial():
     assert _response_width(small, LinearSolverConfig(method='direct')) == 1
     assert _response_width(small, LinearSolverConfig(restart=32)) == 8
     assert _response_width(large, LinearSolverConfig(restart=32)) == 1
+
+
+def test_ritz_preconditioner_preserves_metric_and_complement():
+    from gradscf.solvers.eigen.structured_rpa import _metric, _ritz_preconditioner
+
+    # Two exactly degenerate modes and an external mode below the target.
+    # The last two diagonal entries test the signed and near-zero cases.
+    _, frame = _dense_modes(np.diag([.9, .9, .6, 2.]), np.diag([.2, .2, -.1, .3]), 3)
+    frame = jnp.asarray(frame[:, [1, 2, 0]])
+    jframe = _metric(frame)
+    shift = jnp.array([1., .5, .4, 1.3, .3, .2, -.5, 0.])
+    weights = jnp.array([1., 1., -3.])
+    apply = _ritz_preconditioner(shift, frame, weights)
+    actual = jax.vmap(apply, in_axes=1, out_axes=1)(jnp.eye(8))
+    np.testing.assert_allclose(actual, actual.T, atol=1e-11)
+    np.testing.assert_allclose(actual @ jframe, frame * weights, atol=1e-11)
+    assert jnp.all(jnp.isfinite(actual)) and jnp.linalg.matrix_rank(actual) == 8
+
+
+def test_recycled_ritz_vectors_leave_cluster_response_unchanged():
+    a = np.diag([.6, .9, .9, 1.5, 1.8])
+    b = np.diag([.12, .2, .2, .08, .1])
+    e, z = map(jnp.asarray, _dense_modes(a, b, 4))
+    rng = np.random.default_rng(955)
+    perturbation = jnp.asarray(rng.normal(size=(5, 5))) * .03
+    da = perturbation + perturbation.T
+    probe = jnp.asarray(rng.normal(size=(10, 3)))
+
+    def observable(t, recycle):
+        h = jnp.block([[a + t * da, b], [b, a + t * da]])
+        other = jnp.array([0, 3])
+        u = _attach_response(lambda v: h @ v, e[1:3], z[:, 1:3], jnp.diag(a),
+            EigenSolverConfig(nroots=2), LinearSolverConfig(rtol=1e-11, restart=10),
+            jnp.array(True), joint=True, recycle=(e[other], z[:, other]) if recycle else None)
+        return jnp.sum((u.T @ probe)**2)
+
+    def evaluate(t):
+        return tuple(jax.value_and_grad(lambda s: observable(s, enabled))(t)
+                     for enabled in (False, True))
+
+    before, after = jax.jit(evaluate)(0.)
+    assert abs(before[1]) > 1.e-6
+    np.testing.assert_allclose(after, before, rtol=1e-9, atol=1e-10)
 
 
 def test_tiled_rpa_shifted_adjoint_matches_serial_with_remainder(monkeypatch):

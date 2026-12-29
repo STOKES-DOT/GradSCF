@@ -114,10 +114,21 @@ def test_rsh_td_reference_keeps_other_response_boundaries_closed(water):
         tdscf.TDA(mean_field, xc_functional="hyb_gga_xc_wb97x_d").kernel()
 
 
-@pytest.mark.parametrize("mode", ["df", "ris"])
-def test_rsh_td_rejects_unimplemented_two_electron_backends(water, mode):
+def test_rsh_td_rejects_df_without_paired_scf_factors(water):
     with pytest.raises(NotImplementedError, match="full AO ERIs"):
-        tdscf.TDA(water[0], response_kernel_options={"two_electron_mode": mode}).kernel()
+        tdscf.TDA(water[0], response_kernel_options={"two_electron_mode": "df"}).kernel()
+
+
+@pytest.mark.parametrize("module", [tdscf.ris, tdscf.risp])
+def test_rsh_minimal_model_builds_its_own_exchange_metric(water, module):
+    mf, _ = water
+    td = module.TDA(mf, nstates=2, davidson_tol=1.e-9)
+    td.kernel()
+    assert td.converged and np.all(np.isfinite(td.oscillator_strength()))
+    assert mf.reference.response_df_factors_j is None
+    assert td._solver.molecule.response_df_factors_k.shape[0] == 3
+    with pytest.raises(ValueError, match="prepared response fit"):
+        module.TDA(mf.reference, nstates=2).kernel()
 
 
 @pytest.mark.parametrize("field", ["eri_lr", "dispersion_energy"])

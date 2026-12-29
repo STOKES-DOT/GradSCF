@@ -252,6 +252,9 @@ def _replace_direct_basis(group: Any, provider: Any) -> None:
 def write_restricted_molecule(group: Any, molecule: RestrictedMolecule) -> None:
     """Write a restricted molecule's large numerical inputs to an HDF5 group."""
 
+    from gradscf.tddft._ris_stream import StreamedFit
+    if isinstance(molecule.response_df_factors_j, StreamedFit):
+        raise ValueError("Save the parent reference and rebuild the live RIS stream after loading.")
     # Reject unknown providers before mutating an existing cache group.
     provider = molecule.direct_basis
     if provider is not None:
@@ -272,6 +275,8 @@ def write_restricted_molecule(group: Any, molecule: RestrictedMolecule) -> None:
         group.attrs["runtime_scf_backend"] = str(molecule.runtime_scf_backend)
     if molecule.response_df_metadata is not None:
         group.attrs["response_df_metadata"] = json.dumps(molecule.response_df_metadata)
+    elif "response_df_metadata" in group.attrs:
+        del group.attrs["response_df_metadata"]
 
     grid_group = group.require_group("grid")
     _write_array(grid_group, "weights", molecule.grid.weights)
@@ -353,6 +358,12 @@ def read_restricted_molecule(
         )
     elif hfx_nu_storage != "array":
         raise ValueError(f"Unsupported hfx_nu_storage={hfx_nu_storage!r}.")
+    metadata = json.loads(str(group.attrs.get("response_df_metadata", "null")))
+    # Restore the immutable fit signature, optional RSH coefficients and
+    # exchange window. Legacy response metadata dictionaries stay unchanged.
+    if (isinstance(metadata, list) and len(metadata) == 3 and isinstance(metadata[0], list)
+            and metadata[0][:1] in (["ris"], ["risp"])):
+        metadata = tuple(tuple(x) if x is not None else None for x in metadata)
     return RestrictedMolecule(
         max_memory=float(group.attrs.get("max_memory", DEFAULT_MAX_MEMORY_MB)),
         ao=kwargs.pop("ao"),
@@ -382,11 +393,7 @@ def read_restricted_molecule(
             if "runtime_scf_backend" in group.attrs
             else None
         ),
-        response_df_metadata=(
-            json.loads(str(group.attrs["response_df_metadata"]))
-            if "response_df_metadata" in group.attrs
-            else None
-        ),
+        response_df_metadata=metadata,
         hfx_nu_api=hfx_nu_api,
         direct_basis=(
             _read_direct_basis(group["direct_basis"], array_backend=array_backend)

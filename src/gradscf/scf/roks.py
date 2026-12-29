@@ -13,7 +13,7 @@ from ..dft.xc import hybrid_coeff, parse_recipe, xc_type
 from ..integrals.molecular.host_ri import as_df_factors
 from .core import _build_density_from_occ, _contains_jax_tracer, _host_float_unless_traced
 from .core import _diagonalize_fock, _orthogonalizer, _validate_density_matrix
-from .facade import _BaseKS
+from .facade import _BaseKS, _DefaultJK
 from gradscf.scf.inputs.assembly import build_uks_integral_inputs
 from gradscf.io._hooks import recorded
 from ..solvers.scf import SCFHistory
@@ -321,7 +321,7 @@ class ROKS(_BaseKS):
 
     conv_tol_grad: float = 1e-7
     scf_result: ROKSResult | None = None
-    jk_backend: Literal["full", "df", "direct"] = "full"
+    jk_backend: Literal["full", "df", "direct"] = _DefaultJK("full")
     direct_scf_tol: float = 0.
     direct_scf_workers: int = 1
 

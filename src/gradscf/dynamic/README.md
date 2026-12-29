@@ -191,6 +191,31 @@ through the guess or the random hop decision.
   stability tests and convergence tolerances remain in force. Dense solvers
   ignore this optimization. Check difficult crossings against a cold solve.
 
+Set `EigenSolverConfig(recycle_size=4)` to carry up to four extra Davidson
+search columns along a trajectory. Both FSSH propagators and geometry scans
+use the same MO overlap to transport these columns and the Ritz amplitudes.
+The solver applies the new operator to the transported vectors. A failed
+previous frame, nonfinite columns or a loss of more than half a column's
+norm after projection triggers fresh guesses for the affected directions.
+The default `recycle_size=0` keeps only the Ritz warm start.
+
+For an optimization or scan, pass the returned seed between accepted points
+of one model. Coordinates are flattened in bohr. `evaluate_step` returns the
+same energy gradients and gap-weighted couplings as `evaluate`. A seed holds
+numerical guesses only. It carries no old operator products or response tape.
+
+~~~python
+from gradscf import ci, dynamic
+from gradscf.solvers import EigenSolverConfig
+
+model = dynamic.molecular(ci.CIS(mf), states=(0, 1),
+                          solver=EigenSolverConfig(recycle_size=4))
+q = model.coordinates.ravel()
+surface, seed = model.evaluate_step(q)
+if surface.valid:
+    next_surface, seed = model.evaluate_step(q.at[-1].add(0.001), seed)
+~~~
+
 For a window of K states, `response="full"` differentiates K(K+1)/2 entries
 at every endpoint. `response="active"` uses one force pullback for the
 Verlet kick. A proposed hop needs one additional coupling vector. After a
