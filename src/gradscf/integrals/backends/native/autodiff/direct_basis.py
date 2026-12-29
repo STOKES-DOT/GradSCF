@@ -21,7 +21,7 @@ from .libintx_jk import cuda_basis_available, cuda_jk_rule
 
 @lru_cache(maxsize=32)
 def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
-                private_output_bytes, screened, integral_device="auto"):
+                private_output_bytes, screened, integral_device="auto", rsh_mix=None):
     from ..jk import (_density_transpose, _direct_operator, _jk_shape, _register_density_rules,
                       _zero_basis_tangent)
 
@@ -35,7 +35,7 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
         raise ValueError("Direct coordinate, coefficient, exponent and control storage must be independent")
     nops = int(with_j)+int(with_k)
     operator = _direct_operator(atoms_key, basis_key, cart, cutoff, workers,
-                                with_j, with_k, private_output_bytes, screened, integral_device)
+                                with_j, with_k, private_output_bytes, screened, integral_device, rsh_mix)
     push_env, pull_env = geometry_products(atoms_key, basis_key, cart, with_j, with_k,
                                           workers=workers, cutoff=cutoff, private_output_bytes=private_output_bytes,
                                           integral_device=integral_device)
@@ -353,6 +353,28 @@ def basis_value(atoms_key, basis_key, cart, cutoff, workers, with_j, with_k,
         denv, dc, da, dr, dd, _ = tangents
         primal = value.bind(*primals)
         terms = []
+        if rsh_mix is not None:
+            # Density products and their transposes use the fused traversal.
+            # Reuse the two analytic physical response rules for moving
+            # centers and radial parameters, keeping inactive slots symbolic.
+            active = [i for i in range(4) if not isinstance(tangents[i], ad.Zero)]
+            if active:
+                def physical(*operands):
+                    args = list(primals[:4])
+                    for i, operand in zip(active, operands):
+                        args[i] = operand
+                    def part(j, e):
+                        apply = basis_value(atoms_key, basis_key, cart, cutoff, workers, j, True,
+                                            private_output_bytes, screened, integral_device)
+                        return apply(e, *args[1:], density, reference)
+                    full = part(True, args[0].at[8].set(0.))
+                    lr = part(False, args[0])
+                    return jnp.stack((full[0], rsh_mix[0]*full[1] + rsh_mix[1]*lr[0]))
+                terms.append(jax.jvp(physical, tuple(primals[i] for i in active),
+                                     tuple(tangents[i] for i in active))[1])
+            if not isinstance(dd, ad.Zero):
+                terms.append(value.bind(env, c, a, r, dd, reference))
+            return primal, sum(terms) if terms else ad.Zero.from_primal_value(primal)
         if not isinstance(denv, ad.Zero):
             terms.append(jnp.zeros_like(primal)+guard((denv,),
                 "Direct J/K basis AD requires fixed environment control data"))

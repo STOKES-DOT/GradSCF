@@ -57,6 +57,7 @@ removed root export and the additional facade relocations.
 | Prediction | `trainer.predict(mf)` |
 | Periodic spatial symmetry | `pbc.symmetry.space_group(cell)`, `pbc.symmetry.Operation.from_cell(cell, W, t)` |
 | Excited states | `tdscf.TDA(mf)`, `tdscf.TDDFT(mf)` |
+| Minimal auxiliary singlets | [`tdscf.ris` and `tdscf.risp`](src/gradscf/tdscf/README.md) with `TDA` or `TDDFT` |
 | Nonadiabatic dynamics | `dynamic.trajectory(...)`, `dynamic.fssh(...)`, `dynamic.wavepacket(...)` |
 | CI / CC / FCI | `ci.CIS(mf)`, `cc.CCSD(mf)`, `fci.FCI(mf)` |
 | Moller–Plesset correlation | `mp.MP2(mf)`, `mp.MP3(mf)`, `mp.MP(mf, order=6)`; see [reference restrictions](src/gradscf/mp/README.md) |
@@ -92,6 +93,24 @@ Placement is per calculation. Changing it invalidates a previously solved
 reference. Use an FP64 JAX installation and build the
 [CUDA extensions](src/gradscf/integrals/_native/README.md#cuda-direct-jk)
 for the GPU cases.
+
+### Automatic selection for large molecules
+
+The molecular RHF, UHF, ROHF, GHF, RKS, UKS, ROKS and GKS drivers choose
+the default J/K representation from the number of contracted spatial AOs.
+At 5,000 AOs or fewer the default remains `full`. Above 5,000 AOs it becomes
+`direct`, avoiding storage of the four-index electron repulsion integrals.
+Read `mf.jk_backend` to inspect the selection. The count uses the requested
+Cartesian or real spherical basis before spin doubling.
+
+Explicit J/K choices, including `.density_fit()`, take precedence. Device
+placement, screening tolerances, XC, basis and orbital windows are unchanged.
+With `direct_scf_tol=0` all quartets remain eligible. On large molecules
+the automatic XC grid stays blockwise. Explicit grid blocks and memory
+checks still apply. The [CUDA direct implementation](src/gradscf/integrals/_native/README.md#cuda-direct-jk)
+also optimizes explicit direct calculations on large bases.
+
+### Placement examples
 
 ```python
 from gradscf import gto, scf, dft, mp
@@ -344,8 +363,9 @@ for supported representations and cache lifetimes.
 
 ## Restricted open-shell SCF
 
-ROHF and high-spin ROKS use a common set of real spatial orbitals. The
-default is `jk_backend="full"`. Set `jk_backend="direct"` or call
+ROHF and high-spin ROKS use a common set of real spatial orbitals and
+follow the [molecular J/K defaults](#automatic-selection-for-large-molecules).
+Set `jk_backend="direct"` or call
 `.direct_scf()` before running to use shell-direct J/K without storing
 a full or packed AO ERI tensor. Calling `.density_fit(auxbasis)` selects
 RI-JK. With `only_dfj=True`, the direct provider supplies the exact exchange
@@ -471,6 +491,17 @@ The same interface supports UKS. The full Coulomb and long-range
 exchange fits have separate auxiliary metrics. The range is static.
 The [RSH guide](src/gradscf/scf/RSH.md) covers execution modes, coefficient
 conventions, derivative support and the GKS ground-state interface.
+
+### Minimal auxiliary response
+
+Use `tdscf.ris.TDA(mf)` or `tdscf.risp.TDDFT(mf)` on a converged closed-shell
+reference. Both namespaces provide TDA and full TDDFT. They omit the
+explicit semilocal response kernel and build separate minimal Coulomb
+and exchange fits. The parent SCF retains its original functional.
+With `storage="stream"`, the drivers recompute bounded native three-center
+panels and retain the global metric. This keeps the full transition space.
+The [RIS guide](src/gradscf/tdscf/README.md) covers derivatives and the
+migration of the earlier `two_electron_mode="ris"` setting.
 
 ### Restricted molecular RI response
 

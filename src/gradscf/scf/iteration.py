@@ -97,6 +97,7 @@ def run_restricted_scf(
                          "none" if use_fock_damping else "initial"),
         energy_only=cfg.convergence_metric == "energy", store_iterates=store_iterates,
         record_energy=record_history, cycle_observer=getattr(cfg, "cycle_observer", None),
+        density_observer=getattr(cfg, "density_observer", None),
         refresh_on_convergence=refresh_on_convergence or cfg.jk_backend == "direct")
     zero = jnp.asarray(0., dtype=h.dtype)
     initial = SCFState(density, mo_coeff, mo_energy, zero, raw_fock, (zero, j_mat, k_mat))

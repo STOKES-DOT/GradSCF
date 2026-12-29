@@ -19,6 +19,7 @@ _CUDA_TARGETS = {
 }
 # Keep v1 plugins built before these optional products usable.
 _OPTIONAL_CUDA_TARGETS = {
+    "gradscf_libintx_jk_rsh_cuda_v1": "GradSCFLibintXJKRSHCUDA",
     "gradscf_libintx_jk_basis_cuda_v1": "GradSCFLibintXJKBasisCUDA",
     "gradscf_ri_exchange_cuda_v1": "GradSCFRIExchangeCUDA",
 }
@@ -72,7 +73,7 @@ def _attach_cuda_plugin(handle):
     # Keep both handles alive and preserve _name for CPU diagnostics and cache keys.
     handle._cuda_plugin = plugin
     for name in (*_CUDA_SYMBOLS, *_OPTIONAL_CUDA_TARGETS.values(), "GradSCFLibintXRIRangeCUDA",
-                 "GradSCFLibintXJKCompactCUDA"):
+                 "GradSCFLibintXJKCompactCUDA", "GradSCFLibintXJKLargeCUDA"):
         if hasattr(plugin, name):
             setattr(handle, name, getattr(plugin, name))
 

@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
+from functools import lru_cache
 from typing import Any, Literal, TypeVar
 
 import jax
 import jax.numpy as jnp
 
-from .._memory import DEFAULT_MAX_MEMORY_MB, validate_memory_mb
-from ..data.molecule import MoleculeSpec
+from .._memory import DEFAULT_MAX_MEMORY_MB, is_large_ao, validate_memory_mb
+from ..data.molecule import MoleculeSpec, parse_molecule_spec
+from ..integrals.basis import BasisTopology
+from ..integrals.basis.data import load_basis_from_snapshot
 from ..io._hooks import cycle_observer, recorded, recording
 from ..integrals.basis.cartesian import DEFAULT_GRID_MAX_L
 from ..tools.jax_runtime import configure_jax_persistent_cache
@@ -36,6 +41,43 @@ _SCF_RESULT_FIELDS = (
     'e_tot', 'mo_energy', 'mo_coeff', 'mo_occ', 'cycles', 'converged',
 )
 _MolecularKS = TypeVar("_MolecularKS", bound="_BaseKS")
+
+
+class _DefaultJK(str):
+    """Keep the implicit choice distinguishable across dataclass replacements."""
+
+
+def _shell_nao(shells, cart):
+    # Static shell shapes only. Never convert traced exponents or coefficients.
+    return BasisTopology(tuple(int(s[0]) for s in shells),
+                         tuple(len(s)-1 for s in shells),
+                         tuple(len(s[1])-1 for s in shells), (), cart).nao
+
+
+@lru_cache(maxsize=256)
+def _named_nao(name, symbol, cart):
+    return _shell_nao(load_basis_from_snapshot(name, symbol), cart)
+
+
+@lru_cache(maxsize=32)
+def _text_symbols(atom):
+    return parse_molecule_spec(atom).symbols
+
+
+def _physical_nao(mol):
+    if isinstance(mol.atom, str):
+        symbols = _text_symbols(mol.atom)
+    elif isinstance(mol.atom, MoleculeSpec):
+        symbols = mol.atom.symbols
+    else:
+        symbols = (str(symbol).strip().capitalize() for symbol, _ in mol.atom)
+    nao = 0
+    for symbol, count in Counter(symbols).items():
+        basis = mol.basis[symbol] if isinstance(mol.basis, dict) else mol.basis
+        size = (_named_nao(basis, symbol, mol.cart) if isinstance(basis, str)
+                else _shell_nao(basis, mol.cart))
+        nao += count * size
+    return nao
 
 
 def _fresh_scf_like(source, target, **overrides):
@@ -115,6 +157,14 @@ class _BaseKS:
         self.max_memory = validate_memory_mb(self.max_memory)
         if self.grid_max_memory is not None:
             self.grid_max_memory = validate_memory_mb(self.grid_max_memory, name="grid_max_memory")
+        self._resolve_default_jk()
+
+    def _resolve_default_jk(self):
+        """Recheck mutable molecule inputs while honoring explicit settings."""
+        if isinstance(self.jk_backend, _DefaultJK) and hasattr(self.mol, "atom"):
+            if isinstance(self.mol.atom, Iterator):
+                self.mol = replace(self.mol, atom=tuple(self.mol.atom))
+            self.jk_backend = _DefaultJK("direct" if is_large_ao(_physical_nao(self.mol)) else "full")
 
     @property
     def execution_plan(self) -> ExecutionPlan:
@@ -162,6 +212,7 @@ class _BaseKS:
         return self
 
     def _molecular_controls(self):
+        self._resolve_default_jk()
         plan = self.execution_plan
         return dict(
             record_history=recording(self),
@@ -172,7 +223,7 @@ class _BaseKS:
             conv_tol_grad=self.conv_tol_grad,
             damping=self.damp,
             level_shift=self.level_shift,
-            jk_backend=self.jk_backend,
+            jk_backend=str(self.jk_backend),
             df_tol=self.df_tol,
             auxbasis=self.auxbasis,
             only_dfj=self.only_dfj,
@@ -432,11 +483,11 @@ class _BaseKS:
         )
 
     @contextmanager
-    def _preparation_inputs(self, spec, config=None):
+    def _preparation_inputs(self, spec, config=None, *, restart_density=None):
         """Place live inputs and the solve together without mutating user arrays."""
         config = self._config() if config is None else config
         policy = config.execution_plan or self.execution_plan
-        guess = self.init_guess
+        guess = self.init_guess if restart_density is None else restart_density
         if isinstance(guess, str) and guess.lower() == "chkfile":
             from ..io.scf import warm_density
             guess = warm_density(self, spec) if self.scf_result is None else "hcore"
@@ -531,7 +582,7 @@ class _BaseKS:
 
 @dataclass
 class RKS(_BaseKS):
-    jk_backend: Literal["full", "df", "direct"] = "full"
+    jk_backend: Literal["full", "df", "direct"] = _DefaultJK("full")
     df_tol: float = 1e-10
     df_max_rank: int | None = None
     auxbasis: str | None = None
@@ -577,9 +628,9 @@ class RKS(_BaseKS):
                 mf_energy=self.scf_result.total_energy, exact_exchange_fraction=0., xc_spec=None)
         return reference
 
-    def _build_scf_result(self, spec: MoleculeSpec, *, config=None) -> Any:
+    def _build_scf_result(self, spec: MoleculeSpec, *, config=None, restart_density=None) -> Any:
         config = self._config() if config is None else config
-        with self._preparation_inputs(spec, config) as (spec, mol, init_guess):
+        with self._preparation_inputs(spec, config, restart_density=restart_density) as (spec, mol, init_guess):
             result, inputs = build_restricted_scf_result_from_facade(
                 spec,
                 **self._build_options(mol, init_guess, config),
@@ -613,16 +664,32 @@ class RKS(_BaseKS):
 
         return restricted_stability(self, **kwargs)
 
+    def run(self, *, resume=None, progress_file=None, checkpoint_interval=None) -> "RKS":
+        """Optionally warm-start from an intermediate density and save live progress."""
+        self.kernel(resume=resume, progress_file=progress_file, checkpoint_interval=checkpoint_interval)
+        return self
+
     @recorded("scf")
-    def kernel(self) -> Any:
+    def kernel(self, *, resume=None, progress_file=None, checkpoint_interval=None) -> Any:
+        progress = resume is not None or progress_file is not None or checkpoint_interval is not None
         self._configure_jax_cache()
         self._reset_scf_result()
         if self._is_external_xc():
+            if progress:
+                raise NotImplementedError("SCF density progress requires a built-in functional")
             if self.strict_gpu:
                 raise NotImplementedError("Strict GPU routing cannot certify external XC callbacks")
             return self._run_external_xc()
         spec, config = self._spec(), self._config()
-        result = self._build_scf_result(spec, config=config)
+        if progress:
+            from ..io.scf import density_progress
+            seed, writer = density_progress(self, spec, config, resume, progress_file, checkpoint_interval)
+            result = self._build_scf_result(spec, config=replace(config, density_observer=writer),
+                                            restart_density=seed)
+            if writer is not None:
+                jax.effects_barrier()
+        else:
+            result = self._build_scf_result(spec, config=config)
         self._sync_from_scf_result(result)
         self._cached_scf_key = self._scf_signature(spec=spec, config=config)
         return self.e_tot
@@ -674,7 +741,7 @@ class UKS(_BaseKS):
     reference: Any | None = _UnrestrictedReference()
     _deferred_reference: bool = field(default=False, init=False, repr=False, compare=False)
     conv_tol_grad: float = 1e-7
-    jk_backend: Literal['full','df','direct'] = 'full'
+    jk_backend: Literal['full','df','direct'] = _DefaultJK("full")
     auxbasis: str | None = None
     df_tol: float = 1e-10
     only_dfj: bool = False

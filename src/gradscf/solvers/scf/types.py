@@ -31,6 +31,7 @@ class SCFConfig:
     refresh_on_convergence: bool = False
     record_energy: bool = False
     cycle_observer: Any = None
+    density_observer: Any = None
 
     def __post_init__(self):
         if self.max_cycle < 1 or self.diis_space < 1 or self.diis_start_cycle < 0:

@@ -246,6 +246,7 @@ __device__ void axis_terms(int bra, int ket, const E* f, const E* g, Scalar r, T
 }
 
 struct Gradient { double v[4][3]; };
+struct RangeValues { double full, lr; };
 // The projected RI product rule also needs the value (or its directional
 // derivative) and the original three-center gradient for the mixed term.
 struct ProjectedGradient : Gradient { double value, first[3][3]; };
@@ -286,7 +287,8 @@ template<int MaxL, class Scalar, bool deriv, class Result>
 __device__ void add_primitive(const BoysSeed& boys,
     const AO& a, const AO& b, const AO& c, const AO& d,
     const Expansion<MaxL,Scalar,deriv>& left, const Expansion<MaxL,Scalar,deriv>& right,
-    double norm, Result& out, double omega=0.) {
+    double norm, Result& out, double omega=0., int mask=1) {
+  constexpr bool paired=std::is_same_v<Result,RangeValues>;
   const auto& p=left.pair;
   const auto& q=right.pair;
   const auto *f=left.coeff, *g=right.coeff;
@@ -312,33 +314,48 @@ __device__ void add_primitive(const BoysSeed& boys,
   // For erf(omega*r12)/r12 the Boys upper limit is tau. Rescaling
   // the integration variable replaces rho by tau^2*rho at every order.
   // With fixed exponents and omega neither factor has a center tangent.
-  if (omega>0.) {
+  if (!paired && omega>0.) {
     const double tau=omega/sqrt(omega*omega+rho);
     rho*=tau*tau;
     norm*=tau;
   }
   const double arg=rho*primal(rr);
   if (!(arg>=0. && isfinite(arg))) {
-    if constexpr (deriv) out.v[0][0]=CUDART_NAN;
+    if constexpr (paired) out={CUDART_NAN,CUDART_NAN};
+    else if constexpr (deriv) out.v[0][0]=CUDART_NAN;
     else out=CUDART_NAN;
     return;
   }
   Scalar radial[kDegree+1+deriv+std::is_same_v<Scalar,Dual>];
   radial_terms(boys,rho,rr,count-3+deriv,radial);
+  // The two interactions share both Gaussian expansions and all three
+  // angular polynomials. Only the radial seeds and prefactors differ.
+  double lr_radial[paired ? kDegree+1 : 1], tau=0.;
+  if constexpr (paired) {
+    if (mask&2) {
+      tau=omega/sqrt(omega*omega+rho);
+      radial_terms(boys,rho*(tau*tau),rr,count-3,lr_radial);
+    }
+  }
   // Separate radial contraction: the m+1 seed also supplies dF_m/dr.
   Scalar value=0., shift=0.;
+  double lr_value=0.;
   Scalar ab[3]={}, cd[3]={}, dr[3]={};
   for (int i=0; i<dims[0]; ++i) {
     const T x=terms[i];
     Scalar yz=0.;
+    double lr_yz=0.;
     for (int j=0; j<dims[1]; ++j) {
       const T y=terms[dims[0]+j];
       const Scalar xy=x.value*y.value;
       Scalar zsum=0.;
+      double lr_zsum=0.;
       for (int k=0; k<dims[2]; ++k) {
         const T z=terms[dims[0]+dims[1]+k];
         const Scalar seed=radial[i+j+k];
         zsum+=z.value*seed;
+        if constexpr (paired)
+          if (mask&2) lr_zsum+=z.value*lr_radial[i+j+k];
         if constexpr (deriv) {
           const Scalar zweight=xy*seed;
           shift+=xy*z.value*radial[i+j+k+1];
@@ -348,6 +365,7 @@ __device__ void add_primitive(const BoysSeed& boys,
         }
       }
       yz+=y.value*zsum;
+      if constexpr (paired) lr_yz+=y.value*lr_zsum;
       if constexpr (deriv) {
         const Scalar yweight=x.value*zsum;
         ab[1]+=yweight*y.bra;
@@ -356,6 +374,7 @@ __device__ void add_primitive(const BoysSeed& boys,
       }
     }
     value+=x.value*yz;
+    if constexpr (paired) lr_value+=x.value*lr_yz;
     if constexpr (deriv) {
       ab[0]+=yz*x.bra;
       cd[0]+=yz*x.ket;
@@ -363,7 +382,11 @@ __device__ void add_primitive(const BoysSeed& boys,
     }
   }
   const Scalar prefactor=norm*p.weight*q.weight*sqrt(kPi/sum)/(p.p*q.p);
-  if constexpr (!deriv) {
+  if constexpr (paired) {
+    if (mask&1) out.full+=prefactor*value;
+    // Keep the same multiplication order as the independent erf path.
+    if (mask&2) out.lr+=(norm*tau*p.weight*q.weight*sqrt(kPi/sum)/(p.p*q.p))*lr_value;
+  } else if constexpr (!deriv) {
     out+=prefactor*value;
   } else {
     if constexpr (std::is_same_v<Result,ProjectedGradient>)
@@ -387,14 +410,14 @@ __device__ void add_primitive(const BoysSeed& boys,
   }
 }
 
-template<int MaxL, class Scalar, class Result, bool Cached=false>
+template<int MaxL, class Scalar, class Result, bool Cached=false, bool CachedKet=Cached>
 __device__ Result quartet(const BoysSeed& boys, const AO& a,
                            const AO& b, const AO& c, const AO& d, const double* env,
                            const double* tangent, const void* cache=nullptr,
-                           int bra=0, int ket=0) {
+                           int bra=0, int ket=0, int mask=1) {
   using Product=Expansion<MaxL,Scalar,std::is_same_v<Result,Gradient>>;
-  auto product=[&](const AO& x, const AO& y, int i, int j, int start) -> decltype(auto) {
-    if constexpr (Cached) {
+  auto product=[&](auto cached, const AO& x, const AO& y, int i, int j, int start) -> decltype(auto) {
+    if constexpr (decltype(cached)::value) {
       return static_cast<const Product*>(cache)[start+i*y.count+j];
     } else {
       Product record;
@@ -406,11 +429,11 @@ __device__ Result quartet(const BoysSeed& boys, const AO& a,
   const double norm=2.*kPi*kPi*a.scale()*b.scale()*c.scale()*d.scale();
   const double omega=env[8];  // libcint PTR_RANGE_OMEGA, shared with Schwarz
   for (int i=0; i<a.count; ++i) for (int j=0; j<b.count; ++j) {
-    const auto& p=product(a,b,i,j,bra);
+    const auto& p=product(std::bool_constant<Cached>{},a,b,i,j,bra);
     if (primal(p.pair.weight)==0.) continue;
     for (int k=0; k<c.count; ++k) for (int l=0; l<d.count; ++l) {
-      const auto& q=product(c,d,k,l,ket);
-      if (primal(q.pair.weight)!=0.) add_primitive(boys,a,b,c,d,p,q,norm,out,omega);
+      const auto& q=product(std::bool_constant<CachedKet>{},c,d,k,l,ket);
+      if (primal(q.pair.weight)!=0.) add_primitive(boys,a,b,c,d,p,q,norm,out,omega,mask);
     }
   }
   return out;

@@ -60,7 +60,7 @@ def _direct_rsh_jk(provider, density, coefficients, *, with_j=True, with_k=True,
                    screening_threshold=0., workers=1, screen_density=None):
     """Full Coulomb and sr*K(full)+(lr-sr)*K(omega), for any density batch."""
     _require_direct_rsh_provider(provider)
-    from ..integrals.backends.native.jk import _selected_jk, _validate_selection
+    from ..integrals.backends.native.jk import NativeDirectBasis, _selected_jk, _validate_selection
 
     _validate_selection(with_j, with_k)
     if len(coefficients) != 3:
@@ -73,6 +73,13 @@ def _direct_rsh_jk(provider, density, coefficients, *, with_j=True, with_k=True,
     controls = dict(screening_threshold=screening_threshold, workers=workers)
     if screen_density is not None:
         controls["screen_density"] = screen_density
+    if (with_j and with_k and short_range and long_range != short_range
+            and type(provider) is NativeDirectBasis and getattr(provider, "integral_device", None) == "gpu"):
+        from ..integrals._native import register_integrals
+
+        if hasattr(register_integrals(), "GradSCFLibintXJKRSHCUDA"):
+            return provider.get_jk(density, omega=omega,
+                _rsh_mix=(short_range, long_range-short_range), **controls)
     if with_j or (with_k and short_range != 0.):
         coulomb, full_k = _selected_jk(provider, density, with_j=with_j,
             with_k=with_k and short_range != 0., omega=0., **controls)
